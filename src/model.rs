@@ -1,0 +1,454 @@
+//! Core, UI-independent data model for TermPier B01.
+//!
+//! These types are the shared vocabulary between the desktop layer, the
+//! workspace runtime and local configuration storage. They contain no
+//! credentials: B01 only stores non-sensitive connection metadata.
+
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Product name used in window titles and copy.
+pub const APP_NAME: &str = "TermPier";
+pub const APP_NAME_ZH: &str = "栈港";
+
+/// Top-level modules. SSH is the default entry, database is independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Ssh,
+    Database,
+}
+
+/// Configuration groups exist separately for SSH and for databases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    Ssh,
+    Database,
+}
+
+impl GroupKind {
+    pub const ALL: [GroupKind; 2] = [GroupKind::Ssh, GroupKind::Database];
+
+    pub fn mode(self) -> Mode {
+        match self {
+            GroupKind::Ssh => Mode::Ssh,
+            GroupKind::Database => Mode::Database,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GroupKind::Ssh => "SSH",
+            GroupKind::Database => "数据库",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            GroupKind::Ssh => "ssh",
+            GroupKind::Database => "database",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "ssh" => Some(GroupKind::Ssh),
+            "database" => Some(GroupKind::Database),
+            _ => None,
+        }
+    }
+}
+
+/// Environment marker. It lives on the connection itself, never on the group,
+/// so moving a connection between groups cannot silently drop a production warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvTag {
+    #[default]
+    Unmarked,
+    Dev,
+    Test,
+    Staging,
+    Production,
+}
+
+impl EnvTag {
+    pub const ALL: [EnvTag; 5] = [
+        EnvTag::Unmarked,
+        EnvTag::Dev,
+        EnvTag::Test,
+        EnvTag::Staging,
+        EnvTag::Production,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvTag::Unmarked => "未标记",
+            EnvTag::Dev => "开发",
+            EnvTag::Test => "测试",
+            EnvTag::Staging => "预发布",
+            EnvTag::Production => "生产",
+        }
+    }
+
+    pub fn is_production(self) -> bool {
+        matches!(self, EnvTag::Production)
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            EnvTag::Unmarked => "unmarked",
+            EnvTag::Dev => "dev",
+            EnvTag::Test => "test",
+            EnvTag::Staging => "staging",
+            EnvTag::Production => "production",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "unmarked" => Some(EnvTag::Unmarked),
+            "dev" => Some(EnvTag::Dev),
+            "test" => Some(EnvTag::Test),
+            "staging" => Some(EnvTag::Staging),
+            "production" => Some(EnvTag::Production),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub kind: GroupKind,
+    pub parent_id: Option<String>,
+    pub name: String,
+}
+
+/// A reusable, non-sensitive SSH host configuration.
+/// Credentials (password / key / agent) are deliberately absent in B01.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostConfig {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub env: EnvTag,
+    pub group_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshHostDraft {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub env: EnvTag,
+    pub group_id: Option<String>,
+}
+
+/// The seven database engines planned for 1.0. Engines only appear in the
+/// "add database connection" form in B01; no driver is bundled or started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DbEngine {
+    #[serde(rename = "mysql")]
+    MySql,
+    #[serde(rename = "postgresql")]
+    PostgreSql,
+    #[serde(rename = "sql_server")]
+    SqlServer,
+    #[serde(rename = "oracle")]
+    Oracle,
+    #[serde(rename = "sqlite")]
+    Sqlite,
+    #[serde(rename = "mongodb")]
+    MongoDb,
+    #[serde(rename = "redis")]
+    Redis,
+}
+
+impl DbEngine {
+    pub const ALL: [DbEngine; 7] = [
+        DbEngine::MySql,
+        DbEngine::PostgreSql,
+        DbEngine::SqlServer,
+        DbEngine::Oracle,
+        DbEngine::Sqlite,
+        DbEngine::MongoDb,
+        DbEngine::Redis,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DbEngine::MySql => "MySQL",
+            DbEngine::PostgreSql => "PostgreSQL",
+            DbEngine::SqlServer => "SQL Server",
+            DbEngine::Oracle => "Oracle",
+            DbEngine::Sqlite => "SQLite",
+            DbEngine::MongoDb => "MongoDB",
+            DbEngine::Redis => "Redis",
+        }
+    }
+
+    /// Default TCP port. SQLite is file based and has no port.
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            DbEngine::MySql => Some(3306),
+            DbEngine::PostgreSql => Some(5432),
+            DbEngine::SqlServer => Some(1433),
+            DbEngine::Oracle => Some(1521),
+            DbEngine::Sqlite => None,
+            DbEngine::MongoDb => Some(27017),
+            DbEngine::Redis => Some(6379),
+        }
+    }
+
+    pub fn is_file_based(self) -> bool {
+        matches!(self, DbEngine::Sqlite)
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            DbEngine::MySql => "mysql",
+            DbEngine::PostgreSql => "postgresql",
+            DbEngine::SqlServer => "sql_server",
+            DbEngine::Oracle => "oracle",
+            DbEngine::Sqlite => "sqlite",
+            DbEngine::MongoDb => "mongodb",
+            DbEngine::Redis => "redis",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "mysql" => Some(DbEngine::MySql),
+            "postgresql" => Some(DbEngine::PostgreSql),
+            "sql_server" => Some(DbEngine::SqlServer),
+            "oracle" => Some(DbEngine::Oracle),
+            "sqlite" => Some(DbEngine::Sqlite),
+            "mongodb" => Some(DbEngine::MongoDb),
+            "redis" => Some(DbEngine::Redis),
+            _ => None,
+        }
+    }
+}
+
+/// A manually added, non-sensitive database connection description.
+/// No password, token or connection string is stored in B01.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbConfig {
+    pub id: String,
+    pub name: String,
+    pub engine: DbEngine,
+    /// TCP host for network engines; empty for SQLite.
+    pub host: String,
+    /// TCP port for network engines; None for SQLite.
+    pub port: Option<u16>,
+    pub username: String,
+    /// Database name / service name for network engines; file path for SQLite.
+    pub database: String,
+    pub group_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbConfigDraft {
+    pub name: String,
+    pub engine: DbEngine,
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub database: String,
+    pub group_id: Option<String>,
+}
+
+/// Runtime status of a configured database connection. In B01 it is always
+/// Disconnected: saving a form never pretends a connection test succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbConnectionStatus {
+    Disconnected,
+}
+
+impl DbConnectionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            DbConnectionStatus::Disconnected => "未连接",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSetting {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeSetting {
+    pub const ALL: [ThemeSetting; 3] = [
+        ThemeSetting::System,
+        ThemeSetting::Light,
+        ThemeSetting::Dark,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeSetting::System => "跟随系统",
+            ThemeSetting::Light => "浅色",
+            ThemeSetting::Dark => "深色",
+        }
+    }
+}
+
+/// Persistent application settings implemented in B01.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeSetting,
+    /// Monospace font size used by the demo terminal, in logical points.
+    pub terminal_font_size: u16,
+    /// Whether dot-files are listed in the file panel.
+    pub show_hidden_files: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeSetting::System,
+            terminal_font_size: 14,
+            show_hidden_files: false,
+        }
+    }
+}
+
+impl Settings {
+    pub const TERMINAL_FONT_MIN: u16 = 10;
+    pub const TERMINAL_FONT_MAX: u16 = 24;
+
+    /// Clamp values loaded from an older or hand-edited file.
+    pub fn sanitized(mut self) -> Self {
+        self.terminal_font_size = self
+            .terminal_font_size
+            .clamp(Self::TERMINAL_FONT_MIN, Self::TERMINAL_FONT_MAX);
+        self
+    }
+}
+
+pub const DEFAULT_LEFT_WIDTH: f32 = 256.0;
+pub const DEFAULT_RIGHT_WIDTH: f32 = 280.0;
+pub const MIN_LEFT_WIDTH: f32 = 200.0;
+pub const MAX_LEFT_WIDTH: f32 = 440.0;
+pub const MIN_RIGHT_WIDTH: f32 = 220.0;
+pub const MAX_RIGHT_WIDTH: f32 = 440.0;
+
+/// Per-host manual layout preferences. Adaptive drawer behaviour and focus
+/// mode are intentionally *not* stored here: they are temporary presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutPrefs {
+    pub left_visible: bool,
+    pub right_visible: bool,
+    pub left_width: f32,
+    pub right_width: f32,
+}
+
+impl Default for LayoutPrefs {
+    fn default() -> Self {
+        Self {
+            left_visible: true,
+            right_visible: true,
+            left_width: DEFAULT_LEFT_WIDTH,
+            right_width: DEFAULT_RIGHT_WIDTH,
+        }
+    }
+}
+
+impl LayoutPrefs {
+    pub fn sanitized(mut self) -> Self {
+        self.left_width = if self.left_width.is_finite() {
+            self.left_width.clamp(MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+        } else {
+            DEFAULT_LEFT_WIDTH
+        };
+        self.right_width = if self.right_width.is_finite() {
+            self.right_width.clamp(MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH)
+        } else {
+            DEFAULT_RIGHT_WIDTH
+        };
+        self
+    }
+}
+
+/// Stable, opaque identifiers for groups, connections, workspaces and terminals.
+/// Format is not part of the persisted contract; only uniqueness and stability are.
+pub fn new_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{:x}-{:x}-{:x}", nanos, std::process::id(), n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_prefs_are_sanitized() {
+        let p = LayoutPrefs {
+            left_visible: false,
+            right_visible: true,
+            left_width: f32::NAN,
+            right_width: 9999.0,
+        }
+        .sanitized();
+        assert!(!p.left_visible);
+        assert_eq!(p.left_width, DEFAULT_LEFT_WIDTH);
+        assert_eq!(p.right_width, MAX_RIGHT_WIDTH);
+    }
+
+    #[test]
+    fn settings_sanitize_font_size() {
+        let s = Settings {
+            theme: ThemeSetting::Light,
+            terminal_font_size: 99,
+            show_hidden_files: true,
+        }
+        .sanitized();
+        assert_eq!(s.terminal_font_size, Settings::TERMINAL_FONT_MAX);
+    }
+
+    #[test]
+    fn engine_roundtrip_all_seven() {
+        assert_eq!(DbEngine::ALL.len(), 7);
+        for engine in DbEngine::ALL {
+            assert_eq!(DbEngine::from_db_str(engine.as_db_str()), Some(engine));
+        }
+        assert_eq!(DbEngine::MySql.default_port(), Some(3306));
+        assert_eq!(DbEngine::Sqlite.default_port(), None);
+        assert!(DbEngine::Sqlite.is_file_based());
+    }
+
+    #[test]
+    fn env_roundtrip() {
+        for env in EnvTag::ALL {
+            assert_eq!(EnvTag::from_db_str(env.as_db_str()), Some(env));
+        }
+        assert!(EnvTag::Production.is_production());
+        assert!(!EnvTag::Test.is_production());
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        let a = new_id("term");
+        let b = new_id("term");
+        assert_ne!(a, b);
+        assert!(a.starts_with("term-"));
+    }
+}

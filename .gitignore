@@ -1,0 +1,6 @@
+/target/
+/.local/
+/.tmp/
+*.pdb
+Thumbs.db
+.DS_Store

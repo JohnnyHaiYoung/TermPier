@@ -1,0 +1,522 @@
+//! Platform-aware shortcut routing and hint tables.
+//!
+//! The router is a pure function over physical key state and focus region.
+//! It is shared by the egui event loop and unit tests so macOS mappings can be
+//! verified on Windows without pretending to be a real macOS run.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Platform {
+    WindowsLinux,
+    MacOs,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::WindowsLinux
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Platform::WindowsLinux => "Windows / Linux",
+            Platform::MacOs => "macOS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// ASCII letter lowercased, or punctuation such as ','.
+    Char(char),
+    F10,
+    Escape,
+    Enter,
+    Tab,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusRegion {
+    Terminal,
+    TextInput,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyInput {
+    pub platform: Platform,
+    pub key: Key,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub focus: FocusRegion,
+    pub ime_composing: bool,
+}
+
+impl KeyInput {
+    pub fn new(platform: Platform, key: Key, focus: FocusRegion) -> Self {
+        Self {
+            platform,
+            key,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false,
+            focus,
+            ime_composing: false,
+        }
+    }
+
+    pub fn ctrl(mut self) -> Self {
+        self.ctrl = true;
+        self
+    }
+
+    pub fn shift(mut self) -> Self {
+        self.shift = true;
+        self
+    }
+
+    pub fn alt(mut self) -> Self {
+        self.alt = true;
+        self
+    }
+
+    pub fn meta(mut self) -> Self {
+        self.meta = true;
+        self
+    }
+
+    pub fn focus(mut self, focus: FocusRegion) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    pub fn composing(mut self) -> Self {
+        self.ime_composing = true;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    CopyTerminalText,
+    PasteTerminalText,
+    /// Ctrl+C in a terminal (Ctrl+Shift+C copies; Cmd+C copies on macOS).
+    Interrupt,
+    NewTerminal,
+    CloseTab,
+    Find,
+    OpenSettings,
+    ContextMenu,
+}
+
+/// Route one key press. None means the event belongs to the focused control,
+/// the terminal program, or the platform text system.
+pub fn route_key(input: KeyInput) -> Option<ShortcutAction> {
+    // Never steal keys while an IME is composing; confirming a candidate must
+    // not run SQL, close a tab, open settings or interrupt a terminal.
+    if input.ime_composing {
+        return None;
+    }
+
+    if input.key == Key::F10 {
+        if input.shift && !input.ctrl && !input.alt && !input.meta {
+            return Some(ShortcutAction::ContextMenu);
+        }
+        return None;
+    }
+
+    let Key::Char(raw) = input.key else {
+        return None;
+    };
+    let c = raw.to_ascii_lowercase();
+
+    match input.platform {
+        Platform::WindowsLinux => {
+            if input.alt || input.meta {
+                return None;
+            }
+            if input.ctrl && input.shift {
+                return match c {
+                    'c' if input.focus == FocusRegion::Terminal => {
+                        Some(ShortcutAction::CopyTerminalText)
+                    }
+                    'v' if input.focus == FocusRegion::Terminal => {
+                        Some(ShortcutAction::PasteTerminalText)
+                    }
+                    't' => Some(ShortcutAction::NewTerminal),
+                    'w' if input.focus == FocusRegion::Terminal => Some(ShortcutAction::CloseTab),
+                    'f' if input.focus == FocusRegion::Terminal => Some(ShortcutAction::Find),
+                    _ => None,
+                };
+            }
+            if input.ctrl && !input.shift {
+                if c == 'c' && input.focus == FocusRegion::Terminal {
+                    return Some(ShortcutAction::Interrupt);
+                }
+                if c == ',' {
+                    return Some(ShortcutAction::OpenSettings);
+                }
+                if c == 'w' && input.focus != FocusRegion::Terminal {
+                    return Some(ShortcutAction::CloseTab);
+                }
+            }
+            None
+        }
+        Platform::MacOs => {
+            if input.alt {
+                return None;
+            }
+            if input.meta && !input.ctrl {
+                if input.shift {
+                    return None;
+                }
+                return match c {
+                    'c' if input.focus == FocusRegion::Terminal => {
+                        Some(ShortcutAction::CopyTerminalText)
+                    }
+                    'v' if input.focus == FocusRegion::Terminal => {
+                        Some(ShortcutAction::PasteTerminalText)
+                    }
+                    't' => Some(ShortcutAction::NewTerminal),
+                    'w' => Some(ShortcutAction::CloseTab),
+                    'f' if input.focus == FocusRegion::Terminal => Some(ShortcutAction::Find),
+                    ',' => Some(ShortcutAction::OpenSettings),
+                    _ => None,
+                };
+            }
+            // Control+C keeps its interrupt meaning on macOS. Command+C is copy.
+            if input.ctrl
+                && !input.meta
+                && !input.shift
+                && c == 'c'
+                && input.focus == FocusRegion::Terminal
+            {
+                return Some(ShortcutAction::Interrupt);
+            }
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutHint {
+    pub label: &'static str,
+    pub keys: &'static str,
+    pub scope: &'static str,
+}
+
+/// Hints shown in Settings. They are read-only in B01; remapping is a later batch.
+pub fn shortcut_hints(platform: Platform) -> Vec<ShortcutHint> {
+    match platform {
+        Platform::WindowsLinux => vec![
+            ShortcutHint {
+                label: "同主机新终端（复制终端）",
+                keys: "Ctrl+Shift+T",
+                scope: "SSH 工作区",
+            },
+            ShortcutHint {
+                label: "关闭当前页签",
+                keys: "Ctrl+Shift+W",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "关闭普通编辑页",
+                keys: "Ctrl+W",
+                scope: "非终端页",
+            },
+            ShortcutHint {
+                label: "复制终端所选文本",
+                keys: "Ctrl+Shift+C",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "粘贴终端文本（多行先预览）",
+                keys: "Ctrl+Shift+V",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "中断远端程序",
+                keys: "Ctrl+C",
+                scope: "终端焦点，保留中断语义",
+            },
+            ShortcutHint {
+                label: "终端查找",
+                keys: "Ctrl+Shift+F",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "打开设置",
+                keys: "Ctrl+,",
+                scope: "全局",
+            },
+            ShortcutHint {
+                label: "打开当前对象菜单",
+                keys: "右键 / Shift+F10 / ⋯",
+                scope: "分组、文件、标签、终端",
+            },
+            ShortcutHint {
+                label: "收起菜单、抽屉或退出专注",
+                keys: "Esc",
+                scope: "最上层临时界面",
+            },
+        ],
+        Platform::MacOs => vec![
+            ShortcutHint {
+                label: "同主机新终端（复制终端）",
+                keys: "⌘T",
+                scope: "SSH 工作区",
+            },
+            ShortcutHint {
+                label: "关闭当前页签",
+                keys: "⌘W",
+                scope: "当前窗口页签",
+            },
+            ShortcutHint {
+                label: "复制终端所选文本",
+                keys: "⌘C",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "粘贴终端文本（多行先预览）",
+                keys: "⌘V",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "中断远端程序",
+                keys: "⌃C",
+                scope: "终端焦点，保留中断语义",
+            },
+            ShortcutHint {
+                label: "终端查找",
+                keys: "⌘F",
+                scope: "终端焦点",
+            },
+            ShortcutHint {
+                label: "打开设置",
+                keys: "⌘,",
+                scope: "全局",
+            },
+            ShortcutHint {
+                label: "打开当前对象菜单",
+                keys: "辅助点按 / Control 点按 / Shift+F10 / ⋯",
+                scope: "分组、文件、标签、终端",
+            },
+            ShortcutHint {
+                label: "收起菜单、抽屉或退出专注",
+                keys: "Esc",
+                scope: "最上层临时界面",
+            },
+        ],
+    }
+}
+
+/// Pointer gesture hint for context menus. The pointer itself only opens a
+/// menu; it never executes paste, run, delete or close actions.
+pub fn context_menu_gesture(platform: Platform) -> &'static str {
+    match platform {
+        Platform::WindowsLinux => "右键、菜单键或 Shift+F10",
+        Platform::MacOs => "辅助点按、双指点按或 Control 点按",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(key: char, focus: FocusRegion) -> KeyInput {
+        KeyInput::new(Platform::WindowsLinux, Key::Char(key), focus)
+    }
+
+    fn mac(key: char, focus: FocusRegion) -> KeyInput {
+        KeyInput::new(Platform::MacOs, Key::Char(key), focus)
+    }
+
+    #[test]
+    fn windows_terminal_shortcuts() {
+        assert_eq!(
+            route_key(win('c', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::CopyTerminalText)
+        );
+        assert_eq!(
+            route_key(win('v', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::PasteTerminalText)
+        );
+        assert_eq!(
+            route_key(win('c', FocusRegion::Terminal).ctrl()),
+            Some(ShortcutAction::Interrupt)
+        );
+        assert_eq!(
+            route_key(win('t', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::NewTerminal)
+        );
+        assert_eq!(
+            route_key(win('w', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::CloseTab)
+        );
+        assert_eq!(
+            route_key(win('f', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::Find)
+        );
+        assert_eq!(
+            route_key(win(',', FocusRegion::Terminal).ctrl()),
+            Some(ShortcutAction::OpenSettings)
+        );
+        assert_eq!(
+            route_key(KeyInput::new(Platform::WindowsLinux, Key::F10, FocusRegion::Other).shift()),
+            Some(ShortcutAction::ContextMenu)
+        );
+    }
+
+    #[test]
+    fn windows_ctrl_c_in_text_input_is_left_to_the_text_system() {
+        assert_eq!(route_key(win('c', FocusRegion::TextInput).ctrl()), None);
+        assert_eq!(route_key(win('c', FocusRegion::Other).ctrl()), None);
+        // Ctrl+Shift+C outside the terminal is not a copy-terminal shortcut.
+        assert_eq!(
+            route_key(win('c', FocusRegion::TextInput).ctrl().shift()),
+            None
+        );
+        // Plain Ctrl+C never means interrupt outside the terminal.
+        assert_eq!(route_key(win('v', FocusRegion::Terminal).ctrl()), None);
+        // Ctrl+Shift+C must not be classified as interrupt.
+        assert_ne!(
+            route_key(win('c', FocusRegion::Terminal).ctrl().shift()),
+            Some(ShortcutAction::Interrupt)
+        );
+    }
+
+    #[test]
+    fn macos_uses_command_for_copy_and_control_for_interrupt() {
+        assert_eq!(
+            route_key(mac('c', FocusRegion::Terminal).meta()),
+            Some(ShortcutAction::CopyTerminalText)
+        );
+        assert_eq!(
+            route_key(mac('v', FocusRegion::Terminal).meta()),
+            Some(ShortcutAction::PasteTerminalText)
+        );
+        assert_eq!(
+            route_key(mac('c', FocusRegion::Terminal).ctrl()),
+            Some(ShortcutAction::Interrupt)
+        );
+        assert_eq!(
+            route_key(mac('t', FocusRegion::Terminal).meta()),
+            Some(ShortcutAction::NewTerminal)
+        );
+        assert_eq!(
+            route_key(mac('w', FocusRegion::Terminal).meta()),
+            Some(ShortcutAction::CloseTab)
+        );
+        assert_eq!(
+            route_key(mac('f', FocusRegion::Terminal).meta()),
+            Some(ShortcutAction::Find)
+        );
+        assert_eq!(
+            route_key(mac(',', FocusRegion::TextInput).meta()),
+            Some(ShortcutAction::OpenSettings)
+        );
+        assert_eq!(
+            route_key(KeyInput::new(Platform::MacOs, Key::F10, FocusRegion::Other).shift()),
+            Some(ShortcutAction::ContextMenu)
+        );
+    }
+
+    #[test]
+    fn macos_command_c_in_text_input_is_not_a_terminal_action() {
+        assert_eq!(route_key(mac('c', FocusRegion::TextInput).meta()), None);
+        assert_eq!(route_key(mac('v', FocusRegion::TextInput).meta()), None);
+        // Windows-style chords are not the macOS terminal copy/paste/close keys.
+        assert_eq!(
+            route_key(mac('t', FocusRegion::Terminal).ctrl().shift()),
+            None
+        );
+        assert_eq!(
+            route_key(mac('c', FocusRegion::Terminal).ctrl().shift()),
+            None
+        );
+        // macOS Cmd+W closes the page; Cmd+Shift+W is not mapped.
+        assert_eq!(
+            route_key(mac('w', FocusRegion::Terminal).meta().shift()),
+            None
+        );
+    }
+
+    #[test]
+    fn platform_chords_do_not_leak() {
+        assert_eq!(route_key(win('t', FocusRegion::Terminal).meta()), None);
+        assert_eq!(route_key(win('w', FocusRegion::Terminal).ctrl()), None);
+        assert_eq!(
+            route_key(win('c', FocusRegion::Terminal).alt().ctrl()),
+            None
+        );
+        assert_eq!(route_key(mac('t', FocusRegion::Terminal).ctrl()), None);
+        assert_eq!(
+            route_key(mac('c', FocusRegion::Terminal).alt().meta()),
+            None
+        );
+    }
+
+    #[test]
+    fn ime_composition_blocks_every_action() {
+        for platform in [Platform::WindowsLinux, Platform::MacOs] {
+            let all = [
+                win('c', FocusRegion::Terminal).ctrl().shift(),
+                win('c', FocusRegion::Terminal).ctrl(),
+                win('t', FocusRegion::Terminal).ctrl().shift(),
+                win('w', FocusRegion::Terminal).ctrl().shift(),
+                win('f', FocusRegion::Terminal).ctrl().shift(),
+                win(',', FocusRegion::Terminal).ctrl(),
+                KeyInput::new(platform, Key::F10, FocusRegion::Other).shift(),
+                mac('c', FocusRegion::Terminal).meta(),
+                mac('v', FocusRegion::Terminal).meta(),
+                mac('t', FocusRegion::Terminal).meta(),
+                mac('w', FocusRegion::Terminal).meta(),
+                mac(',', FocusRegion::TextInput).meta(),
+                mac('c', FocusRegion::Terminal).ctrl(),
+            ];
+            for input in all {
+                assert_eq!(route_key(input.composing()), None, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn close_tab_focus_rules() {
+        // Terminal uses Ctrl+Shift+W, ordinary pages use Ctrl+W on Windows/Linux.
+        assert_eq!(route_key(win('w', FocusRegion::Terminal).ctrl()), None);
+        assert_eq!(
+            route_key(win('w', FocusRegion::Other).ctrl()),
+            Some(ShortcutAction::CloseTab)
+        );
+        assert_eq!(route_key(win('w', FocusRegion::Other).ctrl().shift()), None);
+        // macOS uses Cmd+W in either focus region.
+        assert_eq!(
+            route_key(mac('w', FocusRegion::Other).meta()),
+            Some(ShortcutAction::CloseTab)
+        );
+    }
+
+    #[test]
+    fn hints_match_platform_and_cover_required_actions() {
+        let win_hints = shortcut_hints(Platform::WindowsLinux);
+        let win_keys: Vec<&str> = win_hints.iter().map(|h| h.keys).collect();
+        assert!(win_keys.contains(&"Ctrl+Shift+T"));
+        assert!(win_keys.contains(&"Ctrl+Shift+C"));
+        assert!(win_keys.contains(&"Ctrl+C"));
+        assert!(win_keys.contains(&"Ctrl+,"));
+        let mac_hints = shortcut_hints(Platform::MacOs);
+        let mac_keys: Vec<&str> = mac_hints.iter().map(|h| h.keys).collect();
+        assert!(mac_keys.contains(&"⌘T"));
+        assert!(mac_keys.contains(&"⌘C"));
+        assert!(mac_keys.contains(&"⌃C"));
+        assert!(mac_keys.contains(&"⌘,"));
+        assert!(context_menu_gesture(Platform::MacOs).contains("Control 点按"));
+        assert!(context_menu_gesture(Platform::WindowsLinux).contains("Shift+F10"));
+    }
+}

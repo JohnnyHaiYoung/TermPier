@@ -1,0 +1,1287 @@
+//! Modal dialogs: host and database forms, groups, move, confirm, rename, preview.
+
+use super::widgets::*;
+use super::{NoticeKind, TermPierApp};
+use crate::demo;
+use crate::model::*;
+use crate::theme::*;
+use egui::{
+    Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, ScrollArea,
+    Sense, Shadow, Stroke, TextWrapMode, Ui, Vec2,
+};
+
+#[derive(Clone, Debug)]
+pub(super) enum Dialog {
+    SshHost(SshDialog),
+    DbConfig(DbDialog),
+    GroupName(GroupDialog),
+    Move(MoveDialog),
+    Confirm(ConfirmDialog),
+    RenameTerminal(RenameDialog),
+    FilePreview(PreviewDialog),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SshDialog {
+    editing: Option<String>,
+    name: String,
+    address: String,
+    port: String,
+    username: String,
+    env: EnvTag,
+    group_id: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DbDialog {
+    editing: Option<String>,
+    name: String,
+    engine: DbEngine,
+    host: String,
+    port: String,
+    username: String,
+    database: String,
+    group_id: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GroupDialog {
+    kind: GroupKind,
+    editing: Option<String>,
+    parent_id: Option<String>,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum MoveItem {
+    Group { kind: GroupKind, id: String },
+    SshHost { id: String },
+    DbConfig { id: String },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MoveDialog {
+    target: MoveItem,
+    destination: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ConfirmAction {
+    DeleteGroup { kind: GroupKind, id: String },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ConfirmDialog {
+    title: String,
+    lines: Vec<String>,
+    confirm_label: String,
+    action: ConfirmAction,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RenameDialog {
+    host_id: String,
+    terminal_id: String,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PreviewDialog {
+    host_id: String,
+    path: String,
+    content: Option<String>,
+}
+
+impl TermPierApp {
+    // ------------------------------------------------------------- open helpers
+
+    pub(super) fn open_ssh_host_dialog(
+        &mut self,
+        editing: Option<String>,
+        group_id: Option<String>,
+    ) {
+        let dialog = match editing.as_deref().and_then(|id| self.config.host(id)) {
+            Some(host) => SshDialog {
+                editing: Some(host.id.clone()),
+                name: host.name.clone(),
+                address: host.address.clone(),
+                port: host.port.to_string(),
+                username: host.username.clone(),
+                env: host.env,
+                group_id: host.group_id.clone(),
+                error: None,
+            },
+            None => SshDialog {
+                editing: None,
+                name: String::new(),
+                address: String::new(),
+                port: "22".to_string(),
+                username: String::new(),
+                env: EnvTag::Unmarked,
+                group_id,
+                error: None,
+            },
+        };
+        self.start_dialog(Dialog::SshHost(dialog));
+    }
+
+    pub(super) fn open_db_dialog(&mut self, editing: Option<String>, group_id: Option<String>) {
+        let dialog = match editing.as_deref().and_then(|id| self.config.db_config(id)) {
+            Some(cfg) => DbDialog {
+                editing: Some(cfg.id.clone()),
+                name: cfg.name.clone(),
+                engine: cfg.engine,
+                host: cfg.host.clone(),
+                port: cfg.port.map(|p| p.to_string()).unwrap_or_default(),
+                username: cfg.username.clone(),
+                database: cfg.database.clone(),
+                group_id: cfg.group_id.clone(),
+                error: None,
+            },
+            None => DbDialog {
+                editing: None,
+                name: String::new(),
+                engine: DbEngine::PostgreSql,
+                host: String::new(),
+                port: "5432".to_string(),
+                username: String::new(),
+                database: String::new(),
+                group_id,
+                error: None,
+            },
+        };
+        self.start_dialog(Dialog::DbConfig(dialog));
+    }
+
+    pub(super) fn open_group_dialog(
+        &mut self,
+        kind: GroupKind,
+        editing: Option<String>,
+        parent_id: Option<String>,
+    ) {
+        let dialog = match editing.as_deref().and_then(|id| self.config.group(id)) {
+            Some(group) => GroupDialog {
+                kind: group.kind,
+                editing: Some(group.id.clone()),
+                parent_id: group.parent_id.clone(),
+                name: group.name.clone(),
+                error: None,
+            },
+            None => GroupDialog {
+                kind,
+                editing: None,
+                parent_id,
+                name: String::new(),
+                error: None,
+            },
+        };
+        self.start_dialog(Dialog::GroupName(dialog));
+    }
+
+    pub(super) fn open_move_group_dialog(&mut self, kind: GroupKind, id: String) {
+        let Some(group) = self.config.group(&id).cloned() else {
+            return;
+        };
+        self.start_dialog(Dialog::Move(MoveDialog {
+            target: MoveItem::Group {
+                kind,
+                id: group.id.clone(),
+            },
+            destination: group.parent_id.clone(),
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_move_ssh_host_dialog(&mut self, id: String) {
+        let Some(host) = self.config.host(&id).cloned() else {
+            return;
+        };
+        self.start_dialog(Dialog::Move(MoveDialog {
+            target: MoveItem::SshHost {
+                id: host.id.clone(),
+            },
+            destination: host.group_id.clone(),
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_move_db_config_dialog(&mut self, id: String) {
+        let Some(cfg) = self.config.db_config(&id).cloned() else {
+            return;
+        };
+        self.start_dialog(Dialog::Move(MoveDialog {
+            target: MoveItem::DbConfig { id: cfg.id.clone() },
+            destination: cfg.group_id.clone(),
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_delete_group_confirm(&mut self, kind: GroupKind, id: String) {
+        let Some(group) = self.config.group(&id).cloned() else {
+            return;
+        };
+        if group.kind != kind {
+            return;
+        }
+        let path = self.config.group_path(&id);
+        let dest_label = match &group.parent_id {
+            Some(parent) => format!("上级分组「{}」", self.config.group_path(parent)),
+            None => "顶层（未分组）".to_string(),
+        };
+        let subgroups = self.config.child_groups(kind, Some(&id)).len();
+        let mut lines = vec![
+            format!("目标：{} 分组「{}」", kind.label(), path),
+            format!("成员与子组将移至：{dest_label}"),
+        ];
+        match kind {
+            GroupKind::Ssh => {
+                let hosts = self.config.hosts_in_group(Some(&id)).len();
+                lines.push(format!(
+                    "直接影响：{subgroups} 个子组、{hosts} 个 SSH 主机配置"
+                ));
+            }
+            GroupKind::Database => {
+                let configs = self.config.db_configs_in_group(Some(&id)).len();
+                lines.push(format!(
+                    "直接影响：{subgroups} 个子组、{configs} 个数据库连接配置"
+                ));
+            }
+        }
+        lines.push("不会删除任何连接配置、后台工作区或终端页签；折叠只影响列表，移组不改变环境标记和连接身份。".to_string());
+        self.start_dialog(Dialog::Confirm(ConfirmDialog {
+            title: "删除分组".to_string(),
+            lines,
+            confirm_label: "删除分组".to_string(),
+            action: ConfirmAction::DeleteGroup { kind, id },
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_rename_terminal_dialog(&mut self, host_id: String, terminal_id: String) {
+        let Some(title) = self
+            .runtime
+            .workspace(&host_id)
+            .and_then(|ws| ws.terminal(&terminal_id))
+            .map(|t| t.title.clone())
+        else {
+            return;
+        };
+        self.start_dialog(Dialog::RenameTerminal(RenameDialog {
+            host_id,
+            terminal_id,
+            name: title,
+            error: None,
+        }));
+    }
+
+    pub(super) fn open_preview_dialog(&mut self, host_id: String, path: String) {
+        let content = demo::file_content(&host_id, &path).map(str::to_string);
+        self.start_dialog(Dialog::FilePreview(PreviewDialog {
+            host_id,
+            path,
+            content,
+        }));
+    }
+
+    // ------------------------------------------------------------------ modal
+
+    pub(super) fn show_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let scrim = ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::new("tp_modal_scrim")));
+        scrim.rect_filled(ctx.screen_rect(), 0.0, p.scrim);
+        let shadow = Shadow {
+            offset: [0, 14],
+            blur: 40,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 170 } else { 55 }),
+        };
+        if self.dialog.is_some() {
+            self.show_dialog_modal(ctx, p, shadow);
+        } else if self.settings_open {
+            egui::Area::new(Id::new("tp_settings_modal"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .movable(false)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(CornerRadius::same(14))
+                        .shadow(shadow)
+                        .inner_margin(Margin::same(20))
+                        .show(ui, |ui| {
+                            self.settings_ui(ui, p);
+                        });
+                });
+        }
+    }
+
+    fn show_dialog_modal(&mut self, ctx: &egui::Context, p: &Palette, shadow: Shadow) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let width = match &dialog {
+            Dialog::SshHost(_) => 520.0,
+            Dialog::DbConfig(_) => 560.0,
+            Dialog::GroupName(_) => 440.0,
+            Dialog::Move(_) => 460.0,
+            Dialog::Confirm(_) => 500.0,
+            Dialog::RenameTerminal(_) => 400.0,
+            Dialog::FilePreview(_) => 720.0,
+        };
+        let screen_h = ctx.screen_rect().height();
+        let mut close = false;
+        let mut needs_focus = self.focus_dialog_first;
+        self.focus_dialog_first = false;
+        egui::Area::new(Id::new("tp_dialog_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .movable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.elevated)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(shadow)
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        self.render_dialog(
+                            ui,
+                            p,
+                            &mut dialog,
+                            width,
+                            screen_h,
+                            &mut needs_focus,
+                            &mut close,
+                        );
+                    });
+            });
+        if close {
+            self.close_dialog();
+        } else {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        dialog: &mut Dialog,
+        width: f32,
+        screen_h: f32,
+        needs_focus: &mut bool,
+        close: &mut bool,
+    ) {
+        match dialog {
+            Dialog::SshHost(d) => {
+                self.render_ssh_dialog(ui, p, d, width, screen_h, needs_focus, close)
+            }
+            Dialog::DbConfig(d) => {
+                self.render_db_dialog(ui, p, d, width, screen_h, needs_focus, close)
+            }
+            Dialog::GroupName(d) => {
+                self.render_group_dialog(ui, p, d, width, screen_h, needs_focus, close)
+            }
+            Dialog::Move(d) => self.render_move_dialog(ui, p, d, width, close),
+            Dialog::Confirm(d) => self.render_confirm_dialog(ui, p, d, width, close),
+            Dialog::RenameTerminal(d) => {
+                self.render_rename_dialog(ui, p, d, width, needs_focus, close)
+            }
+            Dialog::FilePreview(d) => self.render_preview_dialog(ui, p, d, width, screen_h, close),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ssh_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut SshDialog,
+        width: f32,
+        screen_h: f32,
+        needs_focus: &mut bool,
+        close: &mut bool,
+    ) {
+        let is_edit = d.editing.is_some();
+        dialog_header(
+            ui,
+            p,
+            if is_edit { "编辑 SSH 主机" } else { "添加 SSH 主机" },
+            "只保存非敏感连接信息。密码、私钥、口令与 Agent 信息不会在本批次收集；保存不会连接或测试。",
+            width,
+        );
+        let scroll_h = (screen_h - 300.0).clamp(180.0, 470.0);
+        ScrollArea::vertical()
+            .id_salt("tp_ssh_dialog_scroll")
+            .auto_shrink([false, false])
+            .max_height(scroll_h)
+            .show(ui, |ui| {
+                ui.set_width(width - 12.0);
+                form_label(ui, p, "名称");
+                form_input(ui, p, &mut d.name, "例如：api-01", needs_focus);
+                form_label(ui, p, "主机地址");
+                form_input(ui, p, &mut d.address, "例如：192.0.2.10 或 api.internal", needs_focus);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(300.0);
+                        form_label(ui, p, "端口");
+                        form_input(ui, p, &mut d.port, "22", needs_focus);
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        form_label(ui, p, "登录用户");
+                        form_input(ui, p, &mut d.username, "例如：dev", needs_focus);
+                    });
+                });
+                form_label(ui, p, "环境标记（保存在连接本身，移组不改变）");
+                env_selector(ui, p, &mut d.env);
+                ui.add_space(4.0);
+                form_label(ui, p, "所属分组");
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(GroupKind::Ssh)
+                    .iter()
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                group_combo(ui, p, "tp_ssh_dialog_group", &options, &mut d.group_id);
+                ui.add_space(6.0);
+                note_box(ui, p, "认证方式（密码 / 密钥 / Agent / 交互认证）将在 B02/B03 批次接入；B01 不保存任何凭据。");
+            });
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, save) = dialog_footer(
+            ui,
+            p,
+            if is_edit {
+                "保存修改"
+            } else {
+                "保存主机"
+            },
+            false,
+        );
+        if cancel {
+            *close = true;
+        }
+        if save {
+            let parsed_port = d.port.trim().parse::<u16>().ok().filter(|v| *v > 0);
+            if parsed_port.is_none() {
+                d.error = Some("端口必须是 1–65535 的整数".to_string());
+            } else {
+                let draft = SshHostDraft {
+                    name: d.name.clone(),
+                    address: d.address.clone(),
+                    port: parsed_port.unwrap_or(22),
+                    username: d.username.clone(),
+                    env: d.env,
+                    group_id: d.group_id.clone(),
+                };
+                let editing = d.editing.clone();
+                let result = self.apply_config(|cfg| {
+                    if let Some(id) = editing.clone() {
+                        cfg.update_ssh_host(&id, draft.clone())?;
+                        Ok(id)
+                    } else {
+                        Ok(cfg.add_ssh_host(draft.clone())?.id)
+                    }
+                });
+                match result {
+                    Ok(id) => {
+                        if editing.is_none() || self.active_host.is_none() {
+                            self.active_host = None;
+                            self.selected_ssh_host = Some(id);
+                        }
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "已保存 SSH 主机「{}」（未连接）；本批次不会发起网络连接。",
+                                draft.name.trim()
+                            ),
+                        );
+                        *close = true;
+                    }
+                    Err(e) => d.error = Some(e),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_db_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut DbDialog,
+        width: f32,
+        screen_h: f32,
+        needs_focus: &mut bool,
+        close: &mut bool,
+    ) {
+        let is_edit = d.editing.is_some();
+        dialog_header(
+            ui,
+            p,
+            if is_edit { "编辑数据库连接" } else { "添加数据库连接" },
+            "手动添加非敏感连接配置。不收集密码、令牌或私钥；保存后只显示配置并标记为未连接，不连接、不测试。",
+            width,
+        );
+        let scroll_h = (screen_h - 300.0).clamp(190.0, 480.0);
+        ScrollArea::vertical()
+            .id_salt("tp_db_dialog_scroll")
+            .auto_shrink([false, false])
+            .max_height(scroll_h)
+            .show(ui, |ui| {
+                ui.set_width(width - 12.0);
+                form_label(ui, p, "连接名称");
+                form_input(ui, p, &mut d.name, "例如：orders-postgres", needs_focus);
+                form_label(ui, p, "数据库类型（仅在此表单与配置标签中出现）");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for engine in DbEngine::ALL {
+                        let selected = d.engine == engine;
+                        let button = egui::Button::new(
+                            RichText::new(engine.label())
+                                .font(if selected { font_bold(12.0) } else { font_ui(12.0) })
+                                .color(if selected { p.accent_text } else { p.text_muted }),
+                        )
+                        .fill(if selected { p.accent_soft } else { p.button })
+                        .stroke(if selected { Stroke::new(1.0, p.accent) } else { Stroke::new(1.0, p.border) })
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if ui.add(button).clicked() && d.engine != engine {
+                            let old_default = d.engine.default_port().map(|v| v.to_string()).unwrap_or_default();
+                            let new_default = engine.default_port().map(|v| v.to_string()).unwrap_or_default();
+                            if d.port.trim().is_empty() || d.port.trim() == old_default {
+                                d.port = new_default;
+                            }
+                            if engine.is_file_based() {
+                                d.port.clear();
+                            }
+                            d.engine = engine;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if d.engine.is_file_based() {
+                    form_label(ui, p, "数据库文件路径（仅保存路径，不会打开文件）");
+                    form_input(ui, p, &mut d.database, "例如：/data/sample.sqlite", needs_focus);
+                    note_box(ui, p, "SQLite 为本地文件型数据库，不需要主机、端口或用户名。B01 不会读取或创建该文件，它也不会与应用配置库混用。");
+                } else {
+                    form_label(ui, p, "主机地址");
+                    form_input(ui, p, &mut d.host, "例如：db.internal 或 192.0.2.30", needs_focus);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(150.0);
+                            form_label(ui, p, "端口");
+                            form_input(ui, p, &mut d.port, "默认端口", needs_focus);
+                        });
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            form_label(ui, p, "用户（可选）");
+                            form_input(ui, p, &mut d.username, "例如：app", needs_focus);
+                        });
+                    });
+                    form_label(ui, p, if d.engine == DbEngine::Oracle { "服务名（可选）" } else if d.engine == DbEngine::Redis { "逻辑库 / 备注（可选）" } else { "数据库 / 默认库（可选）" });
+                    form_input(ui, p, &mut d.database, "例如：orders", needs_focus);
+                    let _ = d.engine.is_file_based();
+                }
+                ui.add_space(4.0);
+                form_label(ui, p, "所属分组（数据库分组与 SSH 分组互不影响）");
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(GroupKind::Database)
+                    .iter()
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                group_combo(ui, p, "tp_db_dialog_group", &options, &mut d.group_id);
+                ui.add_space(6.0);
+                note_box(ui, p, "保存后的状态固定为「未连接」。B01 没有驱动、不会扫描网络、不会自动连接，也不显示任何虚构的测试成功或库表对象。");
+            });
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, save) = dialog_footer(
+            ui,
+            p,
+            if is_edit {
+                "保存修改"
+            } else {
+                "保存连接"
+            },
+            false,
+        );
+        if cancel {
+            *close = true;
+        }
+        if save {
+            let port_value: Result<Option<u16>, &str> =
+                if d.engine.is_file_based() || d.port.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    match d.port.trim().parse::<u16>().ok().filter(|v| *v > 0) {
+                        Some(v) => Ok(Some(v)),
+                        None => Err("端口必须是 1–65535 的整数"),
+                    }
+                };
+            match port_value {
+                Err(msg) => d.error = Some(msg.to_string()),
+                Ok(port) => {
+                    let draft = DbConfigDraft {
+                        name: d.name.clone(),
+                        engine: d.engine,
+                        host: d.host.clone(),
+                        port,
+                        username: d.username.clone(),
+                        database: d.database.clone(),
+                        group_id: d.group_id.clone(),
+                    };
+                    let editing = d.editing.clone();
+                    let result = self.apply_config(|cfg| {
+                        if let Some(id) = editing.clone() {
+                            cfg.update_db_config(&id, draft.clone())?;
+                            Ok(id)
+                        } else {
+                            Ok(cfg.add_db_config(draft.clone())?.id)
+                        }
+                    });
+                    match result {
+                        Ok(id) => {
+                            self.selected_db = Some(id);
+                            self.mode = Mode::Database;
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!(
+                                    "已保存数据库连接「{}」（未连接）；仅保存本机配置，不连接、不测试，也未启动任何驱动。",
+                                    draft.name.trim()
+                                ),
+                            );
+                            *close = true;
+                        }
+                        Err(e) => d.error = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_group_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut GroupDialog,
+        width: f32,
+        screen_h: f32,
+        needs_focus: &mut bool,
+        close: &mut bool,
+    ) {
+        let _ = screen_h;
+        let is_edit = d.editing.is_some();
+        dialog_header(
+            ui,
+            p,
+            if is_edit {
+                "重命名分组"
+            } else {
+                "新建分组"
+            },
+            "SSH 分组与数据库分组互不影响；同一级下不能重名。删除分组只移动成员，不删除连接。",
+            width,
+        );
+        form_label(ui, p, "分组名称");
+        let resp = form_input(ui, p, &mut d.name, "例如：测试环境", needs_focus);
+        let _ = resp;
+        if !is_edit {
+            ui.add_space(4.0);
+            form_label(ui, p, "上级分组");
+            let options: Vec<(String, String)> = self
+                .config
+                .groups_of(d.kind)
+                .iter()
+                .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                .collect();
+            group_combo(ui, p, "tp_group_dialog_parent", &options, &mut d.parent_id);
+        } else {
+            ui.add_space(4.0);
+            let path = d
+                .parent_id
+                .as_deref()
+                .map(|id| self.config.group_path(id))
+                .unwrap_or_else(|| "顶层（未分组）".to_string());
+            ui.label(
+                RichText::new(format!("当前上级：{path}"))
+                    .font(font_ui(11.8))
+                    .color(p.text_muted),
+            );
+        }
+        ui.add_space(6.0);
+        note_box(
+            ui,
+            p,
+            "分组只用于组织配置；移动或重命名分组不会改变连接的环境标记、身份或工作区。",
+        );
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, save) = dialog_footer(
+            ui,
+            p,
+            if is_edit {
+                "保存名称"
+            } else {
+                "创建分组"
+            },
+            false,
+        );
+        if cancel {
+            *close = true;
+        }
+        if save {
+            let kind = d.kind;
+            let editing = d.editing.clone();
+            let parent = d.parent_id.clone();
+            let name = d.name.clone();
+            let result = self.apply_config(|cfg| {
+                if let Some(id) = editing.clone() {
+                    cfg.rename_group(kind, &id, &name)?;
+                    Ok(id)
+                } else {
+                    Ok(cfg.add_group(kind, &name, parent.as_deref())?.id)
+                }
+            });
+            match result {
+                Ok(_) => {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        if is_edit {
+                            format!("已重命名分组为「{}」。", d.name.trim())
+                        } else {
+                            format!("已创建{}分组「{}」。", kind.label(), d.name.trim())
+                        },
+                    );
+                    *close = true;
+                }
+                Err(e) => d.error = Some(e),
+            }
+        }
+    }
+
+    fn render_move_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut MoveDialog,
+        width: f32,
+        close: &mut bool,
+    ) {
+        let (title, object_label, options, note) = match &d.target {
+            MoveItem::Group { kind, id } => {
+                let label = format!("{} 分组「{}」", kind.label(), self.config.group_path(id));
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(*kind)
+                    .iter()
+                    .filter(|g| !self.config.is_same_or_descendant(&g.id, id))
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                (
+                    "移动分组".to_string(),
+                    label,
+                    options,
+                    "移动只改变分组的上级；成员、子组、环境标记和后台工作区保持不变。不能把分组移动到它自己或子分组下。",
+                )
+            }
+            MoveItem::SshHost { id } => {
+                let name = self
+                    .config
+                    .host(id)
+                    .map(|h| format!("SSH 主机「{}」", h.name))
+                    .unwrap_or_else(|| "SSH 主机".into());
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(GroupKind::Ssh)
+                    .iter()
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                ("移动 SSH 主机".to_string(), name, options, "移组只改变归属：不改变环境标记、连接 ID、地址或已打开的工作区，也不会重新连接。")
+            }
+            MoveItem::DbConfig { id } => {
+                let name = self
+                    .config
+                    .db_config(id)
+                    .map(|c| format!("数据库连接「{}」", c.name))
+                    .unwrap_or_else(|| "数据库连接".into());
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(GroupKind::Database)
+                    .iter()
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                (
+                    "移动数据库连接".to_string(),
+                    name,
+                    options,
+                    "移组不改变连接路径、类型或隧道绑定；不会自动连接或重新绑定任何查询。",
+                )
+            }
+        };
+        dialog_header(
+            ui,
+            p,
+            &title,
+            "移动只改变归属，不改变连接身份、环境标记或后台工作区。",
+            width,
+        );
+        ui.label(
+            RichText::new(format!("对象：{object_label}"))
+                .font(font_bold(12.6))
+                .color(p.text),
+        );
+        ui.add_space(6.0);
+        form_label(ui, p, "目标分组");
+        group_combo(ui, p, "tp_move_dialog_dest", &options, &mut d.destination);
+        ui.add_space(6.0);
+        note_box(ui, p, note);
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, save) = dialog_footer(ui, p, "移动", false);
+        if cancel {
+            *close = true;
+        }
+        if save {
+            let target = d.target.clone();
+            let destination = d.destination.clone();
+            let result = self.apply_config(|cfg| {
+                match &target {
+                    MoveItem::Group { kind, id } => {
+                        cfg.move_group(*kind, id, destination.as_deref())?
+                    }
+                    MoveItem::SshHost { id } => cfg.move_ssh_host(id, destination.as_deref())?,
+                    MoveItem::DbConfig { id } => cfg.move_db_config(id, destination.as_deref())?,
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => {
+                    let dest = destination
+                        .as_deref()
+                        .map(|id| format!("「{}」", self.config.group_path(id)))
+                        .unwrap_or_else(|| "未分组".to_string());
+                    self.set_notice(NoticeKind::Success, format!("已移动{object_label} 至 {dest}；未删除、未重新连接，也未改变环境标记。"));
+                    *close = true;
+                }
+                Err(e) => d.error = Some(e),
+            }
+        }
+    }
+
+    fn render_confirm_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut ConfirmDialog,
+        width: f32,
+        close: &mut bool,
+    ) {
+        dialog_header(
+            ui,
+            p,
+            &d.title,
+            "请核对目标与影响范围；取消不会修改任何数据。",
+            width,
+        );
+        for line in &d.lines {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, p.warn);
+                ui.add(
+                    egui::Label::new(RichText::new(line).font(font_ui(12.4)).color(p.text))
+                        .wrap_mode(TextWrapMode::Wrap),
+                );
+            });
+            ui.add_space(2.0);
+        }
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, confirm) = dialog_footer(ui, p, &d.confirm_label, true);
+        if cancel {
+            *close = true;
+        }
+        if confirm {
+            match &d.action {
+                ConfirmAction::DeleteGroup { kind, id } => {
+                    let kind = *kind;
+                    let id = id.clone();
+                    let result = self.apply_config(|cfg| cfg.delete_group(kind, &id));
+                    match result {
+                        Ok(report) => {
+                            self.collapsed_groups.remove(&report.group_id);
+                            let dest = report
+                                .new_parent_id
+                                .as_deref()
+                                .map(|pid| format!("「{}」", self.config.group_path(pid)))
+                                .unwrap_or_else(|| "顶层（未分组）".to_string());
+                            let members = if kind == GroupKind::Ssh {
+                                format!("{} 个 SSH 主机配置", report.moved_ssh_hosts)
+                            } else {
+                                format!("{} 个数据库连接配置", report.moved_db_configs)
+                            };
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!(
+                                    "已删除分组「{}」；{} 个子组、{} 已移至 {dest}；未删除任何连接或工作区，也未重新连接。",
+                                    report.group_name, report.moved_subgroups, members
+                                ),
+                            );
+                            *close = true;
+                        }
+                        Err(e) => d.error = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_rename_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut RenameDialog,
+        width: f32,
+        needs_focus: &mut bool,
+        close: &mut bool,
+    ) {
+        dialog_header(
+            ui,
+            p,
+            "重命名页签",
+            "名称只属于此终端页签，并只在本次运行的演示工作区中保留。",
+            width,
+        );
+        form_label(ui, p, "页签名称");
+        form_input(ui, p, &mut d.name, "例如：日志", needs_focus);
+        if let Some(err) = &d.error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .font(font_ui(12.0))
+                    .color(p.danger),
+            );
+        }
+        footer_line(ui, p, width);
+        let (cancel, save) = dialog_footer(ui, p, "重命名", false);
+        if cancel {
+            *close = true;
+        }
+        if save {
+            match self
+                .runtime
+                .rename_terminal(&d.host_id, &d.terminal_id, &d.name)
+            {
+                Ok(()) => {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("页签已重命名为「{}」。", d.name.trim()),
+                    );
+                    *close = true;
+                }
+                Err(msg) => d.error = Some(msg.to_string()),
+            }
+        }
+    }
+
+    fn render_preview_dialog(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        d: &mut PreviewDialog,
+        width: f32,
+        screen_h: f32,
+        close: &mut bool,
+    ) {
+        dialog_header(
+            ui,
+            p,
+            "只读预览（演示文件）",
+            "来自演示虚拟文件系统，不是真实远端文件；B04 才接入真实 SFTP 文件管理与编辑。",
+            width,
+        );
+        let host_name = self
+            .config
+            .host(&d.host_id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| "演示主机".into());
+        Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(width - 22.0);
+                let label = ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{host_name}:{}", d.path))
+                            .font(font_mono(12.0))
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
+                label.on_hover_text(format!("{host_name}:{}", d.path));
+            });
+        ui.add_space(8.0);
+        let content_h = (screen_h - 280.0).clamp(180.0, 480.0);
+        Frame::new()
+            .fill(p.terminal_bg)
+            .stroke(Stroke::new(1.0, p.terminal_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(width - 30.0);
+                ScrollArea::both()
+                    .id_salt("tp_preview_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(content_h)
+                    .show(ui, |ui| match &d.content {
+                        Some(text) => {
+                            for line in text.lines() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if line.is_empty() { " " } else { line })
+                                            .font(font_mono(12.4))
+                                            .color(p.terminal_text),
+                                    )
+                                    .wrap_mode(TextWrapMode::Extend),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("此演示文件只有目录元数据，没有可预览的文本内容。B01 不读取真实文件，也不会保存任何修改。")
+                                        .font(font_ui(12.3))
+                                        .color(p.terminal_muted),
+                                )
+                                .wrap_mode(TextWrapMode::Wrap),
+                            );
+                        }
+                    });
+            });
+        footer_line(ui, p, width);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("只读 · 不会写入或上传")
+                    .font(font_ui(11.0))
+                    .color(p.text_faint),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, "关闭").clicked() {
+                    *close = true;
+                }
+            });
+        });
+    }
+}
+
+// -------------------------------------------------------------- shared helpers
+
+fn dialog_header(ui: &mut Ui, p: &Palette, title: &str, subtitle: &str, width: f32) {
+    ui.label(RichText::new(title).font(font_bold(19.0)).color(p.text));
+    ui.add_space(3.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(subtitle)
+                .font(font_ui(11.8))
+                .color(p.text_muted),
+        )
+        .wrap_mode(TextWrapMode::Wrap),
+    );
+    ui.add_space(8.0);
+    let _ = width;
+    let y = ui.cursor().top();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    ui.add_space(8.0);
+}
+
+fn form_label(ui: &mut Ui, p: &Palette, label: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(label).font(font_ui(11.8)).color(p.text_muted));
+    ui.add_space(1.0);
+}
+
+fn form_input(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut String,
+    hint: &str,
+    needs_focus: &mut bool,
+) -> egui::Response {
+    let resp = ui.add(
+        egui::TextEdit::singleline(value)
+            .font(font_ui(13.0))
+            .text_color(p.text)
+            .background_color(p.input_bg)
+            .desired_width(f32::INFINITY)
+            .margin(Margin::symmetric(8, 7))
+            .hint_text(RichText::new(hint).font(font_ui(12.2)).color(p.text_faint)),
+    );
+    if *needs_focus {
+        resp.request_focus();
+        *needs_focus = false;
+    }
+    resp
+}
+
+fn env_selector(ui: &mut Ui, p: &Palette, env: &mut EnvTag) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for option in EnvTag::ALL {
+            let selected = *env == option;
+            let (fg, bg) = env_colors(p, option);
+            let button = egui::Button::new(
+                RichText::new(option.label())
+                    .font(if selected {
+                        font_bold(12.0)
+                    } else {
+                        font_ui(12.0)
+                    })
+                    .color(if selected { fg } else { p.text_muted }),
+            )
+            .fill(if selected { bg } else { p.button })
+            .stroke(if selected {
+                Stroke::new(1.0, fg)
+            } else {
+                Stroke::new(1.0, p.border)
+            })
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 28.0));
+            if ui.add(button).clicked() {
+                *env = option;
+            }
+        }
+    });
+}
+
+fn group_combo(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    options: &[(String, String)],
+    selected: &mut Option<String>,
+) {
+    let selected_label = selected
+        .as_deref()
+        .and_then(|id| {
+            options
+                .iter()
+                .find(|(oid, _)| oid == id)
+                .map(|(_, path)| path.clone())
+        })
+        .unwrap_or_else(|| "未分组".to_string());
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(280.0)
+        .selected_text(
+            RichText::new(selected_label)
+                .font(font_ui(12.6))
+                .color(p.text),
+        )
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                selected,
+                None,
+                RichText::new("未分组").font(font_ui(12.4)).color(p.text),
+            );
+            for (id, path) in options {
+                ui.selectable_value(
+                    selected,
+                    Some(id.clone()),
+                    RichText::new(path).font(font_ui(12.4)).color(p.text),
+                );
+            }
+        });
+}
+
+fn note_box(ui: &mut Ui, p: &Palette, text: &str) {
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(text).font(font_ui(11.3)).color(p.text_muted))
+                    .wrap_mode(TextWrapMode::Wrap),
+            );
+        });
+}
+
+fn footer_line(ui: &mut Ui, p: &Palette, _width: f32) {
+    ui.add_space(8.0);
+    let y = ui.cursor().top();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    ui.add_space(8.0);
+}
+
+fn dialog_footer(ui: &mut Ui, p: &Palette, confirm_label: &str, danger: bool) -> (bool, bool) {
+    let mut cancel = false;
+    let mut confirm = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let r = if danger {
+                danger_button(ui, p, confirm_label)
+            } else {
+                primary_button(ui, p, confirm_label)
+            };
+            if r.clicked() {
+                confirm = true;
+            }
+            let c = secondary_button(ui, p, "取消");
+            if c.clicked() {
+                cancel = true;
+            }
+        });
+    });
+    (cancel, confirm)
+}

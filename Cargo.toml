@@ -1,0 +1,35 @@
+[package]
+name = "termpier"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+description = "TermPier（栈港）— 按服务器组织终端、文件和数据库的免费桌面工作台"
+
+[lib]
+name = "termpier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "termpier"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+egui = { version = "0.31.1", default-features = false, features = ["default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.dev]
+opt-level = 0
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,1044 @@
+//! Desktop application shell: state, update loop, action routing and overlays.
+
+mod chrome;
+mod database;
+mod dialogs;
+mod files;
+mod overlays;
+#[cfg(debug_assertions)]
+mod selftest;
+mod settings_ui;
+mod ssh;
+mod system;
+mod terminal;
+mod tree;
+mod widgets;
+
+use self::dialogs::*;
+use crate::cli::{self, CliAction, CliOptions, RunConfig};
+use crate::config::ConfigState;
+use crate::demo;
+use crate::layout::{self, Side};
+use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
+use crate::model::*;
+use crate::shortcuts::{self, FocusRegion, Key, KeyInput, Platform, ShortcutAction};
+use crate::store::{Profile, Store};
+use crate::theme::{self, FontInstall, Palette};
+use crate::workspace::Runtime;
+use eframe::CreationContext;
+use egui::{Context, Rect};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticeKind {
+    Info,
+    Success,
+    Warn,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Notice {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DividerDrag {
+    pub side: Side,
+    pub start_width: f32,
+    pub start_pointer_x: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SystemTab {
+    Overview,
+    Processes,
+    Docker,
+    Services,
+}
+
+pub struct TermPierApp {
+    pub(super) config: ConfigState,
+    pub(super) store: Store,
+    pub(super) profile: Profile,
+    pub(super) demo: bool,
+    pub(super) platform: Platform,
+    pub(super) runtime: Runtime,
+    pub(super) mode: Mode,
+    pub(super) settings: Settings,
+    pub(super) layouts: HashMap<String, LayoutPrefs>,
+    pub(super) fonts: FontInstall,
+    /// Selected configuration host in normal mode (or a non-demo config selected in demo mode).
+    pub(super) selected_ssh_host: Option<String>,
+    /// Active demo workspace host id. Normal mode never has a live workspace in B01.
+    pub(super) active_host: Option<String>,
+    pub(super) selected_db: Option<String>,
+    /// Temporary per-host focus mode. Never persisted.
+    pub(super) focus_hosts: HashSet<String>,
+    /// Temporary drawer opened by narrow-window interaction. Never persisted.
+    pub(super) open_drawer: Option<Side>,
+    pub(super) open_menu: Option<OpenMenu>,
+    pub(super) menu_rect: Option<Rect>,
+    pub(super) host_switcher_open: bool,
+    pub(super) switcher_anchor: Option<[f32; 2]>,
+    pub(super) switcher_rect: Option<Rect>,
+    pub(super) switcher_button_rect: Option<Rect>,
+    dialog: Option<Dialog>,
+    pub(super) settings_open: bool,
+    pub(super) notice: Option<Notice>,
+    pub(super) collapsed_groups: HashSet<String>,
+    pub(super) system_tab: SystemTab,
+    pub(super) divider_drag: Option<DividerDrag>,
+    pub(super) pending_focus_terminal: bool,
+    pub(super) focus_dialog_first: bool,
+    pub(super) ime_composing: bool,
+    pub(super) last_focus_region: FocusRegion,
+    pub(super) terminal_input_focused: bool,
+    pub(super) measured_char_width: f32,
+    pub(super) terminal_min_width: f32,
+    pub(super) grid_cols: usize,
+    pub(super) grid_rows: usize,
+    pub(super) last_content_width: f32,
+    /// Set when the user clicked a host/mode that changes the menu scope.
+    pub(super) suppress_shortcuts_once: bool,
+    /// Optional developer/self-test screenshot sink enabled by TERMPIER_SCREENSHOT_DIR.
+    screenshot_dir: Option<PathBuf>,
+    screenshot_counter: u32,
+}
+
+type InitResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Entry point called from main. Parses CLI, opens the native window and runs
+/// the B01 desktop application. Does not touch the network.
+pub fn run() -> eframe::Result<()> {
+    let options: CliOptions = match cli::parse_env_args() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    match options.action {
+        CliAction::Help => {
+            print!("{}", cli::usage());
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("{}", cli::version_text());
+            return Ok(());
+        }
+        CliAction::Run => {}
+    }
+    let run_config = RunConfig::from_options(&options);
+    let (initial_width, initial_height) = initial_window_size();
+    eprintln!(
+        "TermPier B01 | profile={} | data_dir={} | 真实 SSH/数据库连接尚未接入",
+        run_config.profile.label(),
+        run_config.profile_dir.display()
+    );
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([initial_width, initial_height])
+        .with_min_inner_size([720.0, 440.0])
+        .with_title("TermPier（栈港）");
+    let native_options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "TermPier",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(TermPierApp::new(cc, run_config)?))),
+    )
+}
+
+/// Initial logical window size. On Windows this fits the current work area so
+/// a high-DPI small display still shows the whole window; elsewhere 1440x900
+/// is requested and the window manager may clamp it.
+fn initial_window_size() -> (f32, f32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::HiDpi::{
+            GetDpiForSystem, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let ok = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut work as *mut RECT as *mut core::ffi::c_void,
+                0,
+            );
+            let dpi = GetDpiForSystem() as f32;
+            if ok != 0 && dpi > 0.0 {
+                let scale = dpi / 96.0;
+                let available_w = (work.right - work.left) as f32 / scale;
+                let available_h = (work.bottom - work.top) as f32 / scale;
+                let width = (available_w - 12.0).clamp(720.0, 1440.0);
+                // Leave room for the native title bar inside the work area.
+                let height = (available_h - 44.0).clamp(440.0, 900.0);
+                return (width, height);
+            }
+        }
+    }
+    (1440.0, 900.0)
+}
+
+impl TermPierApp {
+    pub fn new(cc: &CreationContext<'_>, run: RunConfig) -> InitResult<Self> {
+        let fonts = theme::install_fonts(&cc.egui_ctx);
+        let store = Store::open(&run.db_path, run.profile)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+        let config = store
+            .load_config()
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+        let settings = store.load_settings().unwrap_or_default().sanitized();
+        let layouts = store.load_layouts().unwrap_or_default();
+        let mut runtime = Runtime::new();
+        if run.demo {
+            for host in &config.ssh_hosts {
+                if demo::host_info(&host.id).is_some() {
+                    runtime.ensure_demo_workspace(&host.id);
+                }
+            }
+        }
+        let active_host = if run.demo {
+            config
+                .ssh_hosts
+                .iter()
+                .find(|h| demo::host_info(&h.id).is_some())
+                .map(|h| h.id.clone())
+        } else {
+            None
+        };
+        let selected_ssh_host = if active_host.is_some() {
+            None
+        } else {
+            config.ssh_hosts.first().map(|h| h.id.clone())
+        };
+        let selected_db = config.db_configs.first().map(|c| c.id.clone());
+        let measured_char_width = 8.1_f32;
+        let terminal_min_width = layout::terminal_min_width(measured_char_width, 44.0);
+        let pending_focus_terminal = active_host.is_some();
+        let app = Self {
+            config,
+            store,
+            profile: run.profile,
+            demo: run.demo,
+            platform: Platform::current(),
+            runtime,
+            mode: Mode::Ssh,
+            settings,
+            layouts,
+            fonts,
+            selected_ssh_host,
+            active_host,
+            selected_db,
+            focus_hosts: HashSet::new(),
+            open_drawer: None,
+            open_menu: None,
+            menu_rect: None,
+            host_switcher_open: false,
+            switcher_anchor: None,
+            switcher_rect: None,
+            switcher_button_rect: None,
+            dialog: None,
+            settings_open: false,
+            notice: None,
+            collapsed_groups: HashSet::new(),
+            system_tab: SystemTab::Overview,
+            divider_drag: None,
+            pending_focus_terminal,
+            focus_dialog_first: false,
+            ime_composing: false,
+            last_focus_region: FocusRegion::Other,
+            terminal_input_focused: false,
+            measured_char_width,
+            terminal_min_width,
+            grid_cols: 80,
+            grid_rows: 24,
+            last_content_width: 1440.0,
+            suppress_shortcuts_once: false,
+            screenshot_dir: {
+                let dir = std::env::var_os("TERMPIER_SCREENSHOT_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from);
+                if let Some(dir) = &dir {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                dir
+            },
+            screenshot_counter: 0,
+        };
+        #[cfg(debug_assertions)]
+        let app = {
+            let mut app = app;
+            if let Ok(scenario) = std::env::var("TERMPIER_SELFTEST") {
+                app.apply_selftest_scenario(&scenario);
+            }
+            app
+        };
+        Ok(app)
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    pub(super) fn set_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            kind,
+            expires_at: Instant::now() + Duration::from_millis(4800),
+        });
+    }
+
+    pub(super) fn menu_context(&self) -> MenuContext<'_> {
+        let active_host = if self.mode == Mode::Ssh {
+            self.active_host.as_deref()
+        } else {
+            None
+        };
+        MenuContext {
+            active_mode: self.mode,
+            active_host,
+            demo: self.demo,
+            config: &self.config,
+            runtime: &self.runtime,
+            settings: &self.settings,
+            platform: self.platform,
+        }
+    }
+
+    pub(super) fn open_menu(&mut self, target: MenuTarget, pos: [f32; 2]) {
+        if self.dialog.is_some() || self.settings_open {
+            return;
+        }
+        let menu = {
+            let ctx = self.menu_context();
+            OpenMenu::capture(target, pos, &ctx)
+        };
+        self.open_menu = Some(menu);
+        self.menu_rect = None;
+    }
+
+    pub(super) fn close_menu(&mut self) {
+        self.open_menu = None;
+        self.menu_rect = None;
+    }
+
+    fn is_menu_valid(&self) -> bool {
+        match &self.open_menu {
+            Some(menu) => {
+                let ctx = self.menu_context();
+                menu.is_valid(&ctx)
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn active_workspace_host(&self) -> Option<&str> {
+        if self.mode == Mode::Ssh && self.demo {
+            self.active_host
+                .as_deref()
+                .filter(|h| self.runtime.workspace(h).is_some())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn layout_for(&self, host_id: &str) -> LayoutPrefs {
+        self.layouts
+            .get(host_id)
+            .copied()
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub(super) fn set_layout_in_memory(&mut self, host_id: &str, prefs: LayoutPrefs) {
+        self.layouts.insert(host_id.to_string(), prefs.sanitized());
+    }
+
+    pub(super) fn persist_layout(&mut self, host_id: &str) {
+        let prefs = self.layout_for(host_id);
+        if let Err(e) = self.store.save_layout(host_id, &prefs) {
+            self.set_notice(NoticeKind::Warn, format!("布局保存失败：{e}"));
+        }
+    }
+
+    pub(super) fn reset_all_layouts(&mut self) {
+        self.layouts.clear();
+        if let Err(e) = self.store.clear_layouts() {
+            self.set_notice(NoticeKind::Warn, format!("布局重置保存失败：{e}"));
+            return;
+        }
+        self.focus_hosts.clear();
+        self.open_drawer = None;
+        self.divider_drag = None;
+        self.close_menu();
+        self.set_notice(
+            NoticeKind::Success,
+            "已恢复所有主机的默认布局；连接、分组和设置未受影响。",
+        );
+    }
+
+    pub(super) fn reset_layout_for_host(&mut self, host_id: &str) {
+        self.layouts.remove(host_id);
+        self.focus_hosts.remove(host_id);
+        if self.active_host.as_deref() == Some(host_id) {
+            self.open_drawer = None;
+        }
+        self.divider_drag = None;
+        match self.store.save_layout(host_id, &LayoutPrefs::default()) {
+            Ok(()) => self.set_notice(
+                NoticeKind::Success,
+                "已恢复此主机的默认布局：左侧 256、右侧 280，两侧展开。",
+            ),
+            Err(e) => self.set_notice(NoticeKind::Warn, format!("布局重置保存失败：{e}")),
+        }
+    }
+
+    pub(super) fn save_settings(&mut self) {
+        if let Err(e) = self.store.save_settings(&self.settings) {
+            self.set_notice(NoticeKind::Warn, format!("设置保存失败：{e}"));
+        }
+    }
+
+    fn close_transient_overlays(&mut self) {
+        self.close_menu();
+        self.host_switcher_open = false;
+        self.switcher_rect = None;
+        self.open_drawer = None;
+        self.divider_drag = None;
+    }
+
+    pub(super) fn switch_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.close_transient_overlays();
+        if mode == Mode::Ssh {
+            self.pending_focus_terminal = self.active_host.is_some();
+        }
+        self.system_tab = SystemTab::Overview;
+    }
+
+    /// Opens a host row: demo hosts restore their existing workspace state;
+    /// any other host shows its saved configuration only (never connects).
+    pub(super) fn open_ssh_host(&mut self, id: &str) {
+        let is_workspace = self.demo && self.runtime.workspace(id).is_some();
+        if is_workspace {
+            self.active_host = Some(id.to_string());
+            self.selected_ssh_host = None;
+            self.pending_focus_terminal = true;
+        } else {
+            self.active_host = None;
+            self.selected_ssh_host = Some(id.to_string());
+            self.pending_focus_terminal = false;
+        }
+        self.close_transient_overlays();
+        self.system_tab = SystemTab::Overview;
+    }
+
+    pub(super) fn select_db(&mut self, id: &str) {
+        self.selected_db = Some(id.to_string());
+        self.close_transient_overlays();
+    }
+
+    // --------------------------------------------------------------- shortcuts
+
+    fn update_ime_state(&mut self, ctx: &Context) {
+        let events = ctx.input(|i| i.events.clone());
+        let mut composing = self.ime_composing;
+        for ev in &events {
+            if let egui::Event::Ime(ime) = ev {
+                match ime {
+                    egui::ImeEvent::Preedit(text) => composing = !text.is_empty(),
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
+                    egui::ImeEvent::Enabled => {}
+                }
+            }
+        }
+        self.ime_composing = composing;
+    }
+
+    fn map_egui_key(key: egui::Key) -> Key {
+        match key {
+            egui::Key::C => Key::Char('c'),
+            egui::Key::V => Key::Char('v'),
+            egui::Key::T => Key::Char('t'),
+            egui::Key::W => Key::Char('w'),
+            egui::Key::F => Key::Char('f'),
+            egui::Key::Comma => Key::Char(','),
+            egui::Key::F10 => Key::F10,
+            egui::Key::Escape => Key::Escape,
+            egui::Key::Enter => Key::Enter,
+            egui::Key::Tab => Key::Tab,
+            _ => Key::Other,
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &Context) {
+        if self.suppress_shortcuts_once {
+            self.suppress_shortcuts_once = false;
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let focus = self.last_focus_region;
+        let mut action: Option<ShortcutAction> = None;
+        for ev in &events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            {
+                let input = KeyInput {
+                    platform: self.platform,
+                    key: Self::map_egui_key(*key),
+                    ctrl: modifiers.ctrl,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    meta: modifiers.mac_cmd,
+                    focus,
+                    ime_composing: self.ime_composing,
+                };
+                if let Some(a) = shortcuts::route_key(input) {
+                    action = Some(a);
+                    break;
+                }
+            }
+        }
+        if let Some(action) = action {
+            self.apply_shortcut(action, ctx);
+        }
+    }
+
+    fn apply_shortcut(&mut self, action: ShortcutAction, ctx: &Context) {
+        use ShortcutAction::*;
+        match action {
+            OpenSettings => self.open_settings(),
+            NewTerminal => {
+                if let Some(host) = self.active_workspace_host().map(str::to_string) {
+                    if let Some(id) = self.runtime.copy_terminal(&host) {
+                        self.pending_focus_terminal = true;
+                        self.set_notice(NoticeKind::Success, format!("已复制终端：在同一主机内新建独立页签（{id} 为演示页，不会复制输入或输出）。"));
+                    }
+                } else {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "当前没有打开的 SSH 工作区；真实 SSH 连接将在 B02 批次接入。",
+                    );
+                }
+            }
+            CloseTab => {
+                let target = self
+                    .active_workspace_host()
+                    .map(str::to_string)
+                    .and_then(|host| {
+                        self.runtime
+                            .workspace(&host)
+                            .and_then(|ws| ws.active_terminal.clone())
+                            .map(|tid| (host, tid))
+                    });
+                if let Some((host, tid)) = target {
+                    if let Some(ws) = self.runtime.workspace(&host) {
+                        if let Some(title) = ws.terminal(&tid).map(|t| t.title.clone()) {
+                            self.runtime.close_terminal(&host, &tid);
+                            self.pending_focus_terminal = true;
+                            self.set_notice(
+                                NoticeKind::Info,
+                                format!("已关闭当前页签「{title}」；其余页签和主机保持不变。"),
+                            );
+                        }
+                    }
+                }
+            }
+            Interrupt => {
+                let host = self.active_workspace_host().map(str::to_string);
+                if let Some(host) = host {
+                    if let Some(ws) = self.runtime.workspace_mut(&host) {
+                        if let Some(term) = ws.active_terminal_mut() {
+                            term.input.clear();
+                            term.lines.push(crate::workspace::TerminalLine::new(
+                                crate::workspace::LineKind::System,
+                                "^C",
+                            ));
+                            term.scroll_to_bottom = true;
+                        }
+                    }
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "已向演示终端发送中断（^C）；不涉及任何真实进程。",
+                    );
+                }
+            }
+            CopyTerminalText => {
+                self.set_notice(
+                    NoticeKind::Info,
+                    "演示终端没有真实文本选区；复制/中断的快捷键路由已生效，真实终端复制随 B02 接入。",
+                );
+            }
+            PasteTerminalText => {
+                self.set_notice(
+                    NoticeKind::Info,
+                    "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
+                );
+            }
+            Find => {
+                self.set_notice(NoticeKind::Info, "终端查找将在 B02 批次接入。");
+            }
+            ContextMenu => {
+                if self.open_menu.is_none() {
+                    let pos = [ctx.screen_rect().center().x - 60.0, 140.0];
+                    let target = if self.mode == Mode::Ssh {
+                        match (
+                            self.active_workspace_host(),
+                            self.runtime
+                                .workspace(self.active_workspace_host().unwrap_or(""))
+                                .and_then(|w| w.active_terminal.clone()),
+                        ) {
+                            (Some(host), Some(term)) => Some(MenuTarget::TerminalTab {
+                                host_id: host.to_string(),
+                                terminal_id: term,
+                            }),
+                            _ => Some(MenuTarget::TreeBlank {
+                                kind: GroupKind::Ssh,
+                            }),
+                        }
+                    } else {
+                        Some(MenuTarget::TreeBlank {
+                            kind: GroupKind::Database,
+                        })
+                    };
+                    if let Some(target) = target {
+                        self.open_menu(target, pos);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_escape(&mut self) {
+        // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
+        if self.dialog.is_some() {
+            self.dialog = None;
+            self.focus_dialog_first = false;
+            return;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            return;
+        }
+        if self.open_menu.is_some() {
+            self.close_menu();
+            return;
+        }
+        if self.host_switcher_open {
+            self.host_switcher_open = false;
+            self.switcher_rect = None;
+            return;
+        }
+        if self.open_drawer.is_some() {
+            self.open_drawer = None;
+            return;
+        }
+        if let Some(host) = self.active_host.clone() {
+            self.focus_hosts.remove(&host);
+        }
+    }
+
+    fn dismiss_on_pointer_press(&mut self, ctx: &Context) {
+        let pressed = ctx.input(|i| i.pointer.any_pressed());
+        if !pressed {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let inside = |r: Option<Rect>| r.map(|r| r.contains(pos)).unwrap_or(false);
+        if self.open_menu.is_some() && !inside(self.menu_rect) {
+            self.close_menu();
+        }
+        if self.host_switcher_open
+            && !inside(self.switcher_rect)
+            && !inside(self.switcher_button_rect)
+        {
+            self.host_switcher_open = false;
+            self.switcher_rect = None;
+        }
+    }
+
+    // ------------------------------------------------------------ menu actions
+
+    pub(super) fn perform_action(&mut self, action: MenuAction, ctx: &Context) {
+        self.close_menu();
+        match action {
+            MenuAction::NewGroup { kind, parent_id } => {
+                self.open_group_dialog(kind, None, parent_id);
+            }
+            MenuAction::RenameGroup { kind, id } => {
+                if let Some(g) = self.config.group(&id).cloned() {
+                    self.open_group_dialog(kind, Some(id), g.parent_id.clone());
+                }
+            }
+            MenuAction::MoveGroup { kind, id } => {
+                self.open_move_group_dialog(kind, id);
+            }
+            MenuAction::DeleteGroup { kind, id } => {
+                self.open_delete_group_confirm(kind, id);
+            }
+            MenuAction::AddSshHost { group_id } => {
+                self.open_ssh_host_dialog(None, group_id);
+            }
+            MenuAction::AddDbConfig { group_id } => {
+                self.open_db_dialog(None, group_id);
+            }
+            MenuAction::EditSshHost { id } => {
+                let group = self.config.host(&id).and_then(|h| h.group_id.clone());
+                self.open_ssh_host_dialog(Some(id), group);
+            }
+            MenuAction::EditDbConfig { id } => {
+                let group = self.config.db_config(&id).and_then(|c| c.group_id.clone());
+                self.open_db_dialog(Some(id), group);
+            }
+            MenuAction::MoveSshHost { id } => self.open_move_ssh_host_dialog(id),
+            MenuAction::MoveDbConfig { id } => self.open_move_db_config_dialog(id),
+            MenuAction::OpenSshHost { id } => {
+                self.host_switcher_open = false;
+                self.switcher_rect = None;
+                self.open_ssh_host(&id);
+            }
+            MenuAction::CopyTerminal { host_id } => {
+                if let Some(id) = self.runtime.copy_terminal(&host_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已复制终端：在同一主机内新建独立页签（{id}）。"),
+                    );
+                }
+            }
+            MenuAction::CloseTerminal {
+                host_id,
+                terminal_id,
+            } => {
+                let title = self
+                    .runtime
+                    .workspace(&host_id)
+                    .and_then(|w| w.terminal(&terminal_id))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "终端".to_string());
+                if self.runtime.close_terminal(&host_id, &terminal_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
+                    );
+                }
+            }
+            MenuAction::CloseOtherTerminals { host_id, keep_id } => {
+                if let Some(count) = self.runtime.close_other_terminals(&host_id, &keep_id) {
+                    self.pending_focus_terminal = true;
+                    if count > 0 {
+                        self.set_notice(
+                            NoticeKind::Info,
+                            format!("已关闭其他 {count} 个页签；当前页签与主机保留。"),
+                        );
+                    }
+                }
+            }
+            MenuAction::RenameTerminal {
+                host_id,
+                terminal_id,
+            } => {
+                self.open_rename_terminal_dialog(host_id, terminal_id);
+            }
+            MenuAction::SimulateReconnect { host_id } => {
+                if let Some(gen) = self.runtime.simulate_reconnect(&host_id) {
+                    let pending = self.runtime.pending_count();
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("已模拟重连：连接代际更新为 {gen}。旧代际的 {pending} 条延迟事件到达后会被丢弃，不重放输入。"),
+                    );
+                }
+            }
+            MenuAction::NewTerminalAtDir { host_id, dir } => {
+                if let Some(id) = self.runtime.new_terminal_in_dir(&host_id, Some(&dir)) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已在演示目录 {dir} 新建独立终端页签（{id}）。"),
+                    );
+                }
+            }
+            MenuAction::OpenDirectory { host_id, path } => {
+                if let Some(ws) = self.runtime.workspace_mut(&host_id) {
+                    ws.file_dir = path;
+                    ws.selected_file = None;
+                    ws.file_scroll_y = 0.0;
+                }
+            }
+            MenuAction::OpenFilePreview { host_id, path } => {
+                self.open_preview_dialog(host_id, path);
+            }
+            MenuAction::CopyFilePath { host_id, path } => {
+                let _ = host_id;
+                ctx.copy_text(path.clone());
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已复制演示路径：{path}（未访问远端文件）。"),
+                );
+            }
+            MenuAction::RefreshFiles { host_id } => {
+                let _ = host_id;
+                self.set_notice(
+                    NoticeKind::Info,
+                    "演示文件列表已刷新（模拟数据，不访问网络）。",
+                );
+            }
+            MenuAction::ToggleHiddenFiles => {
+                self.settings.show_hidden_files = !self.settings.show_hidden_files;
+                self.save_settings();
+                self.set_notice(
+                    NoticeKind::Info,
+                    if self.settings.show_hidden_files {
+                        "已显示隐藏文件（点文件）。"
+                    } else {
+                        "已隐藏点文件。"
+                    },
+                );
+            }
+            MenuAction::ClearTerminal {
+                host_id,
+                terminal_id,
+            } => {
+                if let Some(ws) = self.runtime.workspace_mut(&host_id) {
+                    if let Some(term) = ws.terminal_mut(&terminal_id) {
+                        term.lines.clear();
+                        term.scroll_y = 0.0;
+                        term.scroll_to_bottom = false;
+                    }
+                }
+            }
+            MenuAction::ResetLayoutForHost { host_id } => {
+                self.reset_layout_for_host(&host_id);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- dialog ops
+
+    pub(super) fn open_settings(&mut self) {
+        self.dialog = None;
+        self.close_menu();
+        self.host_switcher_open = false;
+        self.open_drawer = None;
+        self.settings_open = true;
+    }
+
+    pub(super) fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.save_settings();
+        if let Some(host) = self.active_workspace_host().map(str::to_string) {
+            let _ = host;
+            self.pending_focus_terminal = true;
+        }
+    }
+
+    /// Applies a configuration mutation transactionally: clone -> mutate ->
+    /// save -> commit in memory. On any failure the previous state is kept.
+    pub(super) fn apply_config<R>(
+        &mut self,
+        mutate: impl FnOnce(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
+    ) -> Result<R, String> {
+        let mut next = self.config.clone();
+        let value = mutate(&mut next).map_err(|e| e.to_string())?;
+        self.store.save_config(&next).map_err(|e| e.to_string())?;
+        self.config = next;
+        Ok(value)
+    }
+
+    /// Called when a modal dialog is opened so background shortcuts are skipped
+    /// and a text field can claim focus.
+    fn start_dialog(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.focus_dialog_first = true;
+        self.close_menu();
+        self.host_switcher_open = false;
+        self.open_drawer = None;
+        self.divider_drag = None;
+        self.suppress_shortcuts_once = true;
+    }
+
+    pub(super) fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.focus_dialog_first = false;
+        if let Some(host) = self.active_workspace_host().map(str::to_string) {
+            let _ = host;
+            self.pending_focus_terminal = true;
+        }
+    }
+
+    // ---------------------------------------------------------------- main loop
+
+    fn handle_screenshot_events(&mut self, ctx: &Context) {
+        if self.screenshot_dir.is_none() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
+            if let egui::Event::Screenshot { image, .. } = event {
+                if let Some(dir) = &self.screenshot_dir {
+                    let path = dir.join(format!("shot-{:03}.png", self.screenshot_counter));
+                    let size = image.size;
+                    let saved = image::save_buffer(
+                        &path,
+                        image.as_raw(),
+                        size[0] as u32,
+                        size[1] as u32,
+                        image::ColorType::Rgba8,
+                    );
+                    match saved {
+                        Ok(()) => {
+                            self.screenshot_counter += 1;
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!("已保存界面截图：{}", path.display()),
+                            );
+                        }
+                        Err(e) => {
+                            self.set_notice(NoticeKind::Warn, format!("界面截图保存失败：{e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_due_events(&mut self) {
+        let report = self.runtime.deliver_due(Instant::now());
+        if report.stale > 0 || report.unknown > 0 {
+            self.set_notice(
+                NoticeKind::Info,
+                format!(
+                    "已隔离 {} 条旧代际或已关闭目标的延迟事件；有效结果只进入原工作区。",
+                    report.stale + report.unknown
+                ),
+            );
+        }
+    }
+
+    fn main_area(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let modal_open = self.dialog.is_some() || self.settings_open;
+        if modal_open {
+            ui.disable();
+        }
+        // Keep the main content below the top bar; content width drives adaptive layout.
+        self.last_content_width = ui.max_rect().width();
+        match self.mode {
+            Mode::Ssh => self.ssh_main(ui, p),
+            Mode::Database => self.database_main(ui, p),
+        }
+    }
+}
+
+impl eframe::App for TermPierApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.terminal_input_focused = false;
+        self.update_ime_state(ctx);
+        self.dismiss_on_pointer_press(ctx);
+        if !self.ime_composing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.handle_escape();
+        }
+
+        if self.screenshot_dir.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            self.handle_screenshot_events(ctx);
+        }
+        let palette = theme::apply(ctx, self.settings.theme);
+        self.handle_due_events();
+        if self.runtime.pending_count() > 0 {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        let modal_open = self.dialog.is_some() || self.settings_open;
+        if !modal_open {
+            self.handle_shortcuts(ctx);
+        }
+        if let Some(notice) = &self.notice {
+            if Instant::now() >= notice.expires_at {
+                self.notice = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        let top_frame = egui::Frame::NONE.fill(palette.panel);
+        egui::TopBottomPanel::top("tp_top_bar")
+            .exact_height(48.0)
+            .frame(top_frame)
+            .show(ctx, |ui| {
+                self.top_bar(ui, &palette);
+            });
+
+        let status_frame = egui::Frame::NONE.fill(palette.panel);
+        egui::TopBottomPanel::bottom("tp_status_bar")
+            .exact_height(28.0)
+            .frame(status_frame)
+            .show(ctx, |ui| {
+                self.status_bar(ui, &palette);
+            });
+
+        let central_frame = egui::Frame::NONE.fill(palette.bg);
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
+                self.main_area(ui, &palette);
+            });
+
+        // Overlays, lowest to highest: host switcher (foreground area), drawer,
+        // context menu (tooltip), modal dialog/settings, toast.
+        let modal_open = self.dialog.is_some() || self.settings_open;
+        if !modal_open && self.host_switcher_open {
+            self.show_host_switcher(ctx, &palette);
+        }
+        if !modal_open {
+            self.show_drawer_overlay(ctx, &palette);
+        }
+        if !modal_open && self.open_menu.is_some() {
+            if !self.is_menu_valid() {
+                self.close_menu();
+            } else {
+                self.show_open_menu(ctx, &palette);
+            }
+        }
+        if modal_open {
+            self.show_modal(ctx, &palette);
+        }
+        self.show_toast(ctx, &palette);
+
+        let focused = ctx.memory(|m| m.focused());
+        self.last_focus_region = if self.terminal_input_focused {
+            FocusRegion::Terminal
+        } else if focused.is_some() {
+            FocusRegion::TextInput
+        } else {
+            FocusRegion::Other
+        };
+    }
+}
