@@ -16,7 +16,9 @@ mod widgets;
 
 use self::dialogs::*;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
-use crate::config::{config_changes, ConfigState};
+use crate::config::{
+    config_changes, ConfigState, ConfigTarget, GroupDeleteReport, GroupDeleteScope,
+};
 use crate::demo;
 use crate::layout::{self, Side};
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
@@ -198,6 +200,15 @@ fn initial_window_size() -> (f32, f32) {
         }
     }
     (1440.0, 900.0)
+}
+
+/// Result of confirming a delete-group dialog against its captured scope.
+pub(super) enum DeleteConfirmOutcome {
+    Deleted(GroupDeleteReport),
+    /// The persisted target, destination or affected IDs differ from what the
+    /// user saw. Nothing was deleted; the dialog must be rebuilt.
+    Stale,
+    Rejected(String),
 }
 
 impl TermPierApp {
@@ -948,21 +959,46 @@ impl TermPierApp {
         }
     }
 
-    /// Applies a configuration mutation against the latest persisted state.
-    ///
-    /// The save is a compare-and-set on the configuration revision. When another
-    /// instance saved an unrelated change first, the mutation is rebased onto the
-    /// fresh snapshot and retried. If both sides touched the same object (or
-    /// retries are exhausted) the save is refused without overwriting anything;
-    /// the dialog keeps its draft and shows the conflict reason.
+    /// Applies a mutation that creates a new object or is not bound to an
+    /// existing target (kept for self-test setup and simple additions).
     pub(super) fn apply_config<R>(
         &mut self,
+        mutate: impl FnMut(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
+    ) -> Result<R, String> {
+        self.apply_config_checked(None, mutate)
+    }
+
+    /// Applies a configuration mutation with optimistic concurrency.
+    ///
+    /// `original` is the object snapshot captured when an edit/move dialog was
+    /// opened. It is checked before any write and again after a revision
+    /// conflict. If the object changed (or disappeared) in the meantime, the
+    /// save is refused even when the local draft is unchanged: the old form
+    /// must never roll back a newer value. The draft stays in the dialog while
+    /// the in-memory view is refreshed to the latest persisted state.
+    ///
+    /// For new-object operations (`original == None`) or edits whose target is
+    /// unchanged, unrelated concurrent changes are rebased and merged; the
+    /// object-ID overlap check still rejects ambiguous new-object conflicts.
+    pub(super) fn apply_config_checked<R>(
+        &mut self,
+        original: Option<&ConfigTarget>,
         mut mutate: impl FnMut(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
     ) -> Result<R, String> {
         const MAX_ATTEMPTS: usize = 6;
         let mut base = self.config.clone();
         let mut conflict_retries = 0usize;
         for attempt in 0..MAX_ATTEMPTS {
+            if let Some(original) = original {
+                if !original.still_matches(&base) {
+                    let fresh = match self.store.load_config() {
+                        Ok(fresh) => fresh,
+                        Err(e) => return Err(format!("读取最新配置失败：{e}")),
+                    };
+                    self.config = fresh;
+                    return Err(self.announce_stale_target());
+                }
+            }
             let mut next = base.clone();
             let value = match mutate(&mut next) {
                 Ok(value) => value,
@@ -992,13 +1028,20 @@ impl TermPierApp {
                         Ok(fresh) => fresh,
                         Err(e) => return Err(format!("读取最新配置失败：{e}")),
                     };
-                    let mine = config_changes(&base, &next);
-                    let theirs = config_changes(&base, &fresh);
-                    if mine.overlaps(&theirs) || attempt + 1 == MAX_ATTEMPTS {
-                        self.config = fresh;
-                        let msg = "配置已被另一个实例修改，本次未覆盖对方更改。请核对最新内容后重新提交。".to_string();
-                        self.set_notice(NoticeKind::Warn, msg.clone());
-                        return Err(msg);
+                    if let Some(original) = original {
+                        if !original.still_matches(&fresh) {
+                            self.config = fresh;
+                            return Err(self.announce_stale_target());
+                        }
+                    } else {
+                        let mine = config_changes(&base, &next);
+                        let theirs = config_changes(&base, &fresh);
+                        if mine.overlaps(&theirs) || attempt + 1 == MAX_ATTEMPTS {
+                            self.config = fresh;
+                            let msg = "配置已被另一个实例修改，本次未覆盖对方更改。请核对最新内容后重新提交。".to_string();
+                            self.set_notice(NoticeKind::Warn, msg.clone());
+                            return Err(msg);
+                        }
                     }
                     base = fresh;
                 }
@@ -1006,6 +1049,72 @@ impl TermPierApp {
             }
         }
         Err("配置保存冲突多次重试仍未成功，请稍后重试。".to_string())
+    }
+
+    fn announce_stale_target(&mut self) -> String {
+        let msg = "目标配置已在另一个实例中被修改或删除，本次未保存，也未覆盖对方更改。界面已刷新为最新配置；你的草稿仍保留在表单中，请先取消并重新打开查看最新内容后再编辑。".to_string();
+        self.set_notice(NoticeKind::Warn, msg.clone());
+        msg
+    }
+
+    /// Executes a delete-group confirmation only while the persisted group,
+    /// its destination and its affected member/subgroup ID sets still equal
+    /// the captured scope. Unrelated concurrent changes can be rebased; any
+    /// change to the confirmed scope returns `Stale` without writing, and
+    /// the caller rebuilds the dialog from the refreshed configuration.
+    pub(super) fn delete_group_confirmed(
+        &mut self,
+        expected: &GroupDeleteScope,
+    ) -> DeleteConfirmOutcome {
+        const MAX_ATTEMPTS: usize = 6;
+        let kind = expected.kind;
+        let id = expected.group.id.clone();
+        let mut base = self.config.clone();
+        for attempt in 0..MAX_ATTEMPTS {
+            if base.delete_group_scope(kind, &id).as_ref() != Some(expected) {
+                match self.store.load_config() {
+                    Ok(fresh) => self.config = fresh,
+                    Err(e) => {
+                        return DeleteConfirmOutcome::Rejected(format!("读取最新配置失败：{e}"))
+                    }
+                }
+                return DeleteConfirmOutcome::Stale;
+            }
+            let mut next = base.clone();
+            let report = match next.delete_group(kind, &id) {
+                Ok(report) => report,
+                Err(err) => {
+                    if attempt > 0 {
+                        self.config = base;
+                    }
+                    return DeleteConfirmOutcome::Rejected(err.to_string());
+                }
+            };
+            match self.store.save_config(&next) {
+                Ok(()) => {
+                    self.config = next;
+                    return DeleteConfirmOutcome::Deleted(report);
+                }
+                Err(StoreError::Conflict { .. }) => {
+                    let fresh = match self.store.load_config() {
+                        Ok(fresh) => fresh,
+                        Err(e) => {
+                            return DeleteConfirmOutcome::Rejected(format!("读取最新配置失败：{e}"))
+                        }
+                    };
+                    if fresh.delete_group_scope(kind, &id).as_ref() != Some(expected) {
+                        self.config = fresh;
+                        return DeleteConfirmOutcome::Stale;
+                    }
+                    base = fresh;
+                }
+                Err(err) => return DeleteConfirmOutcome::Rejected(err.to_string()),
+            }
+        }
+        if let Ok(fresh) = self.store.load_config() {
+            self.config = fresh;
+        }
+        DeleteConfirmOutcome::Stale
     }
 
     /// Called when a modal dialog is opened so background shortcuts are skipped

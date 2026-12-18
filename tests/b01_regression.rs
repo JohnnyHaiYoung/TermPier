@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use termpier::{
     app::TermPierApp,
     cli::{CliOptions, RunConfig},
-    model::GroupKind,
+    model::{EnvTag, GroupKind, SshHostDraft},
     store::Store,
 };
 
@@ -181,6 +181,15 @@ impl Ui {
         self.text(name);
         self.left("创建分组");
     }
+    fn add_host(&mut self, name: &str, address: &str) {
+        self.left("＋ 添加 SSH 主机");
+        self.text(name);
+        self.left("例如：192.0.2.10 或 api.internal");
+        self.text(address);
+        self.left("例如：dev");
+        self.text("dev");
+        self.left("保存主机");
+    }
 }
 
 fn ctrl_shift() -> Mods {
@@ -281,6 +290,265 @@ fn r01_multi_instance_merges_unrelated_and_keeps_draft_on_same_row_conflict() {
     a.left("取消");
     assert!(a.has("QA-A-from-B") && !a.has("QA-A-edited"));
     assert!(names(&a).contains(&"QA-A-from-B".to_string()));
+}
+
+#[test]
+fn r01a_repeated_save_of_stale_unchanged_form_never_rolls_back() {
+    let group_name = |u: &Ui| u.db().load_config().unwrap().groups[0].name.clone();
+    let mut a = Ui::new(false);
+    a.create_group("QA-old");
+    let mut b = Ui::new(false);
+    b.run = a.run.clone();
+    b.restart();
+    a.right(a.find("QA-old"));
+    a.left("重命名分组…");
+    b.right(b.find("QA-old"));
+    b.left("重命名分组…");
+    b.key(
+        Key::A,
+        Mods {
+            ctrl: true,
+            command: true,
+            ..Mods::default()
+        },
+    );
+    b.text("QA-new");
+    b.left("保存名称");
+    assert_eq!(group_name(&a), "QA-new");
+    // The stale unchanged form is submitted three times; none may roll back B.
+    for attempt in 0..3 {
+        a.left("保存名称");
+        assert_eq!(group_name(&a), "QA-new", "attempt {attempt} rolled back");
+        assert!(a.has("另一个实例"), "attempt {attempt} must warn");
+        assert!(
+            a.has("保存名称"),
+            "dialog/draft must stay open on attempt {attempt}"
+        );
+        assert!(
+            a.has("QA-old"),
+            "stale draft was not preserved on attempt {attempt}"
+        );
+    }
+    a.left("取消");
+    assert!(a.has("QA-new"));
+    assert_eq!(group_name(&a), "QA-new");
+}
+
+#[test]
+fn r01a_stale_edit_conflict_preserves_unrelated_new_object() {
+    let mut a = Ui::new(false);
+    a.add_host("QA-h1", "qa.invalid");
+    let mut b = Ui::new(false);
+    b.run = a.run.clone();
+    b.restart();
+    // A opens the edit dialog against the original host row.
+    a.left("编辑配置");
+    assert!(a.has("编辑 SSH 主机"));
+    // B changes the host and also adds an unrelated group.
+    b.left("编辑配置");
+    b.left("qa.invalid");
+    b.key(
+        Key::A,
+        Mods {
+            ctrl: true,
+            command: true,
+            ..Mods::default()
+        },
+    );
+    b.text("new.invalid");
+    b.left("保存修改");
+    b.create_group("QA-unrelated");
+    let after_b = b.db().load_config().unwrap();
+    assert_eq!(after_b.ssh_hosts[0].address, "new.invalid");
+    assert!(after_b.groups.iter().any(|g| g.name == "QA-unrelated"));
+    // A had also changed its draft before saving; both the conflict and the
+    // unrelated group must be handled without overwriting B's address.
+    a.left("qa.invalid");
+    a.key(
+        Key::A,
+        Mods {
+            ctrl: true,
+            command: true,
+            ..Mods::default()
+        },
+    );
+    a.text("local.invalid");
+    for _ in 0..2 {
+        a.left("保存修改");
+        assert!(a.has("另一个实例") && a.has("local.invalid"));
+        let c = a.db().load_config().unwrap();
+        assert_eq!(c.ssh_hosts[0].address, "new.invalid");
+        assert!(c.groups.iter().any(|g| g.name == "QA-unrelated"));
+    }
+}
+
+#[test]
+fn r01b_equal_count_member_swap_invalidates_old_delete_confirmation() {
+    let mut u = Ui::new(false);
+    u.create_group("QA-team");
+    u.add_host("QA-h1", "h1.invalid");
+    let (group_id, h1_id) = {
+        let mut store = u.db();
+        let mut config = store.load_config().unwrap();
+        let gid = config.groups[0].id.clone();
+        let hid = config.ssh_hosts[0].id.clone();
+        config.move_ssh_host(&hid, Some(&gid)).unwrap();
+        store.save_config(&config).unwrap();
+        (gid, hid)
+    };
+    u.restart();
+    let gp = u
+        .labels
+        .iter()
+        .find(|(s, p)| s == "QA-team" && p.x < 320.)
+        .unwrap()
+        .1;
+    u.right(gp);
+    u.left("删除分组…");
+    assert!(u.has("1 个 SSH 主机配置"));
+    // Peer instance: one member out, another member in — count stays 1.
+    let h2_id = {
+        let mut peer = u.db();
+        let mut config = peer.load_config().unwrap();
+        config.move_ssh_host(&h1_id, None).unwrap();
+        let h2 = config
+            .add_ssh_host(SshHostDraft {
+                name: "QA-h2".into(),
+                address: "h2.invalid".into(),
+                port: 22,
+                username: "dev".into(),
+                env: EnvTag::Unmarked,
+                group_id: Some(group_id.clone()),
+            })
+            .unwrap();
+        peer.save_config(&config).unwrap();
+        h2.id
+    };
+    u.left("删除分组");
+    assert!(
+        u.visible("取消"),
+        "stale confirmation must be rebuilt, not closed"
+    );
+    assert!(u.has("1 个 SSH 主机配置"));
+    assert!(u.has("另一个实例"));
+    let after = u.db().load_config().unwrap();
+    assert!(after.groups.iter().any(|g| g.id == group_id));
+    assert_eq!(
+        after.host(&h1_id).unwrap().group_id.as_deref(),
+        None,
+        "H1 must stay ungrouped"
+    );
+    assert_eq!(
+        after.host(&h2_id).unwrap().group_id.as_deref(),
+        Some(group_id.as_str()),
+        "H2 must stay in the group"
+    );
+    u.left("取消");
+    let after_cancel = u.db().load_config().unwrap();
+    assert_eq!(after_cancel.groups.len(), 1);
+    assert_eq!(after_cancel.ssh_hosts.len(), 2);
+}
+
+#[test]
+fn r01b_new_subgroup_invalidates_confirm_but_unrelated_change_can_rebase() {
+    let mut u = Ui::new(false);
+    u.create_group("QA-team");
+    let group_id = u.db().load_config().unwrap().groups[0].id.clone();
+    let gp = u
+        .labels
+        .iter()
+        .find(|(s, p)| s == "QA-team" && p.x < 320.)
+        .unwrap()
+        .1;
+    u.right(gp);
+    u.left("删除分组…");
+    assert!(u.has("0 个子组"));
+    let child_id = {
+        let mut peer = u.db();
+        let mut config = peer.load_config().unwrap();
+        let child = config
+            .add_group(GroupKind::Ssh, "QA-child", Some(&group_id))
+            .unwrap();
+        peer.save_config(&config).unwrap();
+        child.id
+    };
+    u.left("删除分组");
+    assert!(u.visible("取消"));
+    assert!(u.has("1 个子组、0 个 SSH 主机配置"));
+    assert!(u.has("另一个实例"));
+    let after = u.db().load_config().unwrap();
+    assert_eq!(after.groups.len(), 2);
+    assert_eq!(
+        after.group(&child_id).unwrap().parent_id.as_deref(),
+        Some(group_id.as_str())
+    );
+    u.left("取消");
+    // Re-open a fresh confirmation; now the peer only adds an unrelated group.
+    u.right(u.find("QA-team"));
+    u.left("删除分组…");
+    assert!(u.has("1 个子组"));
+    let other_id = {
+        let mut peer = u.db();
+        let mut config = peer.load_config().unwrap();
+        let other = config
+            .add_group(GroupKind::Ssh, "QA-unrelated", None)
+            .unwrap();
+        peer.save_config(&config).unwrap();
+        other.id
+    };
+    u.left("删除分组");
+    let after = u.db().load_config().unwrap();
+    assert!(
+        !after.groups.iter().any(|g| g.id == group_id),
+        "target should be deleted after a scope-preserving rebase"
+    );
+    assert!(after.groups.iter().any(|g| g.id == other_id));
+    assert_eq!(
+        after.group(&child_id).unwrap().parent_id,
+        None,
+        "child must have been moved to the top level, not lost"
+    );
+    assert!(!u.visible("取消"));
+}
+
+#[test]
+fn r01b_parent_rename_invalidates_child_delete_confirmation() {
+    let mut u = Ui::new(false);
+    u.create_group("QA-parent");
+    u.right(u.find("QA-parent"));
+    u.left("新建子组…");
+    u.text("QA-child");
+    u.left("创建分组");
+    let (parent_id, child_id) = {
+        let c = u.db().load_config().unwrap();
+        let parent = c.groups.iter().find(|g| g.name == "QA-parent").unwrap();
+        let child = c.groups.iter().find(|g| g.name == "QA-child").unwrap();
+        (parent.id.clone(), child.id.clone())
+    };
+    u.right(u.find("QA-child"));
+    u.left("删除分组…");
+    assert!(u.visible("取消"));
+    let mut peer = u.db();
+    let mut config = peer.load_config().unwrap();
+    config
+        .rename_group(GroupKind::Ssh, &parent_id, "QA-parent-new")
+        .unwrap();
+    peer.save_config(&config).unwrap();
+    drop(peer);
+    u.left("删除分组");
+    assert!(u.visible("取消"));
+    assert!(u.has("另一个实例"));
+    let after = u.db().load_config().unwrap();
+    assert!(after.groups.iter().any(|g| g.id == child_id));
+    assert!(after
+        .groups
+        .iter()
+        .any(|g| g.id == parent_id && g.name == "QA-parent-new"));
+    assert_eq!(
+        after.group(&child_id).unwrap().parent_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+    u.left("取消");
 }
 
 #[test]

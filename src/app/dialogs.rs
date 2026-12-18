@@ -1,8 +1,8 @@
 //! Modal dialogs: host and database forms, groups, move, confirm, rename, preview.
 
 use super::widgets::*;
-use super::{NoticeKind, TermPierApp};
-use crate::config::is_valid_host_address;
+use super::{DeleteConfirmOutcome, NoticeKind, TermPierApp};
+use crate::config::{is_valid_host_address, ConfigTarget, GroupDeleteScope};
 use crate::demo;
 use crate::model::*;
 use crate::theme::*;
@@ -25,6 +25,8 @@ pub(super) enum Dialog {
 #[derive(Clone, Debug)]
 pub(super) struct SshDialog {
     editing: Option<String>,
+    /// Snapshot of the edited host when the dialog was opened (None for a new host).
+    original: Option<ConfigTarget>,
     name: String,
     address: String,
     /// An invalid legacy address was masked in the form and must be re-entered.
@@ -39,6 +41,8 @@ pub(super) struct SshDialog {
 #[derive(Clone, Debug)]
 pub(super) struct DbDialog {
     editing: Option<String>,
+    /// Snapshot of the edited connection when the dialog was opened (None for new).
+    original: Option<ConfigTarget>,
     name: String,
     engine: DbEngine,
     host: String,
@@ -55,6 +59,8 @@ pub(super) struct DbDialog {
 pub(super) struct GroupDialog {
     kind: GroupKind,
     editing: Option<String>,
+    /// Snapshot of the renamed group when the dialog was opened (None for new).
+    original: Option<ConfigTarget>,
     parent_id: Option<String>,
     name: String,
     error: Option<String>,
@@ -70,13 +76,20 @@ pub(super) enum MoveItem {
 #[derive(Clone, Debug)]
 pub(super) struct MoveDialog {
     target: MoveItem,
+    /// Snapshot of the moved object when the dialog was opened.
+    original: ConfigTarget,
     destination: Option<String>,
     error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum ConfirmAction {
-    DeleteGroup { kind: GroupKind, id: String },
+    DeleteGroup {
+        kind: GroupKind,
+        id: String,
+        /// Everything the user was shown when this confirmation was created.
+        scope: GroupDeleteScope,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +129,7 @@ impl TermPierApp {
                 let hidden = !is_valid_host_address(&host.address);
                 SshDialog {
                     editing: Some(host.id.clone()),
+                    original: Some(ConfigTarget::SshHost(host.clone())),
                     name: host.name.clone(),
                     address: if hidden {
                         String::new()
@@ -132,6 +146,7 @@ impl TermPierApp {
             }
             None => SshDialog {
                 editing: None,
+                original: None,
                 name: String::new(),
                 address: String::new(),
                 legacy_host_hidden: false,
@@ -151,6 +166,7 @@ impl TermPierApp {
                 let hidden = !cfg.engine.is_file_based() && !is_valid_host_address(&cfg.host);
                 DbDialog {
                     editing: Some(cfg.id.clone()),
+                    original: Some(ConfigTarget::DbConfig(cfg.clone())),
                     name: cfg.name.clone(),
                     engine: cfg.engine,
                     host: if hidden {
@@ -168,6 +184,7 @@ impl TermPierApp {
             }
             None => DbDialog {
                 editing: None,
+                original: None,
                 name: String::new(),
                 engine: DbEngine::PostgreSql,
                 host: String::new(),
@@ -192,6 +209,7 @@ impl TermPierApp {
             Some(group) => GroupDialog {
                 kind: group.kind,
                 editing: Some(group.id.clone()),
+                original: Some(ConfigTarget::Group(group.clone())),
                 parent_id: group.parent_id.clone(),
                 name: group.name.clone(),
                 error: None,
@@ -199,6 +217,7 @@ impl TermPierApp {
             None => GroupDialog {
                 kind,
                 editing: None,
+                original: None,
                 parent_id,
                 name: String::new(),
                 error: None,
@@ -216,6 +235,7 @@ impl TermPierApp {
                 kind,
                 id: group.id.clone(),
             },
+            original: ConfigTarget::Group(group.clone()),
             destination: group.parent_id.clone(),
             error: None,
         }));
@@ -229,6 +249,7 @@ impl TermPierApp {
             target: MoveItem::SshHost {
                 id: host.id.clone(),
             },
+            original: ConfigTarget::SshHost(host.clone()),
             destination: host.group_id.clone(),
             error: None,
         }));
@@ -240,57 +261,81 @@ impl TermPierApp {
         };
         self.start_dialog(Dialog::Move(MoveDialog {
             target: MoveItem::DbConfig { id: cfg.id.clone() },
+            original: ConfigTarget::DbConfig(cfg.clone()),
             destination: cfg.group_id.clone(),
             error: None,
         }));
     }
 
     pub(super) fn open_delete_group_confirm(&mut self, kind: GroupKind, id: String) {
-        let Some(group) = self.config.group(&id).cloned() else {
-            return;
-        };
-        if group.kind != kind {
-            return;
+        if let Some(dialog) = self.delete_group_confirm_dialog(kind, &id, None) {
+            self.start_dialog(Dialog::Confirm(dialog));
         }
-        let path = self.config.group_path(&id);
-        let dest_label = match &group.parent_id {
-            Some(parent) => format!("上级分组「{}」", self.config.group_path(parent)),
-            None => "顶层（未分组）".to_string(),
-        };
-        let subgroups = self.config.child_groups(kind, Some(&id)).len();
+    }
+
+    /// Builds a delete confirmation entirely from one consistent snapshot. The
+    /// dialog action carries the complete `GroupDeleteScope` (group row, path,
+    /// destination label, direct subgroup IDs and direct member IDs), so a
+    /// later confirm can be checked against the persisted state instead of
+    /// relying on display counts.
+    fn delete_group_confirm_dialog(
+        &self,
+        kind: GroupKind,
+        id: &str,
+        error: Option<String>,
+    ) -> Option<ConfirmDialog> {
+        let scope = self.config.delete_group_scope(kind, id)?;
         let mut lines = vec![
-            format!("目标：{} 分组「{}」", kind.label(), path),
-            format!("成员与子组将移至：{dest_label}"),
+            format!("目标：{} 分组「{}」", scope.kind.label(), scope.path),
+            format!("成员与子组将移至：{}", scope.destination_label),
         ];
-        match kind {
+        let subgroups = scope.subgroup_ids.len();
+        let members = scope.member_ids.len();
+        match scope.kind {
             GroupKind::Ssh => {
-                let hosts = self.config.hosts_in_group(Some(&id)).len();
                 lines.push(format!(
-                    "直接影响：{subgroups} 个子组、{hosts} 个 SSH 主机配置"
+                    "直接影响：{subgroups} 个子组、{members} 个 SSH 主机配置"
                 ));
             }
             GroupKind::Database => {
-                let configs = self.config.db_configs_in_group(Some(&id)).len();
                 lines.push(format!(
-                    "直接影响：{subgroups} 个子组、{configs} 个数据库连接配置"
+                    "直接影响：{subgroups} 个子组、{members} 个数据库连接配置"
                 ));
             }
         }
-        let conflicts = self.config.delete_group_conflicts(kind, &id);
-        if !conflicts.is_empty() {
+        if !scope.conflicts.is_empty() {
             lines.push(format!(
                 "无法直接删除：子组「{}」上移后会与目标层级的已有分组重名。请先重命名或移动这些子组；本次不会修改任何数据。",
-                conflicts.join("」、「")
+                scope.conflicts.join("」、「")
             ));
         }
         lines.push("不会删除任何连接配置、后台工作区或终端页签；折叠只影响列表，移组不改变环境标记和连接身份。".to_string());
-        self.start_dialog(Dialog::Confirm(ConfirmDialog {
+        Some(ConfirmDialog {
             title: "删除分组".to_string(),
             lines,
             confirm_label: "删除分组".to_string(),
-            action: ConfirmAction::DeleteGroup { kind, id },
-            error: None,
-        }));
+            action: ConfirmAction::DeleteGroup {
+                kind,
+                id: scope.group.id.clone(),
+                scope,
+            },
+            error,
+        })
+    }
+
+    /// Rebuilds a stale confirmation from the freshly loaded configuration,
+    /// preserving the dialog but never keeping the old action executable.
+    fn refresh_stale_delete_confirm(&mut self, kind: GroupKind, id: &str) -> Option<ConfirmDialog> {
+        let refreshed = self.delete_group_confirm_dialog(
+            kind,
+            id,
+            Some("另一个实例已修改此分组、去向或受影响的成员/子组；已刷新为最新内容，本次没有删除。请核对后重新确认。".to_string()),
+        )?;
+        self.set_notice(
+            NoticeKind::Warn,
+            "删除确认已过期：配置已被另一个实例修改。已刷新为最新内容，请重新确认。",
+        );
+        Some(refreshed)
     }
 
     pub(super) fn open_rename_terminal_dialog(&mut self, host_id: String, terminal_id: String) {
@@ -524,7 +569,8 @@ impl TermPierApp {
                     group_id: d.group_id.clone(),
                 };
                 let editing = d.editing.clone();
-                let result = self.apply_config(|cfg| {
+                let original = d.original.clone();
+                let result = self.apply_config_checked(original.as_ref(), |cfg| {
                     if let Some(id) = editing.clone() {
                         cfg.update_ssh_host(&id, draft.clone())?;
                         Ok(id)
@@ -692,7 +738,8 @@ impl TermPierApp {
                         group_id: d.group_id.clone(),
                     };
                     let editing = d.editing.clone();
-                    let result = self.apply_config(|cfg| {
+                    let original = d.original.clone();
+                    let result = self.apply_config_checked(original.as_ref(), |cfg| {
                         if let Some(id) = editing.clone() {
                             cfg.update_db_config(&id, draft.clone())?;
                             Ok(id)
@@ -803,7 +850,8 @@ impl TermPierApp {
             let editing = d.editing.clone();
             let parent = d.parent_id.clone();
             let name = d.name.clone();
-            let result = self.apply_config(|cfg| {
+            let original = d.original.clone();
+            let result = self.apply_config_checked(original.as_ref(), |cfg| {
                 if let Some(id) = editing.clone() {
                     cfg.rename_group(kind, &id, &name)?;
                     Ok(id)
@@ -920,7 +968,8 @@ impl TermPierApp {
         if save {
             let target = d.target.clone();
             let destination = d.destination.clone();
-            let result = self.apply_config(|cfg| {
+            let original = d.original.clone();
+            let result = self.apply_config_checked(Some(&original), |cfg| {
                 match &target {
                     MoveItem::Group { kind, id } => {
                         cfg.move_group(*kind, id, destination.as_deref())?
@@ -984,13 +1033,11 @@ impl TermPierApp {
             *close = true;
         }
         if confirm {
-            match &d.action {
-                ConfirmAction::DeleteGroup { kind, id } => {
-                    let kind = *kind;
-                    let id = id.clone();
-                    let result = self.apply_config(|cfg| cfg.delete_group(kind, &id));
-                    match result {
-                        Ok(report) => {
+            let action = d.action.clone();
+            match action {
+                ConfirmAction::DeleteGroup { kind, id, scope } => {
+                    match self.delete_group_confirmed(&scope) {
+                        DeleteConfirmOutcome::Deleted(report) => {
                             self.collapsed_groups.remove(&report.group_id);
                             let dest = report
                                 .new_parent_id
@@ -1011,7 +1058,22 @@ impl TermPierApp {
                             );
                             *close = true;
                         }
-                        Err(e) => d.error = Some(e),
+                        DeleteConfirmOutcome::Stale => {
+                            // The old action is discarded: either rebuild the
+                            // dialog from the fresh persisted scope (new action
+                            // and new displayed target/members) or close it if
+                            // the group no longer exists.
+                            if let Some(refreshed) = self.refresh_stale_delete_confirm(kind, &id) {
+                                *d = refreshed;
+                            } else {
+                                self.set_notice(
+                                    NoticeKind::Warn,
+                                    "要删除的分组已被另一个实例删除，旧确认已失效，未执行任何删除。",
+                                );
+                                *close = true;
+                            }
+                        }
+                        DeleteConfirmOutcome::Rejected(e) => d.error = Some(e),
                     }
                 }
             }

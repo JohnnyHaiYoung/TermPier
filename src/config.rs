@@ -409,6 +409,57 @@ impl ConfigState {
         conflicts
     }
 
+    /// Everything the delete confirmation promises the user: the exact group
+    /// row, its displayed path, destination, direct child-group IDs and direct
+    /// member IDs (plus any name-conflict list). Equal counts are not enough:
+    /// swapping one member for another produces a different ID set.
+    pub fn delete_group_scope(&self, kind: GroupKind, id: &str) -> Option<GroupDeleteScope> {
+        let group = self.group(id)?.clone();
+        if group.kind != kind {
+            return None;
+        }
+        let path = self.group_path(id);
+        let destination_parent = group.parent_id.clone();
+        let destination_label = match &destination_parent {
+            Some(parent) => format!("上级分组「{}」", self.group_path(parent)),
+            None => "顶层（未分组）".to_string(),
+        };
+        let mut subgroup_ids: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|g| g.parent_id.as_deref() == Some(id))
+            .map(|g| g.id.clone())
+            .collect();
+        subgroup_ids.sort();
+        let mut member_ids: Vec<String> = match kind {
+            GroupKind::Ssh => self
+                .ssh_hosts
+                .iter()
+                .filter(|h| h.group_id.as_deref() == Some(id))
+                .map(|h| h.id.clone())
+                .collect(),
+            GroupKind::Database => self
+                .db_configs
+                .iter()
+                .filter(|c| c.group_id.as_deref() == Some(id))
+                .map(|c| c.id.clone())
+                .collect(),
+        };
+        member_ids.sort();
+        let mut conflicts = self.delete_group_conflicts(kind, id);
+        conflicts.sort();
+        Some(GroupDeleteScope {
+            kind,
+            group,
+            path,
+            destination_parent,
+            destination_label,
+            subgroup_ids,
+            member_ids,
+            conflicts,
+        })
+    }
+
     fn normalize_ssh_draft(&self, draft: SshHostDraft) -> Result<SshHostDraft, ConfigError> {
         let name = required(&draft.name, "主机名称")?;
         let address = required(&draft.address, "主机地址")?;
@@ -578,6 +629,42 @@ impl ConfigChangeSet {
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty() && self.ssh_hosts.is_empty() && self.db_configs.is_empty()
     }
+}
+
+/// A snapshot of an existing object captured when an edit dialog opens.
+/// It is compared with the latest persisted object before a save is attempted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfigTarget {
+    Group(Group),
+    SshHost(SshHostConfig),
+    DbConfig(DbConfig),
+}
+
+impl ConfigTarget {
+    /// True only while the latest state still contains the exact object that
+    /// the user originally opened. Any field change (including moving a host
+    /// to another group) or disappearance makes the snapshot stale.
+    pub fn still_matches(&self, config: &ConfigState) -> bool {
+        match self {
+            ConfigTarget::Group(snapshot) => config.group(&snapshot.id) == Some(snapshot),
+            ConfigTarget::SshHost(snapshot) => config.host(&snapshot.id) == Some(snapshot),
+            ConfigTarget::DbConfig(snapshot) => config.db_config(&snapshot.id) == Some(snapshot),
+        }
+    }
+}
+
+/// Snapshot that binds a delete-confirmation dialog to the exact scope the
+/// user saw. See ConfigState::delete_group_scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupDeleteScope {
+    pub kind: GroupKind,
+    pub group: Group,
+    pub path: String,
+    pub destination_parent: Option<String>,
+    pub destination_label: String,
+    pub subgroup_ids: Vec<String>,
+    pub member_ids: Vec<String>,
+    pub conflicts: Vec<String>,
 }
 
 fn collect_changed_ids<T: PartialEq>(
@@ -962,6 +1049,80 @@ mod tests {
             Err(ConfigError::InvalidHost)
         );
         assert_eq!(c.db_config(&saved.id).unwrap().host, "db.internal");
+    }
+
+    #[test]
+    fn config_target_detects_any_field_change_or_move() {
+        let mut c = ConfigState::default();
+        let g = c.add_group(GroupKind::Ssh, "team", None).unwrap();
+        let h = c.add_ssh_host(draft_host("h1", None)).unwrap();
+        let target = ConfigTarget::SshHost(h.clone());
+        assert!(target.still_matches(&c));
+        // Moving to another group is a change even though every field the edit
+        // form shows except the group stays the same.
+        c.move_ssh_host(&h.id, Some(&g.id)).unwrap();
+        assert!(!target.still_matches(&c));
+        let moved = ConfigTarget::SshHost(c.host(&h.id).unwrap().clone());
+        assert!(moved.still_matches(&c));
+        c.rename_group(GroupKind::Ssh, &g.id, "team2").unwrap();
+        // Renaming a group does not alter the host row itself.
+        assert!(moved.still_matches(&c));
+        let mut other = c.clone();
+        other
+            .update_ssh_host(
+                &h.id,
+                SshHostDraft {
+                    name: "h1".into(),
+                    address: "other.invalid".into(),
+                    port: 22,
+                    username: "dev".into(),
+                    env: EnvTag::Unmarked,
+                    group_id: Some(g.id.clone()),
+                },
+            )
+            .unwrap();
+        assert!(!moved.still_matches(&other));
+        // A target that disappeared can never match again.
+        let mut gone = c.clone();
+        gone.ssh_hosts.clear();
+        assert!(!moved.still_matches(&gone));
+    }
+
+    #[test]
+    fn delete_scope_binds_member_ids_not_just_counts() {
+        let mut c = ConfigState::default();
+        let group = c.add_group(GroupKind::Ssh, "team", None).unwrap();
+        let h1 = c.add_ssh_host(draft_host("h1", None)).unwrap();
+        c.move_ssh_host(&h1.id, Some(&group.id)).unwrap();
+        let first = c.delete_group_scope(GroupKind::Ssh, &group.id).unwrap();
+        assert_eq!(first.member_ids, vec![h1.id.clone()]);
+        // Same member count, different member ID: the old confirmation is stale.
+        c.move_ssh_host(&h1.id, None).unwrap();
+        let h2 = c.add_ssh_host(draft_host("h2", None)).unwrap();
+        c.move_ssh_host(&h2.id, Some(&group.id)).unwrap();
+        let second = c.delete_group_scope(GroupKind::Ssh, &group.id).unwrap();
+        assert_eq!(first.member_ids.len(), second.member_ids.len());
+        assert_ne!(first, second);
+        assert_ne!(first.member_ids, second.member_ids);
+        // Adding a direct subgroup changes the scope even without any members.
+        let child = c
+            .add_group(GroupKind::Ssh, "child", Some(&group.id))
+            .unwrap();
+        let third = c.delete_group_scope(GroupKind::Ssh, &group.id).unwrap();
+        assert_eq!(third.subgroup_ids, vec![child.id.clone()]);
+        assert_ne!(second, third);
+        // Renaming the parent changes the displayed path/destination even though
+        // the target row and its direct IDs are unchanged.
+        let parent = c.add_group(GroupKind::Ssh, "parent", None).unwrap();
+        c.move_group(GroupKind::Ssh, &group.id, Some(&parent.id))
+            .unwrap();
+        let fourth = c.delete_group_scope(GroupKind::Ssh, &group.id).unwrap();
+        c.rename_group(GroupKind::Ssh, &parent.id, "parent-renamed")
+            .unwrap();
+        let fifth = c.delete_group_scope(GroupKind::Ssh, &group.id).unwrap();
+        assert_ne!(fourth, fifth);
+        assert!(fifth.destination_label.contains("parent-renamed"));
+        assert_ne!(fourth.path, fifth.path);
     }
 
     #[test]
