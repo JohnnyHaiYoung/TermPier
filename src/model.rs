@@ -377,6 +377,8 @@ pub struct Settings {
     /// SSH keepalive interval in seconds (0 = off). Only sends SSH keepalives;
     /// it never triggers a new login or authentication loop.
     pub ssh_keepalive_secs: u32,
+    /// Whether the SSH host list sorts recently used hosts first (local view preference).
+    pub hosts_recent_first: bool,
 }
 
 impl Default for Settings {
@@ -386,6 +388,7 @@ impl Default for Settings {
             terminal_font_size: 14,
             show_hidden_files: false,
             ssh_keepalive_secs: 30,
+            hosts_recent_first: false,
         }
     }
 }
@@ -485,6 +488,8 @@ mod tests {
             theme: ThemeSetting::Light,
             terminal_font_size: 99,
             show_hidden_files: true,
+            ssh_keepalive_secs: 30,
+            hosts_recent_first: false,
         }
         .sanitized();
         assert_eq!(s.terminal_font_size, Settings::TERMINAL_FONT_MAX);

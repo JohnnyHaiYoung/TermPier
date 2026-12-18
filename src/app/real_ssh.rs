@@ -5,10 +5,12 @@
 use super::widgets::{chip, ink_on_accent};
 use super::*;
 use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
+use crate::host_tools::{self, ImportPreview};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{
-    pos2, Align, Align2, Color32, Id, Layout, Margin, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+    pos2, Align, Align2, Color32, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
+    UiBuilder, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
@@ -103,6 +105,23 @@ impl Drop for KeyboardPromptUi {
     }
 }
 
+pub(super) struct TagEditorUi {
+    pub host_id: String,
+    pub text: String,
+}
+
+pub(super) struct ImportUi {
+    pub text: String,
+    pub preview: Option<ImportPreview>,
+    pub error: Option<String>,
+}
+
+pub(super) struct ExportUi {
+    pub path: String,
+    pub ack: bool,
+    pub error: Option<String>,
+}
+
 pub(super) struct RealSshUi {
     pub worker: Option<SshWorker>,
     pub workspaces: HashMap<String, RealWorkspace>,
@@ -116,6 +135,12 @@ pub(super) struct RealSshUi {
     pub cred_worker: Option<CredentialWorker>,
     pub cred_status: Option<Result<(), String>>,
     pub cred_probed: bool,
+    pub host_search: String,
+    pub host_favorites_only: bool,
+    pub host_tag_filter: String,
+    pub tag_editor: Option<TagEditorUi>,
+    pub import_dialog: Option<ImportUi>,
+    pub export_dialog: Option<ExportUi>,
 }
 
 impl Default for RealSshUi {
@@ -133,6 +158,12 @@ impl Default for RealSshUi {
             cred_worker: None,
             cred_status: None,
             cred_probed: false,
+            host_search: String::new(),
+            host_favorites_only: false,
+            host_tag_filter: String::new(),
+            tag_editor: None,
+            import_dialog: None,
+            export_dialog: None,
         }
     }
 }
@@ -142,7 +173,12 @@ impl RealSshUi {
         self.workspaces.contains_key(host_id)
     }
     pub(super) fn has_modal(&self) -> bool {
-        self.auth_prompt.is_some() || self.hostkey_prompt.is_some() || self.ki_prompt.is_some()
+        self.auth_prompt.is_some()
+            || self.hostkey_prompt.is_some()
+            || self.ki_prompt.is_some()
+            || self.tag_editor.is_some()
+            || self.import_dialog.is_some()
+            || self.export_dialog.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -305,13 +341,18 @@ impl TermPierApp {
     fn real_ssh_finish_prompt_setup(&mut self, mut prompt: AuthPromptUi) {
         self.real_ssh_ensure_cred_worker();
         let config_id = prompt.config_host_id.clone();
+        let expected_ref =
+            credential_ref(self.profile.dir_name(), &config_id, prompt.method.db_str());
         let saved_ref = self
             .config
             .host(&config_id)
-            .and_then(|host| host.credential_ref.clone());
+            .and_then(|host| host.credential_ref.clone())
+            .filter(|reference| reference == &expected_ref);
         if let Some(reference) = saved_ref {
-            let can_save_kind = matches!(prompt.method, AuthMethod::Password | AuthMethod::PublicKey);
-            let key_ready = prompt.method != AuthMethod::PublicKey || !prompt.identity_file.trim().is_empty();
+            let can_save_kind =
+                matches!(prompt.method, AuthMethod::Password | AuthMethod::PublicKey);
+            let key_ready =
+                prompt.method != AuthMethod::PublicKey || !prompt.identity_file.trim().is_empty();
             if can_save_kind && key_ready {
                 match &self.real_ssh.cred_status {
                     Some(Err(reason)) => {
@@ -496,7 +537,7 @@ impl TermPierApp {
                     } else {
                         self.set_notice(
                             NoticeKind::Success,
-                            "已从系统凭据库删除保存的凭据，并移除配置中的凭据引用。".to_string(),
+                            "已从系统凭据库删除保存的凭据。".to_string(),
                         );
                     }
                 }
@@ -531,15 +572,28 @@ impl TermPierApp {
         }
     }
 
-    fn real_ssh_persist_auth_prefs(&mut self, config_host_id: &str, method: AuthMethod, identity: Option<&str>) {
+    fn real_ssh_persist_auth_prefs(
+        &mut self,
+        config_host_id: &str,
+        method: AuthMethod,
+        identity: Option<&str>,
+    ) {
         let mut changed = false;
-        if let Some(host) = self.config.ssh_hosts.iter_mut().find(|h| h.id == config_host_id) {
+        if let Some(host) = self
+            .config
+            .ssh_hosts
+            .iter_mut()
+            .find(|h| h.id == config_host_id)
+        {
             if host.auth_method != method {
                 host.auth_method = method;
                 changed = true;
             }
             if method == AuthMethod::PublicKey {
-                let path = identity.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+                let path = identity
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string);
                 if path.is_some() && host.identity_file != path {
                     host.identity_file = path;
                     changed = true;
@@ -553,6 +607,98 @@ impl TermPierApp {
                     NoticeKind::Warn,
                     format!("认证方式偏好保存失败（本次登录不受影响）：{err}"),
                 ),
+            }
+        }
+    }
+
+    pub(super) fn ssh_host_visible(&self, host: &SshHostConfig) -> bool {
+        host_tools::host_matches_filter(
+            host,
+            &self.real_ssh.host_search,
+            self.real_ssh.host_favorites_only,
+            Some(&self.real_ssh.host_tag_filter),
+        )
+    }
+
+    pub(super) fn ssh_host_filter_active(&self) -> bool {
+        !self.real_ssh.host_search.trim().is_empty()
+            || self.real_ssh.host_favorites_only
+            || !self.real_ssh.host_tag_filter.trim().is_empty()
+    }
+
+    fn real_ssh_commit_config(&mut self, updated: ConfigState, context: &str) -> bool {
+        match self.store.save_config(&updated) {
+            Ok(new_config) => {
+                self.config = new_config;
+                true
+            }
+            Err(err) => {
+                self.set_notice(NoticeKind::Warn, format!("{context}保存失败：{err}"));
+                false
+            }
+        }
+    }
+
+    pub(super) fn real_ssh_toggle_favorite(&mut self, host_id: &str) {
+        let mut updated = self.config.clone();
+        let Some(host) = updated.ssh_hosts.iter_mut().find(|h| h.id == host_id) else {
+            return;
+        };
+        host.favorite = !host.favorite;
+        let favorite = host.favorite;
+        if self.real_ssh_commit_config(updated, "收藏状态") {
+            self.set_notice(
+                NoticeKind::Info,
+                if favorite {
+                    "已收藏该主机（本地非敏感元数据）。"
+                } else {
+                    "已取消收藏该主机。"
+                },
+            );
+        }
+    }
+
+    pub(super) fn real_ssh_open_tag_editor(&mut self, host_id: &str) {
+        let Some(host) = self.config.host(host_id) else {
+            return;
+        };
+        self.real_ssh.tag_editor = Some(TagEditorUi {
+            host_id: host.id.clone(),
+            text: host.tags.join(", "),
+        });
+    }
+
+    pub(super) fn real_ssh_open_import(&mut self) {
+        self.real_ssh.import_dialog = Some(ImportUi {
+            text: String::new(),
+            preview: None,
+            error: None,
+        });
+    }
+
+    pub(super) fn real_ssh_open_export(&mut self) {
+        let parent = self
+            .store
+            .path()
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let path = parent.join("termpier-safe-export.json");
+        self.real_ssh.export_dialog = Some(ExportUi {
+            path: path.to_string_lossy().to_string(),
+            ack: false,
+            error: None,
+        });
+    }
+
+    fn real_ssh_touch_last_used(&mut self, config_host_id: &str) {
+        let now = host_tools::unix_now_secs();
+        let mut updated = self.config.clone();
+        if host_tools::mark_host_used(&mut updated, config_host_id, now) {
+            // Keep the config snapshot in sync without interrupting a connection.
+            if let Err(err) = self.store.save_config(&updated) {
+                self.set_notice(NoticeKind::Warn, format!("最近使用时间保存失败：{err}"));
+            } else if let Ok(new_config) = self.store.load_config() {
+                self.config = new_config;
             }
         }
     }
@@ -597,22 +743,30 @@ impl TermPierApp {
             Some(secret) => secret,
             None => Zeroizing::new(std::mem::take(&mut prompt.password)),
         };
-        if matches!(prompt.method, AuthMethod::Agent | AuthMethod::KeyboardInteractive) {
+        if matches!(
+            prompt.method,
+            AuthMethod::Agent | AuthMethod::KeyboardInteractive
+        ) {
             password = Zeroizing::new(String::new());
         }
         let save_credential_ref = if prompt.save_secret
             && matches!(prompt.method, AuthMethod::Password | AuthMethod::PublicKey)
             && matches!(self.real_ssh.cred_status, Some(Ok(())))
         {
-            Some(credential_ref(self.profile.dir_name(), &prompt.config_host_id))
+            Some(credential_ref(
+                self.profile.dir_name(),
+                &prompt.config_host_id,
+                prompt.method.db_str(),
+            ))
         } else {
             None
         };
-        let identity_file = if prompt.method == AuthMethod::PublicKey && !prompt.identity_file.trim().is_empty() {
-            Some(prompt.identity_file.trim().to_string())
-        } else {
-            None
-        };
+        let identity_file =
+            if prompt.method == AuthMethod::PublicKey && !prompt.identity_file.trim().is_empty() {
+                Some(prompt.identity_file.trim().to_string())
+            } else {
+                None
+            };
         self.real_ssh_persist_auth_prefs(
             &prompt.config_host_id,
             prompt.method,
@@ -799,6 +953,16 @@ impl TermPierApp {
                             notice = Some((NoticeKind::Warn, format!("SSH 已中断：{reason}")));
                         }
                         _ => {}
+                    }
+                }
+                if matches!(status, SshStatus::Connected) {
+                    if let Some(config_host_id) = self
+                        .real_ssh
+                        .workspaces
+                        .get(&host_id)
+                        .map(|ws| ws.config_host_id.clone())
+                    {
+                        self.real_ssh_touch_last_used(&config_host_id);
                     }
                 }
                 if let Some((kind, text)) = notice {
@@ -1015,8 +1179,12 @@ impl TermPierApp {
                     .get(&host_id)
                     .map(|ws| ws.config_host_id.clone())
                     .unwrap_or_else(|| host_id.clone());
+                let old_reference = self
+                    .config
+                    .host(&config_id)
+                    .and_then(|host| host.credential_ref.clone());
                 if let Some(host) = self.config.ssh_hosts.iter_mut().find(|h| h.id == config_id) {
-                    host.credential_ref = Some(credential_ref);
+                    host.credential_ref = Some(credential_ref.clone());
                     match self.store.save_config(&self.config) {
                         Ok(new_config) => self.config = new_config,
                         Err(err) => {
@@ -1031,6 +1199,18 @@ impl TermPierApp {
                         NoticeKind::Success,
                         "已按你的选择把凭据保存到系统凭据库；配置中只记录凭据引用。".to_string(),
                     );
+                    // A credential reference is scoped by auth method. If the user
+                    // switched method and opted in again, remove the old entry in the
+                    // background so it is not left orphaned.
+                    if let Some(old) = old_reference.filter(|old| old != &credential_ref) {
+                        self.real_ssh_ensure_cred_worker();
+                        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+                            worker.send(CredentialCommand::Delete {
+                                host_id: config_id,
+                                reference: old,
+                            });
+                        }
+                    }
                 }
             }
             SshEvent::CredentialSaveFailed {
@@ -1245,6 +1425,12 @@ impl TermPierApp {
             return true;
         }
         if self.real_ssh.auth_prompt.take().is_some() {
+            return true;
+        }
+        if self.real_ssh.tag_editor.take().is_some()
+            || self.real_ssh.import_dialog.take().is_some()
+            || self.real_ssh.export_dialog.take().is_some()
+        {
             return true;
         }
         false
@@ -1468,8 +1654,7 @@ impl TermPierApp {
                 prompt.loading = false;
             }
             if submit {
-                if prompt.method == AuthMethod::PublicKey
-                    && prompt.identity_file.trim().is_empty()
+                if prompt.method == AuthMethod::PublicKey && prompt.identity_file.trim().is_empty()
                 {
                     prompt.error = Some("请输入私钥文件路径。".to_string());
                     self.real_ssh.auth_prompt = Some(prompt);
@@ -1693,6 +1878,291 @@ impl TermPierApp {
                 None => {
                     self.real_ssh.hostkey_prompt = Some(prompt);
                 }
+            }
+        }
+        if let Some(mut editor) = self.real_ssh.tag_editor.take() {
+            let mut save = false;
+            let mut cancel = false;
+            egui::Area::new(Id::new("tp_ssh_tag_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.label(
+                                RichText::new("编辑标签")
+                                    .font(font_bold(20.0))
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "标签仅作为本地非敏感元数据，用逗号分隔；用于搜索/标签筛选。",
+                                )
+                                .font(font_ui(12.0))
+                                .color(p.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut editor.text)
+                                    .hint_text("例如：生产, 华东")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("保存标签").color(ink_on_accent(p)),
+                                        )
+                                        .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    save = true;
+                                }
+                                if ui.button("取消").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                });
+            if save {
+                let tags = host_tools::normalize_tags(&editor.text);
+                let host_id = editor.host_id.clone();
+                let mut updated = self.config.clone();
+                if let Some(host) = updated.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
+                    host.tags = tags;
+                    if self.real_ssh_commit_config(updated, "标签") {
+                        self.set_notice(NoticeKind::Success, "主机标签已保存。".to_string());
+                    } else {
+                        self.real_ssh.tag_editor = Some(editor);
+                    }
+                }
+            } else if !cancel {
+                self.real_ssh.tag_editor = Some(editor);
+            }
+        }
+        if let Some(mut dialog) = self.real_ssh.import_dialog.take() {
+            let mut parse_clicked = false;
+            let mut apply_clicked = false;
+            let mut cancel = false;
+            egui::Area::new(Id::new("tp_ssh_import_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(640.0);
+                            ui.label(RichText::new("导入 SSH 配置（先预览，再确认）").font(font_bold(20.0)).color(p.text));
+                            ui.label(
+                                RichText::new("只识别明确的 Host / HostName / Port / User / IdentityFile；不执行任何外部命令，不读取或保存私钥正文。通配/否定 Host、ProxyCommand/Include 等会列入跳过项。")
+                                    .font(font_ui(12.0))
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut dialog.text)
+                                    .hint_text("把 ssh_config 文本粘贴到这里（不会自动读文件或执行命令）")
+                                    .desired_rows(9)
+                                    .desired_width(f32::INFINITY)
+                                    .font(font_mono(12.0)),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("解析预览").clicked() {
+                                    parse_clicked = true;
+                                }
+                                if let Some(preview) = &dialog.preview {
+                                    if !preview.items.is_empty()
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(format!("确认导入 {} 项", preview.items.len()))
+                                                        .color(ink_on_accent(p)),
+                                                )
+                                                .fill(p.accent),
+                                            )
+                                            .clicked()
+                                    {
+                                        apply_clicked = true;
+                                    }
+                                }
+                                if ui.button("关闭").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                            if let Some(err) = &dialog.error {
+                                ui.label(RichText::new(format!("⚠ {err}")).font(font_ui(12.0)).color(p.danger));
+                            }
+                            if let Some(preview) = &dialog.preview {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "解析结果：将导入 {} 项，跳过 {} 项",
+                                        preview.items.len(),
+                                        preview.skipped.len()
+                                    ))
+                                    .font(font_bold(12.5))
+                                    .color(p.text),
+                                );
+                                ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+                                    for item in &preview.items {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "导入：{} → {}@{}:{}  {}",
+                                                item.name,
+                                                item.username,
+                                                item.address,
+                                                item.port,
+                                                item.identity_file.as_deref().unwrap_or("")
+                                            ))
+                                            .font(font_mono(11.6))
+                                            .color(p.ok),
+                                        );
+                                    }
+                                    for skip in &preview.skipped {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "跳过{}：{} — {}",
+                                                skip.line
+                                                    .map(|line| format!("（第 {line} 行）"))
+                                                    .unwrap_or_default(),
+                                                skip.label,
+                                                skip.reason
+                                            ))
+                                            .font(font_ui(11.6))
+                                            .color(p.warn),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                });
+            let mut keep_dialog = true;
+            if parse_clicked {
+                let preview = host_tools::parse_ssh_config(&dialog.text, &self.config);
+                if preview.items.is_empty() && preview.skipped.is_empty() {
+                    dialog.error = Some("未解析到任何 Host 配置。".to_string());
+                } else {
+                    dialog.error = None;
+                }
+                dialog.preview = Some(preview);
+            }
+            if apply_clicked {
+                if let Some(preview) = dialog.preview.as_ref() {
+                    let mut updated = self.config.clone();
+                    let report = host_tools::apply_import(&mut updated, preview);
+                    if report.imported == 0 {
+                        dialog.error = Some(format!(
+                            "没有新导入的主机；{} 项被跳过（可能为重复项）。",
+                            report.skipped.len()
+                        ));
+                    } else if self.real_ssh_commit_config(updated, "导入配置") {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            format!(
+                                "已导入 {} 台 SSH 主机；跳过 {} 项（详见解析预览）。",
+                                report.imported,
+                                report.skipped.len()
+                            ),
+                        );
+                        keep_dialog = false;
+                    } else {
+                        dialog.error = Some("导入配置保存失败，未改变现有配置。".to_string());
+                    }
+                }
+            }
+            if cancel {
+                keep_dialog = false;
+            }
+            if keep_dialog {
+                self.real_ssh.import_dialog = Some(dialog);
+            }
+        }
+        if let Some(mut dialog) = self.real_ssh.export_dialog.take() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Area::new(Id::new("tp_ssh_export_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(560.0);
+                            ui.label(RichText::new("导出安全配置").font(font_bold(20.0)).color(p.text));
+                            ui.label(
+                                RichText::new("格式：termpier-safe-export JSON（version 1），包含主机、分组、数据库配置的非敏感字段。默认不含密码、私钥正文、一次性验证码、系统凭据库内容或凭据引用。")
+                                    .font(font_ui(12.2))
+                                    .color(p.text_muted),
+                            );
+                            ui.label(
+                                RichText::new("⚠ 地址、用户名、主机名与私钥文件路径也可能敏感；请确认保存到受控位置，不要公开分享。")
+                                    .font(font_ui(12.2))
+                                    .color(p.warn),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("导出文件路径").font(font_ui(11.8)).color(p.text_muted));
+                            ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(f32::INFINITY));
+                            ui.checkbox(&mut dialog.ack, "我已了解地址等元数据也可能敏感，确认导出到该文件");
+                            if let Some(err) = &dialog.error {
+                                ui.label(RichText::new(format!("⚠ {err}")).font(font_ui(12.0)).color(p.danger));
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("确认导出到文件").color(ink_on_accent(p)))
+                                            .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm = true;
+                                }
+                                if ui.button("取消").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                });
+            let mut keep_dialog = true;
+            if confirm {
+                if !dialog.ack {
+                    dialog.error =
+                        Some("请先勾选确认：地址、用户名等元数据也可能敏感。".to_string());
+                } else {
+                    match host_tools::export_safe_config(&self.config) {
+                        Ok(json) => match std::fs::write(&dialog.path, json) {
+                            Ok(()) => {
+                                self.set_notice(
+                                    NoticeKind::Success,
+                                    "安全导出已写入所选文件（不含凭据/密钥正文/凭据引用）。"
+                                        .to_string(),
+                                );
+                                keep_dialog = false;
+                            }
+                            Err(err) => dialog.error = Some(format!("写入导出文件失败：{err}")),
+                        },
+                        Err(err) => dialog.error = Some(format!("生成导出内容失败：{err}")),
+                    }
+                }
+            }
+            if cancel {
+                keep_dialog = false;
+            }
+            if keep_dialog {
+                self.real_ssh.export_dialog = Some(dialog);
             }
         }
     }

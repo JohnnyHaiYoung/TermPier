@@ -729,10 +729,7 @@ async fn authenticate_password(
             SshErrorKind::Timeout,
             "认证超时：服务器未在限定时间内响应。".to_string(),
         )),
-        Ok(Err(err)) => Err((
-            SshErrorKind::Network,
-            format!("认证过程中连接中断：{err}"),
-        )),
+        Ok(Err(err)) => Err((SshErrorKind::Network, format!("认证过程中连接中断：{err}"))),
         Ok(Ok(result)) if result.success() => Ok(()),
         Ok(Ok(_)) => Err((
             SshErrorKind::AuthFailed,
@@ -764,7 +761,12 @@ async fn authenticate_public_key_file(
             "无法读取或解析私钥文件：请检查文件路径与格式；若私钥已加密，请填写正确的私钥口令。错误提示不会回显私钥或口令。".to_string(),
         )
     })?;
-    let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+    let hash_alg = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
     let res = tokio::time::timeout(
         Duration::from_secs(30),
         handle.authenticate_publickey(
@@ -794,9 +796,11 @@ async fn authenticate_agent(
     #[cfg(windows)]
     {
         use russh::keys::agent::client::AgentClient;
+        let pipe_path = std::env::var("TERMPIER_TEST_AGENT_PIPE")
+            .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
         let mut agent = match tokio::time::timeout(
             Duration::from_secs(10),
-            AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+            AgentClient::connect_named_pipe(pipe_path.as_str()),
         )
         .await
         {
@@ -804,7 +808,9 @@ async fn authenticate_agent(
             Ok(Err(err)) => {
                 return Err((
                     SshErrorKind::AgentUnavailable,
-                    format!("系统 SSH Agent 不可用：{err}。不会自动启动 Agent、导出私钥或添加身份。"),
+                    format!(
+                        "系统 SSH Agent 不可用：{err}。不会自动启动 Agent、导出私钥或添加身份。"
+                    ),
                 ))
             }
             Err(_) => {
@@ -814,26 +820,22 @@ async fn authenticate_agent(
                 ))
             }
         };
-        let identities = match tokio::time::timeout(
-            Duration::from_secs(20),
-            agent.request_identities(),
-        )
-        .await
-        {
-            Err(_) => {
-                return Err((
-                    SshErrorKind::Timeout,
-                    "请求系统 SSH Agent 身份超时。".to_string(),
-                ))
-            }
-            Ok(Err(err)) => {
-                return Err((
-                    SshErrorKind::AgentUnavailable,
-                    format!("系统 SSH Agent 访问失败：{err}"),
-                ))
-            }
-            Ok(Ok(ids)) => ids,
-        };
+        let identities =
+            match tokio::time::timeout(Duration::from_secs(20), agent.request_identities()).await {
+                Err(_) => {
+                    return Err((
+                        SshErrorKind::Timeout,
+                        "请求系统 SSH Agent 身份超时。".to_string(),
+                    ))
+                }
+                Ok(Err(err)) => {
+                    return Err((
+                        SshErrorKind::AgentUnavailable,
+                        format!("系统 SSH Agent 访问失败：{err}"),
+                    ))
+                }
+                Ok(Ok(ids)) => ids,
+            };
         if identities.is_empty() {
             return Err((
                 SshErrorKind::AgentUnavailable,
@@ -842,21 +844,21 @@ async fn authenticate_agent(
         }
         let mut accepted = false;
         for key in identities {
-            let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+            let hash_alg = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
             let res = tokio::time::timeout(
                 Duration::from_secs(20),
                 handle.authenticate_publickey_with(username.to_string(), key, hash_alg, &mut agent),
             )
             .await;
             match res {
-                Err(_) => {
-                    return Err((SshErrorKind::Timeout, "SSH Agent 认证超时。".to_string()))
-                }
+                Err(_) => return Err((SshErrorKind::Timeout, "SSH Agent 认证超时。".to_string())),
                 Ok(Err(err)) => {
-                    return Err((
-                        SshErrorKind::Protocol,
-                        format!("SSH Agent 签名失败：{err}"),
-                    ))
+                    return Err((SshErrorKind::Protocol, format!("SSH Agent 签名失败：{err}")))
                 }
                 Ok(Ok(result)) if result.success() => {
                     accepted = true;
@@ -877,46 +879,40 @@ async fn authenticate_agent(
     #[cfg(unix)]
     {
         use russh::keys::agent::client::AgentClient;
-        let mut agent = match tokio::time::timeout(
-            Duration::from_secs(10),
-            AgentClient::connect_env(),
-        )
-        .await
-        {
-            Ok(Ok(agent)) => agent,
-            Ok(Err(err)) => {
-                return Err((
-                    SshErrorKind::AgentUnavailable,
-                    format!("系统 SSH Agent 不可用：{err}。不会自动启动 Agent、导出私钥或添加身份。"),
-                ))
-            }
-            Err(_) => {
-                return Err((
-                    SshErrorKind::AgentUnavailable,
-                    "连接系统 SSH Agent 超时。".to_string(),
-                ))
-            }
-        };
-        let identities = match tokio::time::timeout(
-            Duration::from_secs(20),
-            agent.request_identities(),
-        )
-        .await
-        {
-            Err(_) => {
-                return Err((
-                    SshErrorKind::Timeout,
-                    "请求系统 SSH Agent 身份超时。".to_string(),
-                ))
-            }
-            Ok(Err(err)) => {
-                return Err((
-                    SshErrorKind::AgentUnavailable,
-                    format!("系统 SSH Agent 访问失败：{err}"),
-                ))
-            }
-            Ok(Ok(ids)) => ids,
-        };
+        let mut agent =
+            match tokio::time::timeout(Duration::from_secs(10), AgentClient::connect_env()).await {
+                Ok(Ok(agent)) => agent,
+                Ok(Err(err)) => {
+                    return Err((
+                        SshErrorKind::AgentUnavailable,
+                        format!(
+                        "系统 SSH Agent 不可用：{err}。不会自动启动 Agent、导出私钥或添加身份。"
+                    ),
+                    ))
+                }
+                Err(_) => {
+                    return Err((
+                        SshErrorKind::AgentUnavailable,
+                        "连接系统 SSH Agent 超时。".to_string(),
+                    ))
+                }
+            };
+        let identities =
+            match tokio::time::timeout(Duration::from_secs(20), agent.request_identities()).await {
+                Err(_) => {
+                    return Err((
+                        SshErrorKind::Timeout,
+                        "请求系统 SSH Agent 身份超时。".to_string(),
+                    ))
+                }
+                Ok(Err(err)) => {
+                    return Err((
+                        SshErrorKind::AgentUnavailable,
+                        format!("系统 SSH Agent 访问失败：{err}"),
+                    ))
+                }
+                Ok(Ok(ids)) => ids,
+            };
         if identities.is_empty() {
             return Err((
                 SshErrorKind::AgentUnavailable,
@@ -925,21 +921,21 @@ async fn authenticate_agent(
         }
         let mut accepted = false;
         for key in identities {
-            let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+            let hash_alg = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
             let res = tokio::time::timeout(
                 Duration::from_secs(20),
                 handle.authenticate_publickey_with(username.to_string(), key, hash_alg, &mut agent),
             )
             .await;
             match res {
-                Err(_) => {
-                    return Err((SshErrorKind::Timeout, "SSH Agent 认证超时。".to_string()))
-                }
+                Err(_) => return Err((SshErrorKind::Timeout, "SSH Agent 认证超时。".to_string())),
                 Ok(Err(err)) => {
-                    return Err((
-                        SshErrorKind::Protocol,
-                        format!("SSH Agent 签名失败：{err}"),
-                    ))
+                    return Err((SshErrorKind::Protocol, format!("SSH Agent 签名失败：{err}")))
                 }
                 Ok(Ok(result)) if result.success() => {
                     accepted = true;
@@ -985,7 +981,10 @@ async fn authenticate_keyboard_interactive(
     let mut reply = match started {
         Err(_) => return Err((SshErrorKind::Timeout, "键盘交互认证超时。".to_string())),
         Ok(Err(err)) => {
-            return Err((SshErrorKind::Network, format!("键盘交互认证启动失败：{err}")))
+            return Err((
+                SshErrorKind::Network,
+                format!("键盘交互认证启动失败：{err}"),
+            ))
         }
         Ok(Ok(reply)) => reply,
     };
@@ -1004,10 +1003,8 @@ async fn authenticate_keyboard_interactive(
                 prompts,
             } => {
                 let prompt_id = prompt_counter.fetch_add(1, Ordering::Relaxed);
-                let prompt_list: Vec<(String, bool)> = prompts
-                    .iter()
-                    .map(|p| (p.prompt.clone(), p.echo))
-                    .collect();
+                let prompt_list: Vec<(String, bool)> =
+                    prompts.iter().map(|p| (p.prompt.clone(), p.echo)).collect();
                 if event_tx
                     .send(SshEvent::KeyboardInteractivePrompt {
                         host_id: host_id.to_string(),
@@ -1019,7 +1016,10 @@ async fn authenticate_keyboard_interactive(
                     })
                     .is_err()
                 {
-                    return Err((SshErrorKind::Cancelled, "界面已关闭，键盘交互认证取消。".to_string()));
+                    return Err((
+                        SshErrorKind::Cancelled,
+                        "界面已关闭，键盘交互认证取消。".to_string(),
+                    ));
                 }
                 let answer = loop {
                     match tokio::time::timeout(Duration::from_secs(120), conn_rx.recv()).await {
@@ -1045,10 +1045,7 @@ async fn authenticate_keyboard_interactive(
                 let responses = match answer {
                     Ok(Some(value)) => value,
                     Ok(None) => {
-                        return Err((
-                            SshErrorKind::Cancelled,
-                            "已取消键盘交互认证。".to_string(),
-                        ))
+                        return Err((SshErrorKind::Cancelled, "已取消键盘交互认证。".to_string()))
                     }
                     Err(e) => return Err(e),
                 };
@@ -1069,12 +1066,11 @@ async fn authenticate_keyboard_interactive(
                 )
                 .await;
                 reply = match next {
-                    Err(_) => return Err((SshErrorKind::Timeout, "键盘交互认证超时。".to_string())),
+                    Err(_) => {
+                        return Err((SshErrorKind::Timeout, "键盘交互认证超时。".to_string()))
+                    }
                     Ok(Err(err)) => {
-                        return Err((
-                            SshErrorKind::Network,
-                            format!("键盘交互响应失败：{err}"),
-                        ))
+                        return Err((SshErrorKind::Network, format!("键盘交互响应失败：{err}")))
                     }
                     Ok(Ok(reply)) => reply,
                 };
@@ -1083,6 +1079,7 @@ async fn authenticate_keyboard_interactive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(
     host_id: String,
     generation: u64,
@@ -1230,7 +1227,8 @@ async fn run_connection(
     }
     // Only after authentication succeeds, and only when the user explicitly
     // opted in, save the accepted password/passphrase to the OS keyring.
-    if let (Some(secret), Some(reference)) = (saved_secret.as_ref(), save_credential_ref.as_deref()) {
+    if let (Some(secret), Some(reference)) = (saved_secret.as_ref(), save_credential_ref.as_deref())
+    {
         match crate::credentials::save_secret(reference, secret.as_str()) {
             Ok(()) => {
                 let _ = event_tx.send(SshEvent::CredentialSaved {

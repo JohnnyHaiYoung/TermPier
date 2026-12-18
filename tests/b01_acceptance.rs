@@ -468,6 +468,8 @@ fn a03_per_host_widths_drag_and_double_click_reset_persist_without_touching_conf
             theme: ThemeSetting::Dark,
             terminal_font_size: 18,
             show_hidden_files: true,
+            ssh_keepalive_secs: 30,
+            hosts_recent_first: false,
         })
         .unwrap();
     store.clear_layouts().unwrap();
@@ -738,6 +740,8 @@ fn a06_settings_persist_affect_views_and_restore_layout_keeps_connections() {
         theme: ThemeSetting::Dark,
         terminal_font_size: 19,
         show_hidden_files: true,
+        ssh_keepalive_secs: 30,
+        hosts_recent_first: false,
     };
     store.save_settings(&settings).unwrap();
     drop(store);

@@ -37,7 +37,9 @@ pub fn host_matches_filter(
         host.tags.join(" ")
     )
     .to_lowercase();
-    query.split_whitespace().all(|token| haystack.contains(token))
+    query
+        .split_whitespace()
+        .all(|token| haystack.contains(token))
 }
 
 /// Favorites first, then optionally most recently used, then alphabetical.
@@ -116,8 +118,6 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
         })
         .collect();
     let db_configs = serde_json::to_value(&config.db_configs).map_err(|e| e.to_string())?;
-    let layouts = serde_json::to_value(&config.layouts).map_err(|e| e.to_string())?;
-    let settings = serde_json::to_value(&config.settings).map_err(|e| e.to_string())?;
     let groups = serde_json::to_value(&config.groups).map_err(|e| e.to_string())?;
     let doc = json!({
         "format": SAFE_EXPORT_FORMAT,
@@ -126,8 +126,6 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
         "groups": groups,
         "ssh_hosts": hosts,
         "db_configs": db_configs,
-        "layouts": layouts,
-        "settings": settings,
     });
     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
 }
@@ -324,6 +322,11 @@ pub fn parse_ssh_config(input: &str, existing: &ConfigState) -> ImportPreview {
                 && h.port == port
                 && h.username.eq_ignore_ascii_case(&username)
         });
+        let same_endpoint_preview = preview.items.iter().any(|item| {
+            item.address.eq_ignore_ascii_case(&hostname)
+                && item.port == port
+                && item.username.eq_ignore_ascii_case(&username)
+        });
         if duplicate_existing_name || duplicate_preview {
             preview.skipped.push(ImportSkipped {
                 line: Some(block.start_line),
@@ -332,11 +335,11 @@ pub fn parse_ssh_config(input: &str, existing: &ConfigState) -> ImportPreview {
             });
             return;
         }
-        if same_endpoint {
+        if same_endpoint || same_endpoint_preview {
             preview.skipped.push(ImportSkipped {
                 line: Some(block.start_line),
                 label: name,
-                reason: "与已有主机的地址/端口/用户相同，可能重复，未导入".to_string(),
+                reason: "与已有主机或前面预览项的地址/端口/用户相同，可能重复，未导入".to_string(),
             });
             return;
         }
@@ -423,10 +426,22 @@ pub fn parse_ssh_config(input: &str, existing: &ConfigState) -> ImportPreview {
             "identityfile" => block
                 .identity_files
                 .push((line_no, strip_quotes(rest).to_string())),
-            "include" | "match" | "proxycommand" | "proxyjump" | "localforward"
-            | "remoteforward" | "dynamicforward" | "identityagent" | "certificatefile"
-            | "canonicalizehostname" | "controlmaster" | "controlpath" | "remotecommand"
-            | "requesttty" | "sessiontype" | "forkafterauthentication" => {
+            "include"
+            | "match"
+            | "proxycommand"
+            | "proxyjump"
+            | "localforward"
+            | "remoteforward"
+            | "dynamicforward"
+            | "identityagent"
+            | "certificatefile"
+            | "canonicalizehostname"
+            | "controlmaster"
+            | "controlpath"
+            | "remotecommand"
+            | "requesttty"
+            | "sessiontype"
+            | "forkafterauthentication" => {
                 block.skip_reason = Some(format!(
                     "包含当前不支持的连接相关指令：{keyword}（不执行外部命令；整块跳过）"
                 ));
@@ -473,7 +488,7 @@ pub fn apply_import(config: &mut ConfigState, preview: &ImportPreview) -> Import
             address: item.address.clone(),
             port: item.port,
             username: item.username.clone(),
-            env: EnvTag::Development,
+            env: EnvTag::Unmarked,
             group_id: None,
         };
         match config.add_ssh_host(draft) {

@@ -2,9 +2,10 @@
 #![allow(dead_code)]
 
 use rand_core::OsRng;
-use russh::keys::{Algorithm, PrivateKey};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, CryptoVec, Pty};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -18,6 +19,12 @@ pub struct ServerConfig {
     pub max_sessions: usize,
     pub accept_pty: bool,
     pub accept_shell: bool,
+    pub allow_publickey: bool,
+    /// When Some, only this public key is accepted; None accepts any offered key if allow_publickey.
+    pub public_key: Option<PublicKey>,
+    pub keyboard_interactive: bool,
+    pub ki_code1: String,
+    pub ki_code2: String,
 }
 
 impl Default for ServerConfig {
@@ -28,6 +35,11 @@ impl Default for ServerConfig {
             max_sessions: 0,
             accept_pty: true,
             accept_shell: true,
+            allow_publickey: true,
+            public_key: None,
+            keyboard_interactive: false,
+            ki_code1: String::new(),
+            ki_code2: String::new(),
         }
     }
 }
@@ -42,6 +54,9 @@ pub struct ServerState {
     pub pty_requests: usize,
     pub shell_requests: usize,
     pub pty_rejections: usize,
+    pub publickey_successes: usize,
+    pub keyboard_rounds_served: usize,
+    pub keyboard_successes: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     /// Full raw byte history received per tty (never drained).
     pub raw_inputs: HashMap<usize, Vec<u8>>,
@@ -64,6 +79,9 @@ pub struct Snapshot {
     pub pty_requests: usize,
     pub shell_requests: usize,
     pub pty_rejections: usize,
+    pub publickey_successes: usize,
+    pub keyboard_rounds_served: usize,
+    pub keyboard_successes: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     pub raw_inputs: HashMap<usize, Vec<u8>>,
     pub sizes: HashMap<usize, (u32, u32)>,
@@ -91,6 +109,7 @@ struct HandlerImpl {
     config: ServerConfig,
     active_sessions: usize,
     local_channels: HashMap<ChannelId, usize>,
+    ki_round: u8,
 }
 
 impl russh::server::Server for ServerImpl {
@@ -102,6 +121,7 @@ impl russh::server::Server for ServerImpl {
             config: self.config.clone(),
             active_sessions: 0,
             local_channels: HashMap::new(),
+            ki_round: 0,
         }
     }
 }
@@ -117,6 +137,86 @@ impl russh::server::Handler for HandlerImpl {
         let mut st = self.state.lock().unwrap();
         st.auth_attempts += 1;
         if user == self.config.user && password == self.config.password {
+            st.auth_successes += 1;
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        public_key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        if !self.config.allow_publickey || user != self.config.user {
+            return Ok(Auth::reject());
+        }
+        if let Some(expected) = &self.config.public_key {
+            if expected != public_key {
+                return Ok(Auth::reject());
+            }
+        }
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        if !self.config.allow_publickey || user != self.config.user {
+            return Ok(Auth::reject());
+        }
+        if let Some(expected) = &self.config.public_key {
+            if expected != public_key {
+                return Ok(Auth::reject());
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.publickey_successes += 1;
+        st.auth_successes += 1;
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if !self.config.keyboard_interactive || user != self.config.user {
+            return Ok(Auth::reject());
+        }
+        let Some(mut response) = response else {
+            self.ki_round = 0;
+            let mut st = self.state.lock().unwrap();
+            st.keyboard_rounds_served += 1;
+            return Ok(Auth::Partial {
+                name: Cow::Borrowed("OTP 登录（测试替身）"),
+                instructions: Cow::Borrowed("请输入第一轮动态验证码；该值只用于本次测试。"),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("动态验证码: "), false)]),
+            });
+        };
+        let answer = response
+            .next()
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+            .unwrap_or_default();
+        if self.ki_round == 0 {
+            if answer != self.config.ki_code1 {
+                return Ok(Auth::reject());
+            }
+            self.ki_round = 1;
+            let mut st = self.state.lock().unwrap();
+            st.keyboard_rounds_served += 1;
+            Ok(Auth::Partial {
+                name: Cow::Borrowed("确认口令（测试替身）"),
+                instructions: Cow::Borrowed("请输入第二轮口令。"),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("确认口令: "), true)]),
+            })
+        } else if self.ki_round == 1 && answer == self.config.ki_code2 {
+            let mut st = self.state.lock().unwrap();
+            st.keyboard_successes += 1;
             st.auth_successes += 1;
             Ok(Auth::Accept)
         } else {
@@ -369,6 +469,9 @@ impl TestSshServer {
             pty_requests: st.pty_requests,
             shell_requests: st.shell_requests,
             pty_rejections: st.pty_rejections,
+            publickey_successes: st.publickey_successes,
+            keyboard_rounds_served: st.keyboard_rounds_served,
+            keyboard_successes: st.keyboard_successes,
             inputs: st.inputs.clone(),
             raw_inputs: st.raw_inputs.clone(),
             sizes: st.sizes.clone(),

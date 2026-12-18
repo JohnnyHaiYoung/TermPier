@@ -494,13 +494,46 @@ impl TermPierApp {
             );
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             if primary_button(ui, p, "＋ 添加 SSH 主机").clicked() {
                 self.open_ssh_host_dialog(None, None);
             }
             if secondary_button(ui, p, "新建分组").clicked() {
                 self.open_group_dialog(GroupKind::Ssh, None, None);
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let width = (ui.available_width() - 10.0).max(60.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.real_ssh.host_search)
+                    .hint_text("搜索主机名/地址/用户/标签")
+                    .desired_width(width),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.checkbox(&mut self.real_ssh.host_favorites_only, "仅收藏");
+            let mut recent = self.settings.hosts_recent_first;
+            if ui.checkbox(&mut recent, "最近优先").changed() {
+                self.settings.hosts_recent_first = recent;
+                self.save_settings();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.real_ssh.host_tag_filter)
+                    .hint_text("标签筛选")
+                    .desired_width(74.0),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            if secondary_button(ui, p, "导入 SSH 配置…").clicked() {
+                self.real_ssh_open_import();
+            }
+            if secondary_button(ui, p, "导出安全配置…").clicked() {
+                self.real_ssh_open_export();
             }
         });
         ui.add_space(8.0);
@@ -821,6 +854,34 @@ impl TermPierApp {
                                 self.open_move_ssh_host_dialog(host.id.clone());
                             }
                         });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, p, if host.favorite { "★ 已收藏" } else { "☆ 收藏" }).clicked() {
+                                self.real_ssh_toggle_favorite(&host.id);
+                            }
+                            if secondary_button(ui, p, "编辑标签…").clicked() {
+                                self.real_ssh_open_tag_editor(&host.id);
+                            }
+                            if host.credential_ref.is_some()
+                                && secondary_button(ui, p, "忘记已保存凭据").clicked()
+                            {
+                                self.real_ssh_forget_credential(&host.id);
+                            }
+                        });
+                        if !host.tags.is_empty() {
+                            ui.label(
+                                RichText::new(format!("标签：{}", host.tags.join(" · ")))
+                                    .font(font_ui(11.6))
+                                    .color(p.text_muted),
+                            );
+                        }
+                        if host.credential_ref.is_some() {
+                            ui.label(
+                                RichText::new("系统凭据库中保存了该主机的凭据引用（配置不包含凭据内容）。")
+                                    .font(font_ui(11.4))
+                                    .color(p.text_faint),
+                            );
+                        }
                     });
             },
         );

@@ -13,10 +13,42 @@ use egui::{Align2, CornerRadius, Id, Rect, Sense, Ui, Vec2};
 impl TermPierApp {
     pub(super) fn ui_ssh_tree(&mut self, ui: &mut Ui, p: &Palette, ns: &str) {
         self.ui_ssh_level(ui, p, None, 0, ns);
+        // B02 leftover fix: independent SSH connections live under their own
+        // workspace id (config-host#independent-N) and must be re-selectable
+        // from the host switcher/sidebar instead of becoming unreachable.
+        let extras: Vec<(String, String)> = self
+            .real_ssh
+            .workspaces
+            .iter()
+            .filter(|(id, meta)| {
+                id.as_str() != meta.config_host_id.as_str() && self.runtime.workspace(id).is_some()
+            })
+            .map(|(id, meta)| (id.clone(), meta.display_name.clone()))
+            .collect();
+        for (id, title) in extras {
+            let width = ui.available_width().max(80.0);
+            let label = egui::RichText::new(format!("独立连接 · {title}"))
+                .font(font_ui(11.6))
+                .color(p.accent_text);
+            let resp = ui.add(
+                egui::Button::new(label)
+                    .frame(false)
+                    .min_size(Vec2::new(width, 26.0)),
+            );
+            if resp.clicked() {
+                self.open_ssh_host(&id);
+                self.host_switcher_open = false;
+            }
+        }
     }
 
     fn ssh_subtree_host_count(&self, group_id: &str) -> usize {
-        let direct = self.config.hosts_in_group(Some(group_id)).len();
+        let direct = self
+            .config
+            .hosts_in_group(Some(group_id))
+            .into_iter()
+            .filter(|host| self.ssh_host_visible(host))
+            .count();
         let children = self.config.child_groups(GroupKind::Ssh, Some(group_id));
         direct
             + children
@@ -39,9 +71,13 @@ impl TermPierApp {
             .into_iter()
             .cloned()
             .collect();
+        let filtering = self.ssh_host_filter_active();
         for group in groups {
             let collapsed = self.collapsed_groups.contains(&group.id);
             let count = self.ssh_subtree_host_count(&group.id);
+            if filtering && count == 0 {
+                continue;
+            }
             let switched = self.ssh_group_row(ui, p, &group, depth, collapsed, count, ns);
             if switched {
                 return;
@@ -50,12 +86,14 @@ impl TermPierApp {
                 self.ui_ssh_level(ui, p, Some(&group.id), depth + 1, ns);
             }
         }
-        let hosts: Vec<SshHostConfig> = self
+        let mut hosts: Vec<SshHostConfig> = self
             .config
             .hosts_in_group(parent)
             .into_iter()
+            .filter(|host| self.ssh_host_visible(host))
             .cloned()
             .collect();
+        crate::host_tools::sort_hosts(&mut hosts, self.settings.hosts_recent_first);
         for host in hosts {
             self.ssh_host_row(ui, p, &host, depth, ns);
         }

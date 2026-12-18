@@ -19,7 +19,10 @@ pub fn forced_unavailable_reason() -> Option<String> {
     std::env::var("TERMPIER_DISABLE_KEYRING")
         .ok()
         .filter(|v| !v.is_empty())
-        .map(|_| "系统密钥服务不可用（TERMPIER_DISABLE_KEYRING 已启用，模拟平台凭据库不可用）".to_string())
+        .map(|_| {
+            "系统密钥服务不可用（TERMPIER_DISABLE_KEYRING 已启用，模拟平台凭据库不可用）"
+                .to_string()
+        })
 }
 
 fn describe(error: &keyring::Error) -> String {
@@ -46,11 +49,9 @@ pub fn availability() -> Result<(), String> {
         return Err(reason);
     }
     match keyring::Entry::store_status() {
-        Ok(()) => {
-            keyring::Entry::new(CREDENTIAL_SERVICE, "__termpier_availability_probe__")
-                .map(|_| ())
-                .map_err(|e| describe(&e))
-        }
+        Ok(()) => keyring::Entry::new(CREDENTIAL_SERVICE, "__termpier_availability_probe__")
+            .map(|_| ())
+            .map_err(|e| describe(&e)),
         Err(e) => Err(describe(e)),
     }
 }
@@ -68,7 +69,9 @@ pub fn save_secret(reference: &str, secret: &str) -> Result<(), String> {
     if secret.is_empty() {
         return Err("没有非空凭据可保存".to_string());
     }
-    entry(reference)?.set_password(secret).map_err(|e| describe(&e))
+    entry(reference)?
+        .set_password(secret)
+        .map_err(|e| describe(&e))
 }
 
 /// Load a saved secret. Ok(None) means the entry does not exist (the caller
@@ -98,8 +101,8 @@ pub fn delete_secret(reference: &str) -> Result<(), String> {
 
 /// Build the non-secret reference stored in configuration. The secret itself
 /// only ever lives in the OS credential store.
-pub fn credential_ref(profile_dir: &str, host_id: &str) -> String {
-    format!("keyring:termpier:{profile_dir}:{host_id}")
+pub fn credential_ref(profile_dir: &str, host_id: &str, method_scope: &str) -> String {
+    format!("keyring:termpier:{profile_dir}:{host_id}:{method_scope}")
 }
 
 pub enum CredentialCommand {

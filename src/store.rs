@@ -794,6 +794,8 @@ mod tests {
                     theme: ThemeSetting::Dark,
                     terminal_font_size: 18,
                     show_hidden_files: true,
+                    ssh_keepalive_secs: 30,
+                    hosts_recent_first: false,
                 })
                 .unwrap();
         }

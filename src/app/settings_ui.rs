@@ -16,6 +16,7 @@ impl TermPierApp {
         let mut theme = self.settings.theme;
         let mut font_size = self.settings.terminal_font_size;
         let mut show_hidden = self.settings.show_hidden_files;
+        let mut keepalive = self.settings.ssh_keepalive_secs;
         let mut close = false;
 
         ui.horizontal(|ui| {
@@ -174,6 +175,16 @@ impl TermPierApp {
                     ui.add_space(150.0);
                     ui.label(RichText::new("仅影响演示文件列表与后续 SFTP 面板；不修改任何远端文件。").font(font_ui(11.2)).color(p.text_faint));
                 });
+                ui.horizontal(|ui| {
+                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("SSH 保活间隔").font(font_ui(13.0)).color(p.text)));
+                    ui.add(
+                        egui::DragValue::new(&mut keepalive)
+                            .range(0..=3600)
+                            .speed(5)
+                            .suffix(" 秒"),
+                    );
+                    ui.label(RichText::new("0 = 关闭；默认 30 秒。只发送 SSH keepalive，不触发重新登录或重放输入。").font(font_ui(11.0)).color(p.text_faint));
+                });
                 ui.add_space(4.0);
 
                 // ---- Shortcuts ----
@@ -238,11 +249,13 @@ impl TermPierApp {
         // Apply and persist changes made in this frame.
         let changed = theme != self.settings.theme
             || font_size != self.settings.terminal_font_size
-            || show_hidden != self.settings.show_hidden_files;
+            || show_hidden != self.settings.show_hidden_files
+            || keepalive != self.settings.ssh_keepalive_secs;
         if changed {
             self.settings.theme = theme;
             self.settings.terminal_font_size = font_size;
             self.settings.show_hidden_files = show_hidden;
+            self.settings.ssh_keepalive_secs = keepalive;
             self.save_settings();
         }
         if close {
