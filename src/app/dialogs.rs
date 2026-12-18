@@ -2,6 +2,7 @@
 
 use super::widgets::*;
 use super::{NoticeKind, TermPierApp};
+use crate::config::is_valid_host_address;
 use crate::demo;
 use crate::model::*;
 use crate::theme::*;
@@ -26,6 +27,8 @@ pub(super) struct SshDialog {
     editing: Option<String>,
     name: String,
     address: String,
+    /// An invalid legacy address was masked in the form and must be re-entered.
+    legacy_host_hidden: bool,
     port: String,
     username: String,
     env: EnvTag,
@@ -39,6 +42,8 @@ pub(super) struct DbDialog {
     name: String,
     engine: DbEngine,
     host: String,
+    /// An invalid legacy host was masked in the form and must be re-entered.
+    legacy_host_hidden: bool,
     port: String,
     username: String,
     database: String,
@@ -107,20 +112,29 @@ impl TermPierApp {
         group_id: Option<String>,
     ) {
         let dialog = match editing.as_deref().and_then(|id| self.config.host(id)) {
-            Some(host) => SshDialog {
-                editing: Some(host.id.clone()),
-                name: host.name.clone(),
-                address: host.address.clone(),
-                port: host.port.to_string(),
-                username: host.username.clone(),
-                env: host.env,
-                group_id: host.group_id.clone(),
-                error: None,
-            },
+            Some(host) => {
+                let hidden = !is_valid_host_address(&host.address);
+                SshDialog {
+                    editing: Some(host.id.clone()),
+                    name: host.name.clone(),
+                    address: if hidden {
+                        String::new()
+                    } else {
+                        host.address.clone()
+                    },
+                    legacy_host_hidden: hidden,
+                    port: host.port.to_string(),
+                    username: host.username.clone(),
+                    env: host.env,
+                    group_id: host.group_id.clone(),
+                    error: None,
+                }
+            }
             None => SshDialog {
                 editing: None,
                 name: String::new(),
                 address: String::new(),
+                legacy_host_hidden: false,
                 port: "22".to_string(),
                 username: String::new(),
                 env: EnvTag::Unmarked,
@@ -133,22 +147,31 @@ impl TermPierApp {
 
     pub(super) fn open_db_dialog(&mut self, editing: Option<String>, group_id: Option<String>) {
         let dialog = match editing.as_deref().and_then(|id| self.config.db_config(id)) {
-            Some(cfg) => DbDialog {
-                editing: Some(cfg.id.clone()),
-                name: cfg.name.clone(),
-                engine: cfg.engine,
-                host: cfg.host.clone(),
-                port: cfg.port.map(|p| p.to_string()).unwrap_or_default(),
-                username: cfg.username.clone(),
-                database: cfg.database.clone(),
-                group_id: cfg.group_id.clone(),
-                error: None,
-            },
+            Some(cfg) => {
+                let hidden = !cfg.engine.is_file_based() && !is_valid_host_address(&cfg.host);
+                DbDialog {
+                    editing: Some(cfg.id.clone()),
+                    name: cfg.name.clone(),
+                    engine: cfg.engine,
+                    host: if hidden {
+                        String::new()
+                    } else {
+                        cfg.host.clone()
+                    },
+                    legacy_host_hidden: hidden,
+                    port: cfg.port.map(|p| p.to_string()).unwrap_or_default(),
+                    username: cfg.username.clone(),
+                    database: cfg.database.clone(),
+                    group_id: cfg.group_id.clone(),
+                    error: None,
+                }
+            }
             None => DbDialog {
                 editing: None,
                 name: String::new(),
                 engine: DbEngine::PostgreSql,
                 host: String::new(),
+                legacy_host_hidden: false,
                 port: "5432".to_string(),
                 username: String::new(),
                 database: String::new(),
@@ -252,6 +275,13 @@ impl TermPierApp {
                     "直接影响：{subgroups} 个子组、{configs} 个数据库连接配置"
                 ));
             }
+        }
+        let conflicts = self.config.delete_group_conflicts(kind, &id);
+        if !conflicts.is_empty() {
+            lines.push(format!(
+                "无法直接删除：子组「{}」上移后会与目标层级的已有分组重名。请先重命名或移动这些子组；本次不会修改任何数据。",
+                conflicts.join("」、「")
+            ));
         }
         lines.push("不会删除任何连接配置、后台工作区或终端页签；折叠只影响列表，移组不改变环境标记和连接身份。".to_string());
         self.start_dialog(Dialog::Confirm(ConfirmDialog {
@@ -429,6 +459,9 @@ impl TermPierApp {
                 form_input(ui, p, &mut d.name, "例如：api-01", needs_focus);
                 form_label(ui, p, "主机地址");
                 form_input(ui, p, &mut d.address, "例如：192.0.2.10 或 api.internal", needs_focus);
+                if d.legacy_host_hidden {
+                    note_box(ui, p, "已保存的主机地址格式异常，原内容已遮蔽并清空。请重新填写纯主机名或 IP 后再保存；取消不会修改原配置。");
+                }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(300.0);
@@ -583,6 +616,9 @@ impl TermPierApp {
                 } else {
                     form_label(ui, p, "主机地址");
                     form_input(ui, p, &mut d.host, "例如：db.internal 或 192.0.2.30", needs_focus);
+                    if d.legacy_host_hidden {
+                        note_box(ui, p, "已保存的主机地址格式异常，原内容已遮蔽并清空。请重新填写纯主机名或 IP 后再保存；取消不会修改原配置。");
+                    }
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(150.0);

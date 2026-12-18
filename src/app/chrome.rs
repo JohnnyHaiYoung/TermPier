@@ -2,6 +2,7 @@
 
 use super::widgets::*;
 use super::TermPierApp;
+use crate::config::display_host_address;
 use crate::layout::Side;
 use crate::model::*;
 use crate::theme::*;
@@ -191,7 +192,10 @@ impl TermPierApp {
                     if !very_compact {
                         let identity = format!(
                             "{}@{}  {}:{}",
-                            host.username, host.name, host.address, host.port
+                            host.username,
+                            host.name,
+                            display_host_address(&host.address),
+                            host.port
                         );
                         let identity = truncate_to_width(
                             ui,
@@ -342,7 +346,9 @@ impl TermPierApp {
                     {
                         ui.label(small(format!(
                             "{}@{}:{}",
-                            host.username, host.address, host.port
+                            host.username,
+                            display_host_address(&host.address),
+                            host.port
                         )));
                         ui.label(small("· 未连接".to_string()));
                         ui.label(small("· UTF-8".to_string()));

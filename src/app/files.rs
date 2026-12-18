@@ -6,7 +6,7 @@ use crate::demo;
 use crate::menu::MenuTarget;
 use crate::theme::*;
 use egui::{
-    Align2, CornerRadius, Frame, Layout, Margin, Rect, Response, RichText, ScrollArea, Sense,
+    Align2, CornerRadius, Frame, Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Sense,
     Stroke, Ui, Vec2,
 };
 
@@ -157,6 +157,7 @@ impl TermPierApp {
 
         let remaining = (rect.bottom() - ui.cursor().top() - 2.0).max(40.0);
         let scroll_id = ("tp_files_scroll", host_id, dir.clone());
+        let mut row_rects: Vec<Rect> = Vec::new();
         let scroll_out = ScrollArea::vertical()
             .id_salt(scroll_id)
             .auto_shrink([false, false])
@@ -165,7 +166,7 @@ impl TermPierApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 for entry in &entries {
-                    self.file_row(ui, p, host_id, &dir, entry, selected.as_deref());
+                    row_rects.push(self.file_row(ui, p, host_id, &dir, entry, selected.as_deref()));
                 }
                 if entries.is_empty() {
                     ui.add_space(16.0);
@@ -178,35 +179,41 @@ impl TermPierApp {
                         );
                     });
                 }
-                // Blank area below rows for right-click / left-click blank actions.
-                let blank_h = 180.0_f32;
-                let (blank_rect, blank_resp) = ui
-                    .allocate_exact_size(Vec2::new(ui.available_width(), blank_h), Sense::click());
-                if blank_resp.secondary_clicked() {
-                    let pos = ui
-                        .ctx()
-                        .input(|i| i.pointer.interact_pos())
-                        .map(|pos| [pos.x, pos.y])
-                        .unwrap_or([blank_rect.left(), blank_rect.top()]);
-                    self.open_menu(
-                        MenuTarget::FileBlank {
-                            host_id: host_id.to_string(),
-                            dir: dir.clone(),
-                        },
-                        pos,
-                    );
-                } else if blank_resp.clicked() {
-                    if let Some(ws) = self.runtime.workspace_mut(host_id) {
-                        if ws.file_dir == dir {
-                            ws.selected_file = None;
-                        }
-                    }
-                    self.close_menu();
-                }
             });
         if let Some(ws) = self.runtime.workspace_mut(host_id) {
             if ws.file_dir == dir {
                 ws.file_scroll_y = scroll_out.state.offset.y;
+            }
+        }
+        // Blank hit area: cover the remaining visible viewport below the rows
+        // instead of allocating a fixed-height strip inside the scroll content.
+        // It is registered only while the pointer is over blank space (not over
+        // any row or the scrollbar), so it never steals row/more/scroll input.
+        let viewport = scroll_out.inner_rect;
+        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+        let over_viewport = pointer.is_some_and(|pos| viewport.contains(pos));
+        let over_row = pointer.is_some_and(|pos| row_rects.iter().any(|r| r.contains(pos)));
+        if over_viewport && !over_row {
+            let blank_id = Id::new(("tp_files_blank", host_id, dir.as_str()));
+            let blank_resp = ui.interact(viewport, blank_id, Sense::click());
+            if blank_resp.secondary_clicked() {
+                let pos = pointer
+                    .map(|pos| [pos.x, pos.y])
+                    .unwrap_or([viewport.left(), viewport.top()]);
+                self.open_menu(
+                    MenuTarget::FileBlank {
+                        host_id: host_id.to_string(),
+                        dir: dir.clone(),
+                    },
+                    pos,
+                );
+            } else if blank_resp.clicked() {
+                if let Some(ws) = self.runtime.workspace_mut(host_id) {
+                    if ws.file_dir == dir {
+                        ws.selected_file = None;
+                    }
+                }
+                self.close_menu();
             }
         }
     }
@@ -220,7 +227,7 @@ impl TermPierApp {
         dir: &str,
         entry: &demo::DemoFile,
         selected: Option<&str>,
-    ) {
+    ) -> Rect {
         let path = demo::join_path(dir, entry.name);
         let is_selected = selected == Some(path.as_str());
         let width = ui.available_width();
@@ -330,7 +337,7 @@ impl TermPierApp {
                 },
                 [more_rect.left(), more_rect.bottom() + 2.0],
             );
-            return;
+            return rect;
         }
 
         if resp.secondary_clicked() {
@@ -352,7 +359,7 @@ impl TermPierApp {
                 },
                 pos,
             );
-            return;
+            return rect;
         }
         if resp.double_clicked() {
             if entry.is_dir {
@@ -387,5 +394,6 @@ impl TermPierApp {
             };
             let _ = resp.clone().on_hover_text(tip);
         }
+        rect
     }
 }

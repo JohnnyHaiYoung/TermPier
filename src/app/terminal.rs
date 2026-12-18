@@ -176,15 +176,41 @@ impl TermPierApp {
                 if add_resp.clicked() {
                     pending_new_tab = true;
                 }
+                // The terminal-region "⋯" opens body actions (equivalent to
+                // right-clicking the terminal body, including 清屏).
                 let more = more_button(ui, p);
                 if more.clicked() {
+                    if let Some(active) = &active_id {
+                        pending_menu = Some((
+                            MenuTarget::TerminalBody {
+                                host_id: host_id.to_string(),
+                                terminal_id: active.clone(),
+                            },
+                            [more.rect.left(), more.rect.bottom() + 2.0],
+                        ));
+                    }
+                }
+                // Tab actions have their own explicit affordance so both menus
+                // remain reachable without a mouse right-click.
+                let page_btn = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("页签")
+                                .font(font_ui(11.0))
+                                .color(p.text_muted),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(34.0, 28.0)),
+                    )
+                    .on_hover_text("页签操作：重命名、关闭当前页或其他页签（亦可右键页签）");
+                if page_btn.clicked() {
                     if let Some(active) = &active_id {
                         pending_menu = Some((
                             MenuTarget::TerminalTab {
                                 host_id: host_id.to_string(),
                                 terminal_id: active.clone(),
                             },
-                            [more.rect.left(), more.rect.bottom() + 2.0],
+                            [page_btn.rect.left(), page_btn.rect.bottom() + 2.0],
                         ));
                     }
                 }
@@ -431,6 +457,7 @@ impl TermPierApp {
                     if input_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && !self.ime_composing
+                        && !self.ime_commit_this_frame
                     {
                         submitted = true;
                     }
@@ -467,7 +494,8 @@ impl TermPierApp {
                 if let Some(t) = ws.terminal_mut(&term_id) {
                     t.cols = cols;
                     t.rows = rows;
-                    t.cwd = term.cwd.clone();
+                    // Never write the pre-command cwd snapshot back here: `cd` and
+                    // `reconnect` already updated the live terminal state.
                 }
             }
         } else if let Some(ws) = self.runtime.workspace_mut(host_id) {

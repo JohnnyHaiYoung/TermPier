@@ -16,13 +16,15 @@ mod widgets;
 
 use self::dialogs::*;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
-use crate::config::ConfigState;
+use crate::config::{config_changes, ConfigState};
 use crate::demo;
 use crate::layout::{self, Side};
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
-use crate::shortcuts::{self, FocusRegion, Key, KeyInput, Platform, ShortcutAction};
-use crate::store::{Profile, Store};
+use crate::shortcuts::{
+    self, ClipboardEventKind, FocusRegion, Key, KeyInput, Platform, ShortcutAction,
+};
+use crate::store::{Profile, Store, StoreError};
 use crate::theme::{self, FontInstall, Palette};
 use crate::workspace::Runtime;
 use eframe::CreationContext;
@@ -95,6 +97,8 @@ pub struct TermPierApp {
     pub(super) pending_focus_terminal: bool,
     pub(super) focus_dialog_first: bool,
     pub(super) ime_composing: bool,
+    /// A commit arrived in this frame; an Enter delivered with it is candidate confirmation.
+    pub(super) ime_commit_this_frame: bool,
     pub(super) last_focus_region: FocusRegion,
     pub(super) terminal_input_focused: bool,
     pub(super) measured_char_width: f32,
@@ -263,6 +267,7 @@ impl TermPierApp {
             pending_focus_terminal,
             focus_dialog_first: false,
             ime_composing: false,
+            ime_commit_this_frame: false,
             last_focus_region: FocusRegion::Other,
             terminal_input_focused: false,
             measured_char_width,
@@ -461,16 +466,40 @@ impl TermPierApp {
     fn update_ime_state(&mut self, ctx: &Context) {
         let events = ctx.input(|i| i.events.clone());
         let mut composing = self.ime_composing;
+        let mut commit_this_frame = false;
         for ev in &events {
             if let egui::Event::Ime(ime) = ev {
                 match ime {
                     egui::ImeEvent::Preedit(text) => composing = !text.is_empty(),
-                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
+                    egui::ImeEvent::Commit(_) => {
+                        composing = false;
+                        commit_this_frame = true;
+                    }
+                    egui::ImeEvent::Disabled => composing = false,
                     egui::ImeEvent::Enabled => {}
                 }
             }
         }
         self.ime_composing = composing;
+        self.ime_commit_this_frame = commit_this_frame;
+        if commit_this_frame {
+            // On some platforms the Enter that confirms an IME candidate is delivered
+            // in the same batch/frame as ImeEvent::Commit. It belongs to the IME, not
+            // to the terminal: consume the pressed Enter before any widget sees it.
+            // A later, independent Enter is still handled as an explicit submit.
+            ctx.input_mut(|input| {
+                input.events.retain(|ev| {
+                    !matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+            });
+        }
     }
 
     fn map_egui_key(key: egui::Key) -> Key {
@@ -494,8 +523,56 @@ impl TermPierApp {
             self.suppress_shortcuts_once = false;
             return;
         }
-        let events = ctx.input(|i| i.events.clone());
         let focus = self.last_focus_region;
+        // egui-winit turns terminal clipboard shortcuts into Event::Copy/Paste
+        // (and removes the Key event). Route those native forms with the same
+        // platform/focus rules, and consume them so egui cannot paste into the
+        // B01 input or swallow the terminal interrupt chord.
+        if focus == FocusRegion::Terminal {
+            let modifiers = ctx.input(|i| i.modifiers);
+            let mut native_actions: Vec<ShortcutAction> = Vec::new();
+            let platform = self.platform;
+            let ime_composing = self.ime_composing;
+            ctx.input_mut(|input| {
+                let mut kept = Vec::with_capacity(input.events.len());
+                for ev in input.events.drain(..) {
+                    let kind = match &ev {
+                        egui::Event::Copy => Some(ClipboardEventKind::Copy),
+                        egui::Event::Paste(_) => Some(ClipboardEventKind::Paste),
+                        _ => None,
+                    };
+                    let Some(kind) = kind else {
+                        kept.push(ev);
+                        continue;
+                    };
+                    let key_input = KeyInput {
+                        platform,
+                        key: Key::Other,
+                        ctrl: modifiers.ctrl,
+                        shift: modifiers.shift,
+                        alt: modifiers.alt,
+                        meta: modifiers.mac_cmd,
+                        focus,
+                        ime_composing,
+                    };
+                    match shortcuts::route_clipboard_event(key_input, kind) {
+                        Some(action) => native_actions.push(action),
+                        None if kind == ClipboardEventKind::Paste && !ime_composing => {
+                            // Plain Ctrl+V (Windows/Linux) or Ctrl+V (macOS) is not
+                            // the terminal paste chord. Never let it insert clipboard
+                            // content into the demo input; show the B01 notice instead.
+                            native_actions.push(ShortcutAction::PasteTerminalText);
+                        }
+                        None => {}
+                    }
+                }
+                input.events = kept;
+            });
+            for native in native_actions {
+                self.apply_shortcut(native, ctx);
+            }
+        }
+        let events = ctx.input(|i| i.events.clone());
         let mut action: Option<ShortcutAction> = None;
         for ev in &events {
             if let egui::Event::Key {
@@ -611,10 +688,23 @@ impl TermPierApp {
                                 .workspace(self.active_workspace_host().unwrap_or(""))
                                 .and_then(|w| w.active_terminal.clone()),
                         ) {
-                            (Some(host), Some(term)) => Some(MenuTarget::TerminalTab {
-                                host_id: host.to_string(),
-                                terminal_id: term,
-                            }),
+                            (Some(host), Some(term)) => {
+                                // Shift+F10 targets the focused terminal object:
+                                // the body while the terminal input/body has focus,
+                                // otherwise the active tab. Body menus also expose
+                                // rename/close actions so tab operations stay reachable.
+                                if self.last_focus_region == FocusRegion::Terminal {
+                                    Some(MenuTarget::TerminalBody {
+                                        host_id: host.to_string(),
+                                        terminal_id: term,
+                                    })
+                                } else {
+                                    Some(MenuTarget::TerminalTab {
+                                        host_id: host.to_string(),
+                                        terminal_id: term,
+                                    })
+                                }
+                            }
                             _ => Some(MenuTarget::TreeBlank {
                                 kind: GroupKind::Ssh,
                             }),
@@ -858,17 +948,64 @@ impl TermPierApp {
         }
     }
 
-    /// Applies a configuration mutation transactionally: clone -> mutate ->
-    /// save -> commit in memory. On any failure the previous state is kept.
+    /// Applies a configuration mutation against the latest persisted state.
+    ///
+    /// The save is a compare-and-set on the configuration revision. When another
+    /// instance saved an unrelated change first, the mutation is rebased onto the
+    /// fresh snapshot and retried. If both sides touched the same object (or
+    /// retries are exhausted) the save is refused without overwriting anything;
+    /// the dialog keeps its draft and shows the conflict reason.
     pub(super) fn apply_config<R>(
         &mut self,
-        mutate: impl FnOnce(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
+        mut mutate: impl FnMut(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
     ) -> Result<R, String> {
-        let mut next = self.config.clone();
-        let value = mutate(&mut next).map_err(|e| e.to_string())?;
-        self.store.save_config(&next).map_err(|e| e.to_string())?;
-        self.config = next;
-        Ok(value)
+        const MAX_ATTEMPTS: usize = 6;
+        let mut base = self.config.clone();
+        let mut conflict_retries = 0usize;
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut next = base.clone();
+            let value = match mutate(&mut next) {
+                Ok(value) => value,
+                Err(err) => {
+                    if attempt > 0 {
+                        // Another instance changed the data underneath us. Show the
+                        // persisted state while leaving the dialog's draft untouched.
+                        self.config = base;
+                    }
+                    return Err(err.to_string());
+                }
+            };
+            match self.store.save_config(&next) {
+                Ok(()) => {
+                    self.config = next;
+                    if conflict_retries > 0 {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            "检测到另一个实例的更改；已保留对方的数据并合并保存本次修改。",
+                        );
+                    }
+                    return Ok(value);
+                }
+                Err(StoreError::Conflict { .. }) => {
+                    conflict_retries += 1;
+                    let fresh = match self.store.load_config() {
+                        Ok(fresh) => fresh,
+                        Err(e) => return Err(format!("读取最新配置失败：{e}")),
+                    };
+                    let mine = config_changes(&base, &next);
+                    let theirs = config_changes(&base, &fresh);
+                    if mine.overlaps(&theirs) || attempt + 1 == MAX_ATTEMPTS {
+                        self.config = fresh;
+                        let msg = "配置已被另一个实例修改，本次未覆盖对方更改。请核对最新内容后重新提交。".to_string();
+                        self.set_notice(NoticeKind::Warn, msg.clone());
+                        return Err(msg);
+                    }
+                    base = fresh;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Err("配置保存冲突多次重试仍未成功，请稍后重试。".to_string())
     }
 
     /// Called when a modal dialog is opened so background shortcuts are skipped
@@ -958,6 +1095,7 @@ impl TermPierApp {
 impl eframe::App for TermPierApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.terminal_input_focused = false;
+        self.ime_commit_this_frame = false;
         self.update_ime_state(ctx);
         self.dismiss_on_pointer_press(ctx);
         if !self.ime_composing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

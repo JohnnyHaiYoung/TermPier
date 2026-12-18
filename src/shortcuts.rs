@@ -204,6 +204,59 @@ pub fn route_key(input: KeyInput) -> Option<ShortcutAction> {
     }
 }
 
+/// Clipboard events produced by egui-winit's native key adapter. On Windows and
+/// Linux Ctrl+C, Ctrl+Shift+C, Ctrl+V and Ctrl+Shift+V arrive as Event::Copy /
+/// Event::Paste instead of Event::Key, so routing must handle both forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardEventKind {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// Route a native clipboard event with the same platform and focus rules as
+/// route_key. None means the event is not a terminal shortcut and may be left
+/// to ordinary text editing (except that terminal paste is always consumed by
+/// the application to avoid inserting clipboard content into the demo input).
+pub fn route_clipboard_event(input: KeyInput, kind: ClipboardEventKind) -> Option<ShortcutAction> {
+    if input.ime_composing || input.focus != FocusRegion::Terminal {
+        return None;
+    }
+    let (ctrl, shift, alt, meta) = (input.ctrl, input.shift, input.alt, input.meta);
+    match input.platform {
+        Platform::WindowsLinux => {
+            if alt || meta {
+                return None;
+            }
+            match kind {
+                ClipboardEventKind::Copy if ctrl && shift => Some(ShortcutAction::CopyTerminalText),
+                ClipboardEventKind::Copy if ctrl && !shift => Some(ShortcutAction::Interrupt),
+                ClipboardEventKind::Paste if ctrl && shift => {
+                    Some(ShortcutAction::PasteTerminalText)
+                }
+                _ => None,
+            }
+        }
+        Platform::MacOs => {
+            if alt {
+                return None;
+            }
+            match kind {
+                ClipboardEventKind::Copy if meta && !ctrl && !shift => {
+                    Some(ShortcutAction::CopyTerminalText)
+                }
+                ClipboardEventKind::Copy if ctrl && !meta && !shift => {
+                    Some(ShortcutAction::Interrupt)
+                }
+                ClipboardEventKind::Paste if meta && !ctrl && !shift => {
+                    Some(ShortcutAction::PasteTerminalText)
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutHint {
     pub label: &'static str,
@@ -499,6 +552,105 @@ mod tests {
         assert_eq!(
             route_key(mac('w', FocusRegion::Other).meta()),
             Some(ShortcutAction::CloseTab)
+        );
+    }
+
+    #[test]
+    fn native_clipboard_events_keep_terminal_interrupt_and_paste_semantics() {
+        let win = |focus: FocusRegion, ctrl: bool, shift: bool, meta: bool| {
+            let mut input = KeyInput::new(Platform::WindowsLinux, Key::Other, focus);
+            input.ctrl = ctrl;
+            input.shift = shift;
+            input.meta = meta;
+            input
+        };
+        let mac = |focus: FocusRegion, ctrl: bool, shift: bool, meta: bool| {
+            let mut input = KeyInput::new(Platform::MacOs, Key::Other, focus);
+            input.ctrl = ctrl;
+            input.shift = shift;
+            input.meta = meta;
+            input
+        };
+        // egui-winit turns Ctrl+C on Windows into Event::Copy with command+ctrl modifiers.
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, false, false),
+                ClipboardEventKind::Copy
+            ),
+            Some(ShortcutAction::Interrupt)
+        );
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, true, false),
+                ClipboardEventKind::Copy
+            ),
+            Some(ShortcutAction::CopyTerminalText)
+        );
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, true, false),
+                ClipboardEventKind::Paste
+            ),
+            Some(ShortcutAction::PasteTerminalText)
+        );
+        // Plain Ctrl+V is not the terminal paste chord; the app still consumes it separately.
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, false, false),
+                ClipboardEventKind::Paste
+            ),
+            None
+        );
+        // Outside terminal focus (or while composing) native clipboard events stay native.
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::TextInput, true, false, false),
+                ClipboardEventKind::Copy
+            ),
+            None
+        );
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, false, false).composing(),
+                ClipboardEventKind::Copy
+            ),
+            None
+        );
+        assert_eq!(
+            route_clipboard_event(
+                win(FocusRegion::Terminal, true, true, false).composing(),
+                ClipboardEventKind::Paste
+            ),
+            None
+        );
+        // macOS: Cmd+C copies, Ctrl+C interrupts, Cmd+V pastes.
+        assert_eq!(
+            route_clipboard_event(
+                mac(FocusRegion::Terminal, false, false, true),
+                ClipboardEventKind::Copy
+            ),
+            Some(ShortcutAction::CopyTerminalText)
+        );
+        assert_eq!(
+            route_clipboard_event(
+                mac(FocusRegion::Terminal, true, false, false),
+                ClipboardEventKind::Copy
+            ),
+            Some(ShortcutAction::Interrupt)
+        );
+        assert_eq!(
+            route_clipboard_event(
+                mac(FocusRegion::Terminal, false, false, true),
+                ClipboardEventKind::Paste
+            ),
+            Some(ShortcutAction::PasteTerminalText)
+        );
+        assert_eq!(
+            route_clipboard_event(
+                mac(FocusRegion::TextInput, false, false, true),
+                ClipboardEventKind::Copy
+            ),
+            None
         );
     }
 

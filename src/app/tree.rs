@@ -3,6 +3,7 @@
 
 use super::widgets::*;
 use super::TermPierApp;
+use crate::config::display_host_address;
 use crate::demo;
 use crate::menu::MenuTarget;
 use crate::model::*;
@@ -247,7 +248,10 @@ impl TermPierApp {
             ui,
             &format!(
                 "{}@{}:{}{}",
-                host.username, host.address, host.port, demo_suffix
+                host.username,
+                display_host_address(&host.address),
+                host.port,
+                demo_suffix
             ),
             font_mono(10.4),
             (rect.width() - indent - 16.0 - 34.0).max(40.0),
@@ -508,15 +512,16 @@ impl TermPierApp {
             font_ui(9.8),
             p.accent_text,
         );
+        let safe_host = display_host_address(&cfg.host);
         let target = if cfg.engine.is_file_based() {
             cfg.database.clone()
         } else if cfg.username.is_empty() {
-            format!("{}:{} · 未连接", cfg.host, cfg.port.unwrap_or(0))
+            format!("{}:{} · 未连接", safe_host, cfg.port.unwrap_or(0))
         } else {
             format!(
                 "{}@{}:{} · 未连接",
                 cfg.username,
-                cfg.host,
+                safe_host,
                 cfg.port.unwrap_or(0)
             )
         };

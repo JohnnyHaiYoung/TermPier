@@ -11,7 +11,8 @@ use crate::demo::{
     DEMO_HOST_A_USER, DEMO_HOST_B_ADDRESS, DEMO_HOST_B_ID, DEMO_HOST_B_NAME, DEMO_HOST_B_USER,
 };
 use crate::model::*;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -22,6 +23,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 const SETTINGS_KEY: &str = "app_settings";
 const DEMO_SEEDED_KEY: &str = "demo_seeded";
+const CONFIG_REVISION_KEY: &str = "config_revision";
 
 /// Run profile. Determines both the data directory and first-run seeding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +59,11 @@ pub enum StoreError {
     Json(serde_json::Error),
     Data(String),
     SchemaTooNew(i64),
+    /// Another instance changed the configuration after this Store loaded it.
+    Conflict {
+        expected: i64,
+        actual: i64,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -72,6 +79,10 @@ impl fmt::Display for StoreError {
                     "本地配置数据库版本 {v} 高于当前程序支持的版本 {SCHEMA_VERSION}"
                 )
             }
+            StoreError::Conflict { expected, actual } => write!(
+                f,
+                "配置已被另一个实例修改（本地版本 {expected}，存储版本 {actual}）；本次未覆盖对方更改"
+            ),
         }
     }
 }
@@ -209,6 +220,8 @@ pub struct Store {
     conn: Connection,
     profile: Profile,
     path: PathBuf,
+    /// Revision of the configuration snapshot last loaded or saved by this handle.
+    config_rev: Cell<i64>,
 }
 
 impl Store {
@@ -231,6 +244,7 @@ impl Store {
             conn,
             profile,
             path,
+            config_rev: Cell::new(0),
         })
     }
 
@@ -257,11 +271,12 @@ impl Store {
     /// Reads all groups and connection profiles. Demo seeding happens once at
     /// open time; normal profiles never contain seeded rows.
     pub fn load_config(&self) -> StoreResult<ConfigState> {
+        // One read transaction gives a consistent snapshot even while another
+        // instance commits a save between our individual SELECT statements.
+        let tx = self.conn.unchecked_transaction()?;
         let mut config = ConfigState::default();
 
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, kind, parent_id, name FROM groups ORDER BY rowid")?;
+        let mut stmt = tx.prepare("SELECT id, kind, parent_id, name FROM groups ORDER BY rowid")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -282,7 +297,7 @@ impl Store {
             });
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id, name, address, port, username, env, group_id FROM ssh_hosts ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -313,7 +328,7 @@ impl Store {
             });
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id, name, engine, host, port, username, database, group_id FROM db_configs ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -350,6 +365,8 @@ impl Store {
             });
         }
 
+        let rev = read_config_revision(&tx)?;
+        self.config_rev.set(rev);
         Ok(config)
     }
 
@@ -357,7 +374,16 @@ impl Store {
     /// Groups are inserted without parents first, then linked, so arbitrary
     /// vector order (for example after moves) never violates foreign keys.
     pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<()> {
-        let tx = self.conn.transaction()?;
+        let expected = self.config_rev.get();
+        // IMMEDIATE takes the write lock before reading the revision, so two
+        // instances racing with the same snapshot cannot both succeed.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actual = read_config_revision(&tx)?;
+        if actual != expected {
+            return Err(StoreError::Conflict { expected, actual });
+        }
         tx.execute("DELETE FROM ssh_hosts", [])?;
         tx.execute("DELETE FROM db_configs", [])?;
         tx.execute("DELETE FROM groups", [])?;
@@ -404,7 +430,9 @@ impl Store {
                 ],
             )?;
         }
+        write_config_revision(&tx, actual + 1)?;
         tx.commit()?;
+        self.config_rev.set(actual + 1);
         Ok(())
     }
 
@@ -415,7 +443,14 @@ impl Store {
         kind: GroupKind,
         report: &GroupDeleteReport,
     ) -> StoreResult<()> {
-        let tx = self.conn.transaction()?;
+        let expected = self.config_rev.get();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actual = read_config_revision(&tx)?;
+        if actual != expected {
+            return Err(StoreError::Conflict { expected, actual });
+        }
         tx.execute(
             "UPDATE groups SET parent_id = ?1 WHERE parent_id = ?2",
             params![report.new_parent_id, report.group_id],
@@ -432,7 +467,9 @@ impl Store {
             )?;
         }
         tx.execute("DELETE FROM groups WHERE id = ?1", params![report.group_id])?;
+        write_config_revision(&tx, actual + 1)?;
         tx.commit()?;
+        self.config_rev.set(actual + 1);
         Ok(())
     }
 
@@ -527,6 +564,34 @@ impl Store {
             )
             .ok()
     }
+}
+
+fn setting_text(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn read_config_revision(conn: &Connection) -> StoreResult<i64> {
+    match setting_text(conn, CONFIG_REVISION_KEY)? {
+        None => Ok(0),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| StoreError::Data("配置版本不是有效整数".into())),
+    }
+}
+
+fn write_config_revision(conn: &Connection, value: i64) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)\n         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![CONFIG_REVISION_KEY, value.to_string()],
+    )?;
+    Ok(())
 }
 
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
@@ -788,6 +853,36 @@ mod tests {
         assert_eq!(store.load_config().unwrap(), config);
         assert!(store.load_config().unwrap().host(&host.id).is_some());
         assert!(store.load_config().unwrap().group(&ssh_group.id).is_some());
+    }
+
+    #[test]
+    fn concurrent_store_handles_conflict_instead_of_overwriting() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("normal").join("termpier.sqlite3");
+        let mut a = Store::open(&path, Profile::Normal).unwrap();
+        let mut b = Store::open(&path, Profile::Normal).unwrap();
+        let mut ca = a.load_config().unwrap();
+        let mut cb = b.load_config().unwrap();
+        ca.add_group(GroupKind::Ssh, "a", None).unwrap();
+        a.save_config(&ca).unwrap();
+        cb.add_group(GroupKind::Database, "b", None).unwrap();
+        assert!(matches!(
+            b.save_config(&cb),
+            Err(StoreError::Conflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        let after_conflict = b.load_config().unwrap();
+        assert!(after_conflict.groups.iter().any(|g| g.name == "a"));
+        assert!(!after_conflict.groups.iter().any(|g| g.name == "b"));
+        // After reloading, a merged snapshot saves normally and both changes persist.
+        let mut merged = b.load_config().unwrap();
+        merged.add_group(GroupKind::Database, "b", None).unwrap();
+        b.save_config(&merged).unwrap();
+        let current = a.load_config().unwrap();
+        assert!(current.groups.iter().any(|g| g.name == "a"));
+        assert!(current.groups.iter().any(|g| g.name == "b"));
     }
 
     #[test]

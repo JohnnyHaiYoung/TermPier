@@ -3,6 +3,7 @@
 
 use super::widgets::*;
 use super::TermPierApp;
+use crate::config::display_host_address;
 use crate::menu::MenuTarget;
 use crate::model::*;
 use crate::theme::*;
@@ -232,7 +233,7 @@ impl TermPierApp {
                 } else {
                     cfg.username.as_str()
                 },
-                cfg.host,
+                display_host_address(&cfg.host),
                 cfg.port.unwrap_or(0)
             )
         };
@@ -273,7 +274,7 @@ impl TermPierApp {
                                     db_row(ui, p, "文件路径", &cfg.database);
                                     db_row(ui, p, "用户", "不适用（SQLite 本地文件）");
                                 } else {
-                                    db_row(ui, p, "主机", &cfg.host);
+                                    db_row(ui, p, "主机", display_host_address(&cfg.host));
                                     db_row(ui, p, "端口", &cfg.port.map(|p| p.to_string()).unwrap_or_default());
                                     db_row(ui, p, "用户", if cfg.username.is_empty() { "（未填写）" } else { cfg.username.as_str() });
                                     db_row(

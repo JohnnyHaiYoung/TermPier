@@ -2,6 +2,7 @@
 
 use super::widgets::*;
 use super::TermPierApp;
+use crate::config::display_host_address;
 use crate::demo;
 use crate::layout::{self, Side};
 use crate::menu::MenuTarget;
@@ -747,7 +748,12 @@ impl TermPierApp {
                                 });
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new(format!("{}@{}:{}", host.username, host.address, host.port))
+                                    RichText::new(format!(
+                                "{}@{}:{}",
+                                host.username,
+                                display_host_address(&host.address),
+                                host.port
+                            ))
                                         .font(font_mono(13.0))
                                         .color(p.text_muted),
                                 );

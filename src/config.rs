@@ -4,6 +4,7 @@
 //! and directly testable. Persistence is handled by crate::store, UI by crate::app.
 
 use crate::model::*;
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,11 @@ pub enum ConfigError {
     GroupCycle,
     HostNotFound,
     DbConfigNotFound,
+    InvalidHost,
+    GroupDeleteNameConflict {
+        group: String,
+        conflicts: Vec<String>,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -31,6 +37,15 @@ impl fmt::Display for ConfigError {
             ConfigError::GroupCycle => write!(f, "不能把分组移动到它自己或它的子分组下"),
             ConfigError::HostNotFound => write!(f, "主机配置不存在或已被删除"),
             ConfigError::DbConfigNotFound => write!(f, "数据库连接不存在或已被删除"),
+            ConfigError::InvalidHost => write!(
+                f,
+                "主机地址格式无效：仅填写主机名或 IPv4 / IPv6 地址，不要包含协议、用户名、密码、路径、查询参数或端口"
+            ),
+            ConfigError::GroupDeleteNameConflict { group, conflicts } => write!(
+                f,
+                "无法删除分组「{group}」：上移后「{}」会与目标层级的已有分组重名。请先重命名或移动冲突的子组。",
+                conflicts.join("」、「")
+            ),
         }
     }
 }
@@ -59,6 +74,62 @@ pub struct ConfigState {
 
 fn clean(raw: &str) -> String {
     raw.trim().to_string()
+}
+
+/// Whether a host field is a plain hostname, IPv4 address or IPv6 literal.
+/// URL schemes, userinfo, passwords, connection strings, paths, queries,
+/// fragments, explicit ports and whitespace are rejected so a pasted URI can
+/// never be persisted or echoed as a host address.
+pub fn is_valid_host_address(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        if !(host.starts_with('[') && host.ends_with(']')) {
+            return false;
+        }
+        let inner = &host[1..host.len() - 1];
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.contains(':') {
+        return host.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut label_count = 0usize;
+    for label in trimmed.split('.') {
+        label_count += 1;
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    label_count >= 1
+}
+
+/// Host value that is safe to display. Invalid values loaded from an older or
+/// externally edited database are masked instead of being echoed in the UI.
+pub fn display_host_address(raw: &str) -> &str {
+    if is_valid_host_address(raw) {
+        raw
+    } else {
+        "（地址格式异常，已隐藏，请重新编辑）"
+    }
 }
 
 fn required(raw: &str, field: &'static str) -> Result<String, ConfigError> {
@@ -263,6 +334,13 @@ impl ConfigState {
             return Err(ConfigError::GroupKindMismatch);
         }
         let group = self.groups[pos].clone();
+        let conflicts = self.delete_group_conflicts(kind, id);
+        if !conflicts.is_empty() {
+            return Err(ConfigError::GroupDeleteNameConflict {
+                group: group.name,
+                conflicts,
+            });
+        }
         let parent = group.parent_id.clone();
         let mut moved_subgroups = 0usize;
         for g in self.groups.iter_mut() {
@@ -299,9 +377,44 @@ impl ConfigState {
         })
     }
 
+    /// Names of direct child groups that would collide with an existing group
+    /// if their parent were deleted and they were moved up one level.
+    pub fn delete_group_conflicts(&self, kind: GroupKind, id: &str) -> Vec<String> {
+        let Some(group) = self.group(id) else {
+            return Vec::new();
+        };
+        if group.kind != kind {
+            return Vec::new();
+        }
+        let parent = group.parent_id.as_deref();
+        let mut conflicts = Vec::new();
+        for child in self
+            .groups
+            .iter()
+            .filter(|g| g.parent_id.as_deref() == Some(id))
+        {
+            let wanted = child.name.to_lowercase();
+            let clash = self.groups.iter().any(|g| {
+                g.kind == child.kind
+                    && g.parent_id.as_deref() == parent
+                    && g.id != id
+                    && g.name.to_lowercase() == wanted
+            });
+            if clash {
+                conflicts.push(child.name.clone());
+            }
+        }
+        conflicts.sort();
+        conflicts.dedup();
+        conflicts
+    }
+
     fn normalize_ssh_draft(&self, draft: SshHostDraft) -> Result<SshHostDraft, ConfigError> {
         let name = required(&draft.name, "主机名称")?;
         let address = required(&draft.address, "主机地址")?;
+        if !is_valid_host_address(&address) {
+            return Err(ConfigError::InvalidHost);
+        }
         if draft.port == 0 {
             return Err(ConfigError::InvalidPort);
         }
@@ -378,6 +491,9 @@ impl ConfigState {
             })
         } else {
             let host = required(&draft.host, "主机地址")?;
+            if !is_valid_host_address(&host) {
+                return Err(ConfigError::InvalidHost);
+            }
             let port = draft
                 .port
                 .or_else(|| engine.default_port())
@@ -441,6 +557,73 @@ impl ConfigState {
         }
         Ok(())
     }
+}
+
+/// Entity ids touched between two configuration snapshots. Used to decide
+/// whether a concurrent change overlaps a pending local mutation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigChangeSet {
+    pub groups: BTreeSet<String>,
+    pub ssh_hosts: BTreeSet<String>,
+    pub db_configs: BTreeSet<String>,
+}
+
+impl ConfigChangeSet {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.groups.is_disjoint(&other.groups)
+            || !self.ssh_hosts.is_disjoint(&other.ssh_hosts)
+            || !self.db_configs.is_disjoint(&other.db_configs)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.ssh_hosts.is_empty() && self.db_configs.is_empty()
+    }
+}
+
+fn collect_changed_ids<T: PartialEq>(
+    before: &[T],
+    after: &[T],
+    id_of: impl Fn(&T) -> &str,
+    out: &mut BTreeSet<String>,
+) {
+    for item in after {
+        let id = id_of(item);
+        match before.iter().find(|old| id_of(old) == id) {
+            Some(old) if old == item => {}
+            _ => {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    for item in before {
+        let id = id_of(item);
+        if !after.iter().any(|new| id_of(new) == id) {
+            out.insert(id.to_string());
+        }
+    }
+}
+
+pub fn config_changes(before: &ConfigState, after: &ConfigState) -> ConfigChangeSet {
+    let mut changes = ConfigChangeSet::default();
+    collect_changed_ids(
+        &before.groups,
+        &after.groups,
+        |g| g.id.as_str(),
+        &mut changes.groups,
+    );
+    collect_changed_ids(
+        &before.ssh_hosts,
+        &after.ssh_hosts,
+        |h| h.id.as_str(),
+        &mut changes.ssh_hosts,
+    );
+    collect_changed_ids(
+        &before.db_configs,
+        &after.db_configs,
+        |c| c.id.as_str(),
+        &mut changes.db_configs,
+    );
+    changes
 }
 
 #[cfg(test)]
@@ -714,6 +897,121 @@ mod tests {
             Err(ConfigError::EmptyField("主机地址"))
         );
         assert_eq!(c, before);
+    }
+
+    #[test]
+    fn host_validation_rejects_connection_strings_but_keeps_plain_addresses() {
+        for good in [
+            "db.internal",
+            "api-01",
+            "localhost",
+            "192.0.2.10",
+            "10.0.0.21",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "XN--TEST.example.com.",
+        ] {
+            assert!(is_valid_host_address(good), "should accept {good}");
+        }
+        for bad in [
+            "postgresql://qa:FAKE_MARKER_ONLY@db.invalid/qa",
+            "qa:FAKE_MARKER_ONLY@db.invalid",
+            "user:pass@db.internal",
+            "db.internal:5432",
+            "db.internal/qa",
+            "db.internal?sslmode=require",
+            "db.internal#fragment",
+            "mysql://root@127.0.0.1:3306/db",
+            "api-01 ssh",
+            "https://db.internal",
+            "db\ninternal",
+            "-bad.example.com",
+            "bad-.example.com",
+            "[2001:db8::gg]",
+        ] {
+            assert!(!is_valid_host_address(bad), "should reject {bad:?}");
+        }
+        assert_eq!(display_host_address("db.internal"), "db.internal");
+        assert!(
+            !display_host_address("postgresql://qa:FAKE_MARKER_ONLY@db.invalid/qa")
+                .contains("FAKE_MARKER_ONLY")
+        );
+    }
+
+    #[test]
+    fn connection_uri_with_userinfo_is_rejected_for_db_and_ssh_without_mutating() {
+        let mut c = ConfigState::default();
+        let before = c.clone();
+        let mut db = draft_db("uri-db", None);
+        db.host = "postgresql://qa:FAKE_MARKER_ONLY@db.invalid/qa".into();
+        let err = c.add_db_config(db).unwrap_err();
+        assert_eq!(err, ConfigError::InvalidHost);
+        assert!(!err.to_string().contains("FAKE_MARKER_ONLY"));
+        assert_eq!(c, before);
+        let mut ssh = draft_host("uri-host", None);
+        ssh.address = "ssh://dev:FAKE_MARKER_ONLY@host.invalid".into();
+        assert_eq!(c.add_ssh_host(ssh), Err(ConfigError::InvalidHost));
+        assert_eq!(c, before);
+
+        // Legal plain values still save, and an invalid legacy value can be repaired by editing.
+        let saved = c.add_db_config(draft_db("ok", None)).unwrap();
+        let mut bad = draft_db("ok", None);
+        bad.host = "db.internal:5432".into();
+        assert_eq!(
+            c.update_db_config(&saved.id, bad),
+            Err(ConfigError::InvalidHost)
+        );
+        assert_eq!(c.db_config(&saved.id).unwrap().host, "db.internal");
+    }
+
+    #[test]
+    fn deleting_parent_with_conflicting_child_name_is_rejected_without_partial_change() {
+        for kind in GroupKind::ALL {
+            let mut c = ConfigState::default();
+            c.add_group(kind, "生产", None).unwrap();
+            let parent = c.add_group(kind, "临时", None).unwrap();
+            c.add_group(kind, "生产", Some(&parent.id)).unwrap();
+            let before = c.clone();
+            let err = c.delete_group(kind, &parent.id).unwrap_err();
+            assert!(matches!(err, ConfigError::GroupDeleteNameConflict { .. }));
+            assert_eq!(c, before, "failed delete must not change names or parents");
+            assert_eq!(
+                c.child_groups(kind, None)
+                    .iter()
+                    .filter(|g| g.name == "生产")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn config_changes_tracks_only_touched_ids_and_detects_overlap() {
+        let mut base = ConfigState::default();
+        let g = base.add_group(GroupKind::Ssh, "g", None).unwrap();
+        let host = base.add_ssh_host(draft_host("h", None)).unwrap();
+        let mut mine = base.clone();
+        mine.add_group(GroupKind::Database, "mine", None).unwrap();
+        let mut theirs = base.clone();
+        let mut moved = theirs.host(&host.id).unwrap().clone();
+        moved.name = "renamed".into();
+        theirs.ssh_hosts[0] = moved;
+        assert!(!config_changes(&base, &mine).overlaps(&config_changes(&base, &theirs)));
+        let mut both = theirs.clone();
+        both.rename_group(GroupKind::Ssh, &g.id, "g2").unwrap();
+        let mine_group = mine.groups_of(GroupKind::Database)[0].clone();
+        mine.rename_group(GroupKind::Database, &mine_group.id, "mine2")
+            .unwrap();
+        assert!(!config_changes(&base, &mine).overlaps(&config_changes(&base, &both)));
+        let mut conflicting = base.clone();
+        conflicting
+            .rename_group(GroupKind::Ssh, &g.id, "g-other")
+            .unwrap();
+        let mut also_g = base.clone();
+        also_g
+            .rename_group(GroupKind::Ssh, &g.id, "g-mine")
+            .unwrap();
+        assert!(config_changes(&base, &also_g).overlaps(&config_changes(&base, &conflicting)));
     }
 
     #[test]

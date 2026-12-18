@@ -1,0 +1,602 @@
+//! Developer regression tests for the R01–R09 repair round (Codex B01 review).
+//! These exercise the real eframe update path with egui input events, plus the
+//! persistent store, without touching the developer-only selftest hooks.
+
+use eframe::App;
+use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
+use tempfile::TempDir;
+use termpier::{
+    app::TermPierApp,
+    cli::{CliOptions, RunConfig},
+    model::GroupKind,
+    store::Store,
+};
+
+struct Ui {
+    ctx: Context,
+    app: TermPierApp,
+    frame: eframe::Frame,
+    run: RunConfig,
+    w: f32,
+    h: f32,
+    t: f64,
+    labels: Vec<(String, Pos2)>,
+    _dir: TempDir,
+}
+
+impl Ui {
+    fn new(demo: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunConfig::from_options(&CliOptions {
+            demo,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let ctx = Context::default();
+        let app = TermPierApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            run.clone(),
+        )
+        .unwrap();
+        let mut s = Self {
+            ctx,
+            app,
+            frame: eframe::Frame::_new_kittest(),
+            run,
+            w: 1440.,
+            h: 900.,
+            t: 1.,
+            labels: vec![],
+            _dir: dir,
+        };
+        s.settle();
+        s
+    }
+    fn restart(&mut self) {
+        self.ctx = Context::default();
+        self.app = TermPierApp::new(
+            &eframe::CreationContext::_new_kittest(self.ctx.clone()),
+            self.run.clone(),
+        )
+        .unwrap();
+        self.frame = eframe::Frame::_new_kittest();
+        self.settle();
+    }
+    fn db(&self) -> Store {
+        Store::open(&self.run.db_path, self.run.profile).unwrap()
+    }
+    fn step(&mut self, events: Vec<Event>, modifiers: Mods) {
+        self.t += 0.025;
+        let input = egui::RawInput {
+            time: Some(self.t),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.w, self.h))),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let out = self
+            .ctx
+            .run(input, |ctx| self.app.update(ctx, &mut self.frame));
+        self.labels.clear();
+        for cs in out.shapes {
+            if let egui::Shape::Text(t) = cs.shape {
+                if t.visual_bounding_rect().intersects(cs.clip_rect) {
+                    self.labels.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    ));
+                }
+            }
+        }
+    }
+    fn tick(&mut self, events: Vec<Event>) {
+        self.step(events, Mods::default());
+    }
+    fn settle(&mut self) {
+        for _ in 0..12 {
+            self.tick(vec![]);
+        }
+    }
+    fn find(&self, label: &str) -> Pos2 {
+        self.labels
+            .iter()
+            .rev()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing label {label}; visible tail: {:?}",
+                    self.labels.iter().rev().take(12).collect::<Vec<_>>()
+                )
+            })
+            .1
+    }
+    fn has(&self, text: &str) -> bool {
+        self.labels.iter().any(|(label, _)| label.contains(text))
+    }
+    fn visible(&self, text: &str) -> bool {
+        self.labels.iter().any(|(label, _)| label == text)
+    }
+    fn count_containing(&self, text: &str) -> usize {
+        self.labels
+            .iter()
+            .filter(|(label, _)| label.contains(text))
+            .count()
+    }
+    fn mouse(&mut self, pos: Pos2, button: Btn, pressed: bool) {
+        self.tick(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Mods::default(),
+            },
+        ]);
+    }
+    fn click(&mut self, pos: Pos2, button: Btn) {
+        self.tick(vec![Event::PointerMoved(pos)]);
+        self.mouse(pos, button, true);
+        self.mouse(pos, button, false);
+        self.settle();
+    }
+    fn left(&mut self, name: &str) {
+        let pos = self.find(name);
+        self.click(pos, Btn::Primary);
+    }
+    fn right(&mut self, pos: Pos2) {
+        self.click(pos, Btn::Secondary);
+    }
+    fn dbl(&mut self, pos: Pos2) {
+        for _ in 0..2 {
+            self.tick(vec![Event::PointerMoved(pos)]);
+            self.mouse(pos, Btn::Primary, true);
+            self.mouse(pos, Btn::Primary, false);
+        }
+        self.settle();
+    }
+    fn key(&mut self, key: Key, modifiers: Mods) {
+        for pressed in [true, false] {
+            self.step(
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+        }
+        self.settle();
+    }
+    fn text(&mut self, text: &str) {
+        self.tick(vec![Event::Text(text.into())]);
+        self.settle();
+    }
+    fn esc(&mut self) {
+        self.key(Key::Escape, Mods::default());
+    }
+    fn create_group(&mut self, name: &str) {
+        self.left("新建分组");
+        self.text(name);
+        self.left("创建分组");
+    }
+}
+
+fn ctrl_shift() -> Mods {
+    Mods {
+        ctrl: true,
+        command: true,
+        shift: true,
+        ..Mods::default()
+    }
+}
+
+#[test]
+fn r01_multi_instance_merges_unrelated_and_keeps_draft_on_same_row_conflict() {
+    let mut a = Ui::new(false);
+    a.create_group("QA-A");
+    let mut b = Ui::new(false);
+    b.run = a.run.clone();
+    b.restart();
+    b.left("数据库");
+    b.create_group("QA-B");
+    let names = |u: &Ui| {
+        u.db()
+            .load_config()
+            .unwrap()
+            .groups
+            .iter()
+            .map(|g| g.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let ns = names(&a);
+    assert!(
+        ns.contains(&"QA-A".to_string()) && ns.contains(&"QA-B".to_string()),
+        "{ns:?}"
+    );
+    // A's in-memory snapshot predates QA-B; retry must rebase onto the fresh DB.
+    a.create_group("QA-C");
+    let ns = names(&a);
+    for wanted in ["QA-A", "QA-B", "QA-C"] {
+        assert!(ns.contains(&wanted.to_string()), "{wanted} lost: {ns:?}");
+    }
+    // B's snapshot predates QA-C; another conflict-free rebase must keep both additions.
+    b.create_group("QA-D");
+    let ns = names(&a);
+    for wanted in ["QA-A", "QA-B", "QA-C", "QA-D"] {
+        assert!(ns.contains(&wanted.to_string()), "{wanted} lost: {ns:?}");
+    }
+    a.restart();
+    b.restart();
+    // Both instances open the same row. B commits first; A's stale draft must not overwrite it.
+    a.right(a.find("QA-A"));
+    a.left("重命名分组…");
+    a.key(
+        Key::A,
+        Mods {
+            ctrl: true,
+            command: true,
+            ..Mods::default()
+        },
+    );
+    a.text("QA-A-edited");
+    b.right(b.find("QA-A"));
+    b.left("重命名分组…");
+    b.key(
+        Key::A,
+        Mods {
+            ctrl: true,
+            command: true,
+            ..Mods::default()
+        },
+    );
+    b.text("QA-A-from-B");
+    b.left("保存名称");
+    let ns = names(&a);
+    assert!(
+        ns.contains(&"QA-A-from-B".to_string()),
+        "B save missing: {ns:?}"
+    );
+    assert!(!ns.contains(&"QA-A-edited".to_string()));
+    a.left("保存名称");
+    assert!(
+        a.has("保存名称"),
+        "A dialog closed after conflict: draft lost"
+    );
+    assert!(
+        a.has("QA-A-edited"),
+        "A draft was not preserved: {:?}",
+        a.labels
+            .iter()
+            .filter(|(s, _)| s.contains("QA-A"))
+            .collect::<Vec<_>>()
+    );
+    assert!(a.has("另一个实例"), "conflict must be explicit");
+    let ns = names(&a);
+    assert!(
+        ns.contains(&"QA-A-from-B".to_string()) && !ns.contains(&"QA-A-edited".to_string()),
+        "{ns:?}"
+    );
+    a.left("取消");
+    assert!(a.has("QA-A-from-B") && !a.has("QA-A-edited"));
+    assert!(names(&a).contains(&"QA-A-from-B".to_string()));
+}
+
+#[test]
+fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
+    let mut u = Ui::new(false);
+    u.left("数据库");
+    u.left("＋ 添加数据库连接");
+    u.text("legacy");
+    let hint = "例如：db.internal 或 192.0.2.30";
+    u.left(hint);
+    let marker = "FAKE_MARKER_ONLY";
+    let uri = "postgresql://qa:FAKE_MARKER_ONLY@db.invalid/qa";
+    u.text(uri);
+    u.left("保存连接");
+    assert!(u.has("保存连接"), "invalid URI must not close the dialog");
+    assert!(u.has("主机地址格式无效"));
+    assert!(u
+        .labels
+        .iter()
+        .filter(|(s, _)| s.contains("主机地址格式无效"))
+        .all(|(s, _)| !s.contains(marker)));
+    assert!(u.db().load_config().unwrap().db_configs.is_empty());
+    u.left("取消");
+    // Add a valid connection first, then simulate an invalid value written by an older build.
+    u.left("＋ 添加数据库连接");
+    u.text("legacy");
+    u.left(hint);
+    u.text("db.internal");
+    u.left("保存连接");
+    let config = u.db().load_config().unwrap();
+    assert_eq!(config.db_configs.len(), 1);
+    let id = config.db_configs[0].id.clone();
+    let raw = rusqlite::Connection::open(&u.run.db_path).unwrap();
+    raw.execute(
+        "UPDATE db_configs SET host = ?1 WHERE id = ?2",
+        rusqlite::params![uri, id],
+    )
+    .unwrap();
+    u.restart();
+    u.left("数据库");
+    assert!(
+        u.has("地址格式异常"),
+        "legacy value must be masked and flagged"
+    );
+    assert!(
+        !u.has(marker),
+        "legacy secret leaked into the database detail view"
+    );
+    let kept = u.db().load_config().unwrap();
+    assert_eq!(
+        kept.db_configs.len(),
+        1,
+        "legacy config must not be auto-deleted"
+    );
+    assert!(kept.db_configs[0].host.contains(marker));
+    u.left("编辑配置");
+    assert!(u.has("已保存的主机地址格式异常"));
+    assert!(!u.has(marker), "legacy secret leaked into the edit form");
+    u.left(hint);
+    u.text("fixed.internal");
+    u.left("保存修改");
+    let fixed = u.db().load_config().unwrap();
+    assert_eq!(fixed.db_configs.len(), 1);
+    assert_eq!(fixed.db_configs[0].host, "fixed.internal");
+    assert!(!u.has("地址格式异常"));
+}
+
+#[test]
+fn r03_native_copy_chord_keeps_input_and_shift_chord_is_copy_not_interrupt() {
+    let mut u = Ui::new(true);
+    u.text("qa-keep");
+    assert!(u.has("qa-keep"));
+    u.step(vec![Event::Copy], ctrl_shift());
+    u.settle();
+    assert!(
+        u.has("qa-keep"),
+        "Ctrl+Shift+C must copy, not interrupt or clear the input"
+    );
+    assert!(u.has("复制/中断的快捷键路由已生效"));
+    u.step(vec![Event::Paste("qa-pasted".into())], ctrl_shift());
+    u.settle();
+    assert!(u.has("qa-keep"));
+    assert!(
+        !u.has("qa-pasted"),
+        "terminal paste must not insert into the B01 input"
+    );
+    assert!(u.has("多行粘贴预览"));
+}
+
+fn enter_event() -> Event {
+    Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Mods::default(),
+    }
+}
+
+#[test]
+fn r04_ime_confirm_enter_is_consumed_then_later_enter_submits_once() {
+    let mut u = Ui::new(true);
+    u.text("echo ");
+    u.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    u.tick(vec![
+        Event::Ime(egui::ImeEvent::Commit("你".into())),
+        enter_event(),
+    ]);
+    u.settle();
+    assert!(
+        !u.has("$ echo "),
+        "candidate-confirm Enter submitted the pending line"
+    );
+    assert!(
+        u.has("echo 你"),
+        "committed text should remain in the input"
+    );
+    // A separate Enter after the commit is an explicit submit and must run exactly once.
+    u.key(Key::Enter, Mods::default());
+    assert_eq!(
+        u.count_containing("$ echo 你"),
+        1,
+        "explicit Enter should submit once"
+    );
+    u.key(Key::Enter, Mods::default());
+    assert_eq!(
+        u.count_containing("$ echo 你"),
+        1,
+        "empty repeat Enter must not re-run the command"
+    );
+}
+
+#[test]
+fn r04_ime_commit_without_enter_waits_for_later_enter_and_cancel_does_not_block_input() {
+    let mut u = Ui::new(true);
+    u.text("echo ");
+    u.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    u.tick(vec![Event::Ime(egui::ImeEvent::Commit("你好".into()))]);
+    u.settle();
+    assert!(!u.has("$ echo 你好"), "commit alone must not submit");
+    assert!(u.has("echo 你好"));
+    u.key(Key::Enter, Mods::default());
+    assert_eq!(u.count_containing("$ echo 你好"), 1);
+    // Cancelling a composition returns control to the input; the next Enter is explicit.
+    let mut v = Ui::new(true);
+    v.text("echo ");
+    v.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    v.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    v.settle();
+    assert!(v.has("echo "));
+    v.key(Key::Enter, Mods::default());
+    assert!(
+        v.labels
+            .iter()
+            .any(|(s, _)| s.contains("$") && s.contains("echo ")),
+        "cancelled composition must not lock submission"
+    );
+}
+
+#[test]
+fn r05_demo_cd_updates_live_working_directory() {
+    let mut u = Ui::new(true);
+    u.text("cd config");
+    u.key(Key::Enter, Mods::default());
+    u.text("pwd");
+    u.key(Key::Enter, Mods::default());
+    assert!(
+        u.has("/srv/orders/config $"),
+        "prompt/cwd did not stay in config"
+    );
+    assert!(
+        u.labels
+            .iter()
+            .any(|(s, p)| s == "/srv/orders/config" && p.x > 250.0),
+        "pwd did not print the new directory"
+    );
+}
+
+#[test]
+fn r06_delete_conflict_is_explained_before_and_rejected_atomically_in_ui() {
+    let mut u = Ui::new(false);
+    u.create_group("生产");
+    u.create_group("临时");
+    // Create a child with the same name as the existing root sibling.
+    u.right(u.find("临时"));
+    u.left("新建子组…");
+    u.text("生产");
+    u.left("创建分组");
+    assert_eq!(u.db().load_config().unwrap().groups.len(), 3);
+    u.right(u.find("临时"));
+    u.left("删除分组…");
+    assert!(
+        u.has("无法直接删除"),
+        "confirm must explain the sibling-name conflict"
+    );
+    assert!(u.has("「生产」"));
+    u.left("删除分组");
+    let c = u.db().load_config().unwrap();
+    assert_eq!(
+        c.groups.len(),
+        3,
+        "failed delete must not partially change groups"
+    );
+    let roots = c
+        .groups
+        .iter()
+        .filter(|g| g.kind == GroupKind::Ssh && g.parent_id.is_none() && g.name == "生产")
+        .count();
+    assert_eq!(roots, 1, "root 生产 must remain unique");
+    assert!(
+        u.has("取消"),
+        "confirm dialog stays open after the rejected delete"
+    );
+    assert!(u.has("无法删除分组"), "rejected delete shows a reason");
+    u.left("取消");
+    assert_eq!(u.db().load_config().unwrap().groups.len(), 3);
+}
+
+#[test]
+fn r07_file_blank_hit_area_covers_empty_and_short_lists_without_stealing_rows() {
+    let mut u = Ui::new(true);
+    // Short list: right-click far below the last row still targets the blank directory.
+    u.right(pos2(80., 750.));
+    assert!(
+        u.has("在此目录新开终端"),
+        "lower blank area in a short list has no menu"
+    );
+    u.esc();
+    // A real row keeps its own menu and must not be covered by the blank overlay.
+    u.right(u.find("README.md"));
+    assert!(u.has("只读预览（演示）"));
+    assert!(!u.has("在此目录新开终端"));
+    u.esc();
+    // Empty directory: the whole remaining viewport is blank and right-clickable.
+    let tmp = u.find("tmp");
+    u.dbl(tmp);
+    assert!(u.has("此演示目录为空"));
+    u.right(pos2(80., 750.));
+    assert!(
+        u.has("在此目录新开终端"),
+        "lower blank area in an empty list has no menu"
+    );
+    u.esc();
+}
+
+#[test]
+fn r07_long_list_scrolls_and_blank_overlay_does_not_break_scroll_or_rows() {
+    let mut u = Ui::new(true);
+    u.left("显示隐藏文件");
+    u.h = 470.0;
+    u.settle();
+    // The file pane is now shorter than its 10 entries; wheel scrolling must still work.
+    for _ in 0..6 {
+        u.tick(vec![
+            Event::PointerMoved(pos2(120., 300.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -120.),
+                modifiers: Mods::default(),
+            },
+        ]);
+        u.settle();
+    }
+    let row = u.find(".gitignore");
+    assert!(
+        row.y < 400.0,
+        "wheel did not scroll the long file list: {row:?}"
+    );
+    u.right(row);
+    assert!(u.has("只读预览（演示）"), "scrolled row lost its own menu");
+    assert!(!u.has("在此目录新开终端"), "blank overlay stole a row hit");
+    u.esc();
+}
+
+#[test]
+fn r08_terminal_more_matches_body_actions_and_tab_menu_stays_reachable() {
+    let mut u = Ui::new(true);
+    let more = u
+        .labels
+        .iter()
+        .find(|(s, p)| s == "⋯" && p.x > 256.0 && p.x < 1160.0)
+        .unwrap()
+        .1;
+    u.click(more, Btn::Primary);
+    assert!(u.visible("清屏"), "terminal ⋯ must expose body actions");
+    assert!(u.has("复制终端"));
+    u.esc();
+    let tab_button = u
+        .labels
+        .iter()
+        .find(|(s, p)| s == "页签" && p.x > 256.0 && p.x < 1160.0)
+        .unwrap()
+        .1;
+    u.click(tab_button, Btn::Primary);
+    assert!(
+        u.has("关闭当前页"),
+        "tab menu must remain reachable without right-click"
+    );
+    assert!(u.has("重命名页签…"));
+    u.esc();
+    // With terminal input focused, Shift+F10 opens body actions (which still include rename).
+    u.click(pos2(660., 500.), Btn::Primary);
+    u.key(Key::F10, Mods::SHIFT);
+    assert!(
+        u.visible("清屏"),
+        "Shift+F10 with terminal focus should target the body"
+    );
+    assert!(u.has("重命名页签…"));
+    u.esc();
+}
