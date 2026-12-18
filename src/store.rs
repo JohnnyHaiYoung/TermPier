@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 const SETTINGS_KEY: &str = "app_settings";
 const DEMO_SEEDED_KEY: &str = "demo_seeded";
@@ -207,12 +207,32 @@ CREATE TABLE settings (
 );
 "#;
 
+const MIGRATION_V2: &str = "
+CREATE TABLE IF NOT EXISTS known_hosts (
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    algorithm TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (host, port, algorithm)
+);
+";
+
 /// Ordered migrations. Version N is applied when PRAGMA user_version < N.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_V1];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
 
 /// Computes the isolated directory for a run profile below a base data root.
 pub fn profile_dir(base_root: &Path, profile: Profile) -> PathBuf {
     base_root.join(profile.dir_name())
+}
+
+/// One trusted SSH host-key record (stored independently from ConfigState).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostKey {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
 }
 
 pub struct Store {
@@ -438,6 +458,49 @@ impl Store {
         Ok(saved)
     }
 
+    /// Trusted host-key records for an endpoint (all algorithms). This table is
+    /// separate from ConfigState and never touched by save_config snapshots.
+    pub fn known_host_keys(&self, host: &str, port: u16) -> StoreResult<Vec<KnownHostKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host, port, algorithm, fingerprint FROM known_hosts WHERE host = ?1 AND port = ?2 ORDER BY algorithm",
+        )?;
+        let rows = stmt.query_map(params![host, port as i64], |row| {
+            Ok(KnownHostKey {
+                host: row.get(0)?,
+                port: u16::try_from(row.get::<_, i64>(1)?).unwrap_or(port),
+                algorithm: row.get(2)?,
+                fingerprint: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Records (or explicitly replaces, after user confirmation) the trusted
+    /// key for one host/port/algorithm tuple.
+    pub fn trust_host_key(
+        &mut self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> StoreResult<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO known_hosts (host, port, algorithm, fingerprint, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(host, port, algorithm) DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = excluded.updated_at",
+            params![host, port as i64, algorithm, fingerprint, now],
+        )?;
+        Ok(())
+    }
+
     pub fn load_layouts(&self) -> StoreResult<HashMap<String, LayoutPrefs>> {
         let mut map = HashMap::new();
         let mut stmt = self.conn.prepare(
@@ -646,7 +709,7 @@ mod tests {
         let mut config = ConfigState::default();
         {
             let mut store = Store::open(&path, Profile::Normal).unwrap();
-            assert_eq!(store.schema_version().unwrap(), 1);
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
             let g = config.add_group(GroupKind::Ssh, "测试环境", None).unwrap();
             config
                 .add_group(GroupKind::Ssh, "订单", Some(&g.id))

@@ -12,6 +12,7 @@ pub mod layout;
 pub mod menu;
 pub mod model;
 pub mod shortcuts;
+pub mod ssh;
 pub mod store;
 pub mod theme;
 pub mod workspace;

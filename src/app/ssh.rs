@@ -15,10 +15,9 @@ use egui::{
 
 impl TermPierApp {
     pub(super) fn ssh_main(&mut self, ui: &mut Ui, p: &Palette) {
-        let workspace_host = self
-            .active_host
-            .clone()
-            .filter(|h| self.demo && self.runtime.workspace(h).is_some());
+        let workspace_host = self.active_host.clone().filter(|h| {
+            self.runtime.workspace(h).is_some() && (self.demo || self.real_ssh.contains(h))
+        });
         if let Some(host_id) = workspace_host {
             self.ssh_workspace(ui, p, &host_id);
         } else {
@@ -702,6 +701,14 @@ impl TermPierApp {
             .map(|id| self.config.group_path(id))
             .unwrap_or_else(|| "未分组".to_string());
         let is_demo_host = self.demo && demo::host_info(&host.id).is_some();
+        let real_status = if is_demo_host {
+            None
+        } else {
+            self.real_ssh
+                .workspaces
+                .get(&host.id)
+                .map(|ws| super::real_ssh::status_text(&ws.status))
+        };
         ui.scope_builder(
             UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)),
             |ui| {
@@ -753,9 +760,11 @@ impl TermPierApp {
                                 ui.label(RichText::new("连接状态").font(font_ui(12.2)).color(p.text_muted));
                                 ui.label(
                                     RichText::new(if is_demo_host {
-                                        "演示配置已保存 · 此页不建立网络连接"
+                                        "演示配置已保存 · 此页不建立网络连接".to_string()
+                                    } else if let Some(status) = real_status.clone() {
+                                        status
                                     } else {
-                                        "未连接 · 真实 SSH 尚未接入（B02）"
+                                        "未连接 · 点击「连接…」登录真实 SSH".to_string()
                                     })
                                     .font(font_ui(12.8))
                                     .color(p.text),
@@ -763,7 +772,11 @@ impl TermPierApp {
                                 ui.end_row();
                                 ui.label(RichText::new("凭据").font(font_ui(12.2)).color(p.text_muted));
                                 ui.label(
-                                    RichText::new("本批次不收集密码、私钥、口令或 Agent 信息")
+                                    RichText::new(if is_demo_host {
+                                        "演示配置不含凭据；不会请求口令"
+                                    } else {
+                                        "口令仅在内存中用于本次认证，不写入配置、日志或证据；密钥/Agent 在 B03 接入"
+                                    })
                                         .font(font_ui(12.8))
                                         .color(p.text),
                                 );
@@ -778,7 +791,11 @@ impl TermPierApp {
                                 ui.set_width(ui.available_width());
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("当前仅为本机保存的配置。点击「连接」只会提示 B02 接入，不会发起任何网络请求；其余连接、命令或认证能力未在本批次实现。")
+                                        RichText::new(if is_demo_host {
+                                            "演示配置不会发起网络连接。"
+                                        } else {
+                                            "点击「连接…」会建立到该主机的真实 SSH 连接：先确认主机密钥（SHA256），再使用本窗口输入的口令认证；口令不保存。连接后复制终端复用同一条已认证连接，不会二次登录。"
+                                        })
                                             .font(font_ui(12.0))
                                             .color(p.text_muted),
                                     )
@@ -787,11 +804,15 @@ impl TermPierApp {
                             });
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            if primary_button(ui, p, "连接（B02 接入）").clicked() {
-                                self.set_notice(
-                                    super::NoticeKind::Info,
-                                    "真实 SSH 连接将在 B02 批次接入；当前不会发起网络连接、不会索取凭据。",
-                                );
+                            if primary_button(ui, p, if is_demo_host { "演示配置" } else { "连接…" }).clicked() {
+                                if is_demo_host {
+                                    self.set_notice(
+                                        super::NoticeKind::Info,
+                                        "这是演示用主机配置，不发起真实连接；使用 --demo 的演示工作区查看模拟终端。",
+                                    );
+                                } else {
+                                    self.real_ssh_begin_auth_for_config(host);
+                                }
                             }
                             if secondary_button(ui, p, "编辑配置").clicked() {
                                 self.open_ssh_host_dialog(Some(host.id.clone()), host.group_id.clone());

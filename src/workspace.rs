@@ -215,6 +215,61 @@ impl Runtime {
         }
     }
 
+    /// Creates an empty real-SSH workspace before any channel is committed.
+    /// No terminal tab exists until the server accepts session+PTY+shell.
+    pub fn add_remote_workspace(
+        &mut self,
+        host_id: &str,
+        home_dir: &str,
+        username: &str,
+        hostname: &str,
+    ) -> &mut Workspace {
+        let workspace = Workspace {
+            host_id: host_id.to_string(),
+            generation: 1,
+            home_dir: home_dir.to_string(),
+            username: username.to_string(),
+            hostname: hostname.to_string(),
+            banner: Vec::new(),
+            terminals: Vec::new(),
+            active_terminal: None,
+            next_terminal_number: 1,
+            file_dir: String::new(),
+            selected_file: None,
+            file_scroll_y: 0.0,
+            system_scroll_y: 0.0,
+            discarded_events: 0,
+            applied_events: 0,
+        };
+        self.workspaces.insert(host_id.to_string(), workspace);
+        self.order.push(host_id.to_string());
+        self.workspace_mut(host_id).expect("just inserted")
+    }
+
+    /// Commits a terminal tab only after the SSH worker confirmed session+PTY+shell.
+    pub fn add_remote_terminal(
+        &mut self,
+        host_id: &str,
+        terminal_id: &str,
+        cols: usize,
+        rows: usize,
+    ) -> Option<String> {
+        let ws = self.workspace_mut(host_id)?;
+        let title = format!("终端 {}", ws.next_terminal_number);
+        ws.next_terminal_number += 1;
+        let mut term = Terminal::new(
+            terminal_id.to_string(),
+            title.clone(),
+            ws.home_dir.clone(),
+            Vec::new(),
+        );
+        term.cols = cols.max(1);
+        term.rows = rows.max(1);
+        ws.terminals.push(term);
+        ws.active_terminal = Some(terminal_id.to_string());
+        Some(title)
+    }
+
     pub fn workspace_ids(&self) -> &[String] {
         &self.order
     }

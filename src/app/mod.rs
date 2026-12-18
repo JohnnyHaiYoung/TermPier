@@ -7,6 +7,7 @@ mod files;
 mod overlays;
 #[cfg(test)]
 mod r2_tests;
+mod real_ssh;
 #[cfg(debug_assertions)]
 mod selftest;
 mod settings_ui;
@@ -17,6 +18,7 @@ mod tree;
 mod widgets;
 
 use self::dialogs::*;
+use self::real_ssh::RealSshUi;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
 use crate::config::{
     config_changes, ConfigState, ConfigTarget, GroupDeleteReport, GroupDeleteScope,
@@ -78,6 +80,7 @@ pub(super) enum SystemTab {
 pub struct TermPierApp {
     brand_mark: egui::TextureHandle,
     pub(super) config: ConfigState,
+    real_ssh: RealSshUi,
     /// True when a conflict was detected but reading the fresh committed snapshot failed.
     /// While set, no configuration write is allowed until a refresh succeeds.
     config_requires_refresh: bool,
@@ -273,6 +276,7 @@ impl TermPierApp {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
             config,
+            real_ssh: RealSshUi::default(),
             config_requires_refresh: false,
             store,
             profile: run.profile,
@@ -389,10 +393,10 @@ impl TermPierApp {
     }
 
     pub(super) fn active_workspace_host(&self) -> Option<&str> {
-        if self.mode == Mode::Ssh && self.demo {
-            self.active_host
-                .as_deref()
-                .filter(|h| self.runtime.workspace(h).is_some())
+        if self.mode == Mode::Ssh {
+            self.active_host.as_deref().filter(|h| {
+                self.runtime.workspace(h).is_some() && (self.demo || self.real_ssh.contains(h))
+            })
         } else {
             None
         }
@@ -478,11 +482,16 @@ impl TermPierApp {
     /// Opens a host row: demo hosts restore their existing workspace state;
     /// any other host shows its saved configuration only (never connects).
     pub(super) fn open_ssh_host(&mut self, id: &str) {
-        let is_workspace = self.demo && self.runtime.workspace(id).is_some();
-        if is_workspace {
+        let demo_workspace = self.demo && self.runtime.workspace(id).is_some();
+        let real_workspace =
+            !self.demo && self.real_ssh.contains(id) && self.runtime.workspace(id).is_some();
+        if demo_workspace || real_workspace {
             self.active_host = Some(id.to_string());
             self.selected_ssh_host = None;
-            self.pending_focus_terminal = true;
+            self.pending_focus_terminal = demo_workspace;
+            if !real_workspace {
+                self.real_ssh.focus = None;
+            }
         } else {
             self.active_host = None;
             self.selected_ssh_host = Some(id.to_string());
@@ -569,9 +578,17 @@ impl TermPierApp {
             let mut native_actions: Vec<ShortcutAction> = Vec::new();
             let platform = self.platform;
             let ime_composing = self.ime_composing;
+            let real_terminal_focused = self.real_terminal_focused().is_some();
+            let mut real_paste_text: Option<String> = None;
             ctx.input_mut(|input| {
                 let mut kept = Vec::with_capacity(input.events.len());
                 for ev in input.events.drain(..) {
+                    if real_terminal_focused {
+                        if let egui::Event::Paste(text) = &ev {
+                            real_paste_text = Some(text.clone());
+                            continue;
+                        }
+                    }
                     let kind = match &ev {
                         egui::Event::Copy => Some(ClipboardEventKind::Copy),
                         egui::Event::Paste(_) => Some(ClipboardEventKind::Paste),
@@ -604,6 +621,9 @@ impl TermPierApp {
                 }
                 input.events = kept;
             });
+            if let Some(text) = real_paste_text {
+                self.real_ssh_paste(&text);
+            }
             for native in native_actions {
                 self.apply_shortcut(native, ctx);
             }
@@ -646,7 +666,9 @@ impl TermPierApp {
             OpenSettings => self.open_settings(),
             NewTerminal => {
                 if let Some(host) = self.active_workspace_host().map(str::to_string) {
-                    if let Some(id) = self.runtime.copy_terminal(&host) {
+                    if self.real_ssh.contains(&host) {
+                        self.real_ssh_new_terminal(ctx, &host);
+                    } else if let Some(id) = self.runtime.copy_terminal(&host) {
                         self.pending_focus_terminal = true;
                         self.set_notice(NoticeKind::Success, format!("已复制终端：在同一主机内新建独立页签（{id} 为演示页，不会复制输入或输出）。"));
                     }
@@ -668,7 +690,9 @@ impl TermPierApp {
                             .map(|tid| (host, tid))
                     });
                 if let Some((host, tid)) = target {
-                    if let Some(ws) = self.runtime.workspace(&host) {
+                    if self.real_ssh.contains(&host) {
+                        self.real_ssh_close_terminal(&host, &tid);
+                    } else if let Some(ws) = self.runtime.workspace(&host) {
                         if let Some(title) = ws.terminal(&tid).map(|t| t.title.clone()) {
                             self.runtime.close_terminal(&host, &tid);
                             self.pending_focus_terminal = true;
@@ -681,6 +705,10 @@ impl TermPierApp {
                 }
             }
             Interrupt => {
+                if self.real_terminal_focused().is_some() {
+                    self.real_ssh_interrupt();
+                    return;
+                }
                 let host = self.active_workspace_host().map(str::to_string);
                 if let Some(host) = host {
                     if let Some(ws) = self.runtime.workspace_mut(&host) {
@@ -700,19 +728,32 @@ impl TermPierApp {
                 }
             }
             CopyTerminalText => {
+                if self.real_ssh_copy_screen(ctx) {
+                    return;
+                }
                 self.set_notice(
                     NoticeKind::Info,
                     "演示终端没有真实文本选区；复制/中断的快捷键路由已生效，真实终端复制随 B02 接入。",
                 );
             }
             PasteTerminalText => {
+                if self.real_terminal_focused().is_some() {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "已接收到粘贴事件；B02 通过原生粘贴事件写入当前远端终端。".to_string(),
+                    );
+                    return;
+                }
                 self.set_notice(
                     NoticeKind::Info,
                     "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
                 );
             }
             Find => {
-                self.set_notice(NoticeKind::Info, "终端查找将在 B02 批次接入。");
+                self.set_notice(
+                    NoticeKind::Info,
+                    "终端查找尚未实现，不影响当前会话输入输出。",
+                );
             }
             ContextMenu => {
                 if self.open_menu.is_none() {
@@ -759,6 +800,9 @@ impl TermPierApp {
     }
 
     fn handle_escape(&mut self) {
+        if self.dismiss_real_ssh_modal() {
+            return;
+        }
         // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
         if self.dialog.is_some() {
             self.dialog = None;
@@ -1290,7 +1334,7 @@ impl TermPierApp {
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let modal_open = self.dialog.is_some() || self.settings_open;
+        let modal_open = self.dialog.is_some() || self.settings_open || self.real_ssh.has_modal();
         if modal_open {
             ui.disable();
         }
@@ -1308,6 +1352,7 @@ impl eframe::App for TermPierApp {
         self.terminal_input_focused = false;
         self.ime_commit_this_frame = false;
         self.update_ime_state(ctx);
+        self.poll_real_ssh(ctx);
         self.dismiss_on_pointer_press(ctx);
         if !self.ime_composing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.handle_escape();
@@ -1325,7 +1370,7 @@ impl eframe::App for TermPierApp {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
-        let modal_open = self.dialog.is_some() || self.settings_open;
+        let modal_open = self.dialog.is_some() || self.settings_open || self.real_ssh.has_modal();
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -1362,7 +1407,7 @@ impl eframe::App for TermPierApp {
 
         // Overlays, lowest to highest: host switcher (foreground area), drawer,
         // context menu (tooltip), modal dialog/settings, toast.
-        let modal_open = self.dialog.is_some() || self.settings_open;
+        let modal_open = self.dialog.is_some() || self.settings_open || self.real_ssh.has_modal();
         if !modal_open && self.host_switcher_open {
             self.show_host_switcher(ctx, &palette);
         }
@@ -1379,6 +1424,7 @@ impl eframe::App for TermPierApp {
         if modal_open {
             self.show_modal(ctx, &palette);
         }
+        self.show_real_ssh_overlays(ctx, &palette);
         self.show_toast(ctx, &palette);
 
         let focused = ctx.memory(|m| m.focused());

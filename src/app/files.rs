@@ -27,6 +27,11 @@ fn tiny_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> Response
 
 impl TermPierApp {
     pub(super) fn files_panel(&mut self, ui: &mut Ui, p: &Palette, host_id: &str) {
+        if self.real_ssh.contains(host_id) {
+            let rect = ui.max_rect();
+            self.real_files_panel(ui, p, host_id, rect);
+            return;
+        }
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.panel);
         ui.painter().vline(

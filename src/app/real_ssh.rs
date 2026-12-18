@@ -1,0 +1,1616 @@
+//! App-side state and minimal UI for real SSH workspaces (B02).
+//! Network ownership stays in crate::ssh worker; this module keeps only
+//! projection state: parsers, statuses, open intents and small login prompts.
+
+use super::widgets::{chip, ink_on_accent};
+use super::*;
+use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
+use crate::theme::{font_bold, font_mono, font_ui, Palette};
+use egui::{
+    pos2, Align, Align2, Color32, Id, Layout, Margin, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingOpen {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OpenFailure {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RealWorkspace {
+    pub config_host_id: String,
+    pub display_name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub generation: u64,
+    pub status: SshStatus,
+    pub terminal_requests: HashMap<String, RequestId>,
+    pub pending_opens: HashMap<RequestId, PendingOpen>,
+    pub read_only: HashSet<String>,
+    pub connecting_request: Option<RequestId>,
+    pub open_failure: Option<OpenFailure>,
+    pub last_sizes: HashMap<String, (u32, u32)>,
+    pub last_resize_sent: HashMap<String, Instant>,
+    pub scrollback: HashMap<String, usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct AuthPromptUi {
+    pub workspace_id: String,
+    pub config_host_id: String,
+    pub display_name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub error: Option<String>,
+    pub reconnect: bool,
+    pub focus_first: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HostKeyPromptUi {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub prompt_id: u64,
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub changed: bool,
+    pub previous: Vec<String>,
+}
+
+impl Drop for AuthPromptUi {
+    fn drop(&mut self) {
+        // Cancelled/abandoned prompts also wipe their in-memory password buffer.
+        self.password.zeroize();
+    }
+}
+
+pub(super) struct RealSshUi {
+    pub worker: Option<SshWorker>,
+    pub workspaces: HashMap<String, RealWorkspace>,
+    pub screens: HashMap<String, vt100::Parser>,
+    pub auth_prompt: Option<AuthPromptUi>,
+    pub hostkey_prompt: Option<HostKeyPromptUi>,
+    pub focus: Option<(String, String)>,
+    next_request_id: RequestId,
+    pub next_independent: u32,
+}
+
+impl Default for RealSshUi {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            workspaces: HashMap::new(),
+            screens: HashMap::new(),
+            auth_prompt: None,
+            hostkey_prompt: None,
+            focus: None,
+            next_request_id: 1,
+            next_independent: 0,
+        }
+    }
+}
+
+impl RealSshUi {
+    pub(super) fn contains(&self, host_id: &str) -> bool {
+        self.workspaces.contains_key(host_id)
+    }
+    pub(super) fn has_modal(&self) -> bool {
+        self.auth_prompt.is_some() || self.hostkey_prompt.is_some()
+    }
+    fn has_active_work(&self) -> bool {
+        self.workspaces.values().any(|ws| {
+            matches!(
+                ws.status,
+                SshStatus::Connecting
+                    | SshStatus::VerifyingHostKey
+                    | SshStatus::Authenticating
+                    | SshStatus::Connected
+                    | SshStatus::Interrupted { .. }
+            )
+        }) || !self.screens.is_empty() && self.worker.is_some()
+    }
+}
+
+fn new_parser(rows: u32, cols: u32) -> vt100::Parser {
+    let rows = NonZeroU16::new(rows.clamp(1, u16::MAX as u32) as u16).unwrap_or(NonZeroU16::MIN);
+    let cols = NonZeroU16::new(cols.clamp(1, u16::MAX as u32) as u16).unwrap_or(NonZeroU16::MIN);
+    vt100::Parser::new(rows, cols, 4000)
+}
+
+pub(super) fn status_text(status: &SshStatus) -> String {
+    match status {
+        SshStatus::Connecting => "连接中…".to_string(),
+        SshStatus::VerifyingHostKey => "等待主机密钥确认…".to_string(),
+        SshStatus::Authenticating => "正在认证…".to_string(),
+        SshStatus::Connected => "已连接".to_string(),
+        SshStatus::Closed => "连接已关闭".to_string(),
+        SshStatus::Interrupted { reason } => format!("已中断：{reason}"),
+        SshStatus::Failed { reason, .. } => format!("连接失败：{reason}"),
+    }
+}
+
+fn status_color(p: &Palette, status: &SshStatus) -> Color32 {
+    match status {
+        SshStatus::Connected => p.ok,
+        SshStatus::Failed { .. } | SshStatus::Interrupted { .. } => p.danger,
+        _ => p.warn,
+    }
+}
+
+/// Encodes egui text/special-key events into bytes for a remote PTY.
+fn encode_terminal_events(events: &[egui::Event]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for event in events {
+        match event {
+            egui::Event::Text(text) => {
+                if !text.is_empty() {
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                if !text.is_empty() {
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd {
+                    if !modifiers.shift {
+                        let ctrl = match key {
+                            egui::Key::A => Some(0x01),
+                            egui::Key::B => Some(0x02),
+                            egui::Key::D => Some(0x04),
+                            egui::Key::E => Some(0x05),
+                            egui::Key::G => Some(0x07),
+                            egui::Key::H => Some(0x08),
+                            egui::Key::K => Some(0x0b),
+                            egui::Key::L => Some(0x0c),
+                            egui::Key::N => Some(0x0e),
+                            egui::Key::O => Some(0x0f),
+                            egui::Key::P => Some(0x10),
+                            egui::Key::R => Some(0x12),
+                            egui::Key::U => Some(0x15),
+                            egui::Key::X => Some(0x18),
+                            egui::Key::Y => Some(0x19),
+                            egui::Key::Z => Some(0x1a),
+                            _ => None,
+                        };
+                        if let Some(ctrl) = ctrl {
+                            out.push(ctrl);
+                        }
+                    }
+                    continue;
+                }
+                match key {
+                    egui::Key::Enter => out.extend_from_slice(b"\r"),
+                    egui::Key::Backspace => out.push(0x7f),
+                    egui::Key::Tab => out.push(b'\t'),
+                    egui::Key::Escape => out.push(0x1b),
+                    egui::Key::ArrowUp => out.extend_from_slice(b"\x1b[A"),
+                    egui::Key::ArrowDown => out.extend_from_slice(b"\x1b[B"),
+                    egui::Key::ArrowRight => out.extend_from_slice(b"\x1b[C"),
+                    egui::Key::ArrowLeft => out.extend_from_slice(b"\x1b[D"),
+                    egui::Key::Home => out.extend_from_slice(b"\x1b[H"),
+                    egui::Key::End => out.extend_from_slice(b"\x1b[F"),
+                    egui::Key::Delete => out.extend_from_slice(b"\x1b[3~"),
+                    egui::Key::Insert => out.extend_from_slice(b"\x1b[2~"),
+                    egui::Key::PageUp => out.extend_from_slice(b"\x1b[5~"),
+                    egui::Key::PageDown => out.extend_from_slice(b"\x1b[6~"),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn ansi_index(idx: u8) -> Color32 {
+    const BASE: [u32; 16] = [
+        0x0B0F14, 0xE05252, 0x58B368, 0xD9A441, 0x5B9DFF, 0xB77CFF, 0x39B8C7, 0xC9D3E0, 0x4B5563,
+        0xFF7B72, 0x7EE787, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xF0F6FC,
+    ];
+    if idx < 16 {
+        return Color32::from_rgb(
+            ((BASE[idx as usize] >> 16) & 0xff) as u8,
+            ((BASE[idx as usize] >> 8) & 0xff) as u8,
+            (BASE[idx as usize] & 0xff) as u8,
+        );
+    }
+    if idx < 232 {
+        let i = idx as u32 - 16;
+        let steps = [0u8, 95, 135, 175, 215, 255];
+        let r = steps[((i / 36) % 6) as usize];
+        let g = steps[((i / 6) % 6) as usize];
+        let b = steps[(i % 6) as usize];
+        return Color32::from_rgb(r, g, b);
+    }
+    let v = 8u8.saturating_add((idx - 232).saturating_mul(10));
+    Color32::from_rgb(v, v, v)
+}
+
+fn vt_color(color: vt100::Color, default: Color32, bold: bool) -> Color32 {
+    match color {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(idx) => {
+            if bold && idx < 8 {
+                ansi_index(idx + 8)
+            } else {
+                ansi_index(idx)
+            }
+        }
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+impl TermPierApp {
+    pub(super) fn real_ssh_begin_auth_for_config(&mut self, host: &SshHostConfig) {
+        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+            workspace_id: host.id.clone(),
+            config_host_id: host.id.clone(),
+            display_name: host.name.clone(),
+            host: host.address.clone(),
+            port: host.port,
+            username: host.username.clone(),
+            password: String::new(),
+            error: None,
+            reconnect: false,
+            focus_first: true,
+        });
+    }
+
+    pub(super) fn real_ssh_begin_reconnect(&mut self, workspace_id: &str) {
+        let Some(ws) = self.real_ssh.workspaces.get(workspace_id).cloned() else {
+            return;
+        };
+        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+            workspace_id: workspace_id.to_string(),
+            config_host_id: ws.config_host_id,
+            display_name: ws.display_name,
+            host: ws.host,
+            port: ws.port,
+            username: ws.username,
+            password: String::new(),
+            error: None,
+            reconnect: true,
+            focus_first: true,
+        });
+    }
+
+    pub(super) fn real_ssh_begin_independent(&mut self, workspace_id: &str) {
+        let Some(ws) = self.real_ssh.workspaces.get(workspace_id).cloned() else {
+            return;
+        };
+        self.real_ssh.next_independent += 1;
+        let number = self.real_ssh.next_independent;
+        let new_workspace = format!("{}#independent-{}", ws.config_host_id, number);
+        let display_name = format!("{} · 独立连接 {number}", ws.display_name);
+        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+            workspace_id: new_workspace,
+            config_host_id: ws.config_host_id,
+            display_name,
+            host: ws.host,
+            port: ws.port,
+            username: ws.username,
+            password: String::new(),
+            error: None,
+            reconnect: false,
+            focus_first: true,
+        });
+    }
+
+    fn next_ssh_request_id(&mut self) -> RequestId {
+        let id = self.real_ssh.next_request_id.max(1);
+        self.real_ssh.next_request_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Initial cols/rows are computed from actual egui font metrics and the same
+    /// layout rules the terminal panel will use, before request_pty is sent.
+    fn real_ssh_initial_grid(&self, ctx: &egui::Context, workspace_id: &str) -> (u32, u32) {
+        let font_size = f32::from(self.settings.terminal_font_size);
+        let term_font = font_mono(font_size);
+        let char_w = ctx.fonts(|f| f.glyph_width(&term_font, 'M')).max(1.0);
+        let line_h = font_size * 1.48;
+        let width = if self.last_content_width > 0.0 {
+            self.last_content_width
+        } else {
+            ctx.screen_rect().width()
+        };
+        let plan = layout::compute_layout(
+            width,
+            self.layout_for(workspace_id),
+            self.focus_hosts.contains(workspace_id),
+            layout::terminal_min_width(char_w, 44.0),
+        );
+        let cols = (((plan.terminal_width - 30.0) / char_w).floor() as i64).max(20) as u32;
+        let central_h = (ctx.screen_rect().height() - 48.0 - 28.0).max(120.0);
+        let rows = ((((central_h - 36.0 - 24.0).max(60.0)) / line_h).floor() as i64).max(3) as u32;
+        (cols, rows)
+    }
+
+    fn real_ssh_submit_auth(&mut self, ctx: &egui::Context, mut prompt: AuthPromptUi) {
+        let password = Zeroizing::new(std::mem::take(&mut prompt.password));
+        if self.real_ssh.worker.is_none() {
+            self.real_ssh.worker = Some(SshWorker::spawn(self.store.path(), self.profile));
+        }
+        let (cols, rows) = self.real_ssh_initial_grid(ctx, &prompt.workspace_id);
+        let request_id = self.next_ssh_request_id();
+        let terminal_id = new_id("ssh-term");
+        let generation = if let Some(ws) = self.real_ssh.workspaces.get_mut(&prompt.workspace_id) {
+            if prompt.reconnect {
+                ws.generation = ws.generation.saturating_add(1).max(1);
+            }
+            ws.generation
+        } else {
+            1
+        };
+        let reconnect = prompt.reconnect;
+        if let Some(ws) = self.real_ssh.workspaces.get_mut(&prompt.workspace_id) {
+            ws.status = SshStatus::Connecting;
+            ws.open_failure = None;
+            ws.pending_opens.clear();
+            ws.connecting_request = Some(request_id);
+            ws.pending_opens
+                .insert(request_id, PendingOpen { cols, rows });
+            if reconnect {
+                for term_id in ws.terminal_requests.keys() {
+                    ws.read_only.insert(term_id.clone());
+                }
+            }
+        } else {
+            let mut state = RealWorkspace {
+                config_host_id: prompt.config_host_id.clone(),
+                display_name: prompt.display_name.clone(),
+                host: prompt.host.clone(),
+                port: prompt.port,
+                username: prompt.username.clone(),
+                generation: 1,
+                status: SshStatus::Connecting,
+                terminal_requests: HashMap::new(),
+                pending_opens: HashMap::new(),
+                read_only: HashSet::new(),
+                connecting_request: Some(request_id),
+                open_failure: None,
+                last_sizes: HashMap::new(),
+                last_resize_sent: HashMap::new(),
+                scrollback: HashMap::new(),
+            };
+            state
+                .pending_opens
+                .insert(request_id, PendingOpen { cols, rows });
+            self.real_ssh
+                .workspaces
+                .insert(prompt.workspace_id.clone(), state);
+        }
+        if self.runtime.workspace(&prompt.workspace_id).is_none() {
+            self.runtime.add_remote_workspace(
+                &prompt.workspace_id,
+                "",
+                &prompt.username,
+                &prompt.display_name,
+            );
+        }
+        if let Some(ws) = self.runtime.workspace_mut(&prompt.workspace_id) {
+            ws.generation = generation;
+            ws.username = prompt.username.clone();
+            ws.hostname = prompt.display_name.clone();
+        }
+        self.active_host = Some(prompt.workspace_id.clone());
+        self.selected_ssh_host = None;
+        self.mode = Mode::Ssh;
+        self.real_ssh.focus = None;
+        self.close_transient_overlays();
+        let Some(worker) = self.real_ssh.worker.as_ref() else {
+            return;
+        };
+        let _ = worker.send(SshCommand::Connect {
+            host_id: prompt.workspace_id.clone(),
+            generation,
+            host: prompt.host.clone(),
+            port: prompt.port,
+            username: prompt.username.clone(),
+            password,
+            initial_terminal_id: terminal_id,
+            request_id,
+            cols,
+            rows,
+        });
+    }
+
+    pub(super) fn poll_real_ssh(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(worker) = self.real_ssh.worker.as_ref() {
+            while let Some(event) = worker.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.handle_real_ssh_event(ctx, event);
+        }
+        if self.real_ssh.has_active_work() {
+            ctx.request_repaint_after(Duration::from_millis(35));
+        }
+    }
+
+    fn real_workspace_generation_matches(&self, host_id: &str, generation: u64) -> bool {
+        self.real_ssh
+            .workspaces
+            .get(host_id)
+            .is_some_and(|ws| ws.generation == generation)
+    }
+
+    fn handle_real_ssh_event(&mut self, _ctx: &egui::Context, event: SshEvent) {
+        match event {
+            SshEvent::Status {
+                host_id,
+                generation,
+                status,
+            } => {
+                let mut notice = None;
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    if ws.generation != generation {
+                        return;
+                    }
+                    ws.status = status.clone();
+                    match &status {
+                        SshStatus::Connected => {}
+                        SshStatus::Failed { reason, .. } => {
+                            notice = Some((NoticeKind::Warn, format!("SSH：{reason}")));
+                            ws.connecting_request = None;
+                            ws.pending_opens.clear();
+                            // A connect/host-key timeout or rejection must not leave a stale modal.
+                            if self.real_ssh.hostkey_prompt.as_ref().is_some_and(|p| {
+                                p.workspace_id == host_id && p.generation == generation
+                            }) {
+                                self.real_ssh.hostkey_prompt = None;
+                            }
+                        }
+                        SshStatus::Closed => {
+                            for tid in ws.terminal_requests.keys() {
+                                ws.read_only.insert(tid.clone());
+                            }
+                            ws.pending_opens.clear();
+                            notice = Some((NoticeKind::Info, "SSH 连接已关闭。".to_string()));
+                        }
+                        SshStatus::Interrupted { reason } => {
+                            for tid in ws.terminal_requests.keys() {
+                                ws.read_only.insert(tid.clone());
+                            }
+                            notice = Some((NoticeKind::Warn, format!("SSH 已中断：{reason}")));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((kind, text)) = notice {
+                    self.set_notice(kind, text);
+                }
+            }
+            SshEvent::HostKeyPrompt {
+                host_id,
+                generation,
+                prompt_id,
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                changed,
+                previous,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.status = SshStatus::VerifyingHostKey;
+                }
+                self.real_ssh.hostkey_prompt = Some(HostKeyPromptUi {
+                    workspace_id: host_id,
+                    generation,
+                    prompt_id,
+                    host,
+                    port,
+                    algorithm,
+                    fingerprint,
+                    changed,
+                    previous,
+                });
+            }
+            SshEvent::TerminalOpened {
+                host_id,
+                generation,
+                terminal_id,
+                request_id,
+                initial: _,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                let pending = self.real_ssh.workspaces.get_mut(&host_id).and_then(|ws| {
+                    if ws.connecting_request == Some(request_id) {
+                        ws.connecting_request = None;
+                    }
+                    ws.pending_opens.remove(&request_id)
+                });
+                let (cols, rows) = pending
+                    .as_ref()
+                    .map(|p| (p.cols, p.rows))
+                    .unwrap_or((80, 24));
+                self.real_ssh
+                    .screens
+                    .entry(terminal_id.clone())
+                    .or_insert_with(|| new_parser(rows, cols));
+                self.runtime.add_remote_terminal(
+                    &host_id,
+                    &terminal_id,
+                    cols as usize,
+                    rows as usize,
+                );
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.terminal_requests.insert(terminal_id.clone(), request_id);
+                    ws.read_only.remove(&terminal_id);
+                    ws.last_sizes.insert(terminal_id.clone(), (cols, rows));
+                    ws.last_resize_sent.remove(&terminal_id);
+                    ws.scrollback.remove(&terminal_id);
+                    ws.open_failure = None;
+                }
+                self.real_ssh.focus = Some((host_id.clone(), terminal_id));
+                self.pending_focus_terminal = true;
+                self.active_host = Some(host_id.clone());
+                self.selected_ssh_host = None;
+                self.mode = Mode::Ssh;
+            }
+            SshEvent::TerminalOpenFailed {
+                host_id,
+                generation,
+                terminal_id,
+                request_id,
+                kind,
+                reason,
+                initial,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.pending_opens.remove(&request_id);
+                    if ws.connecting_request == Some(request_id) {
+                        ws.connecting_request = None;
+                    }
+                    let _ = (kind, initial, terminal_id);
+                    ws.open_failure = Some(OpenFailure {
+                        reason: reason.clone(),
+                    });
+                }
+                self.set_notice(NoticeKind::Warn, format!("无法打开终端：{reason}"));
+            }
+            SshEvent::Output {
+                host_id,
+                generation,
+                terminal_id,
+                request_id: _,
+                data,
+            } => {
+                let matches = self.real_ssh.workspaces.get(&host_id).is_some_and(|ws| {
+                    ws.generation == generation && !ws.read_only.contains(&terminal_id)
+                });
+                if !matches {
+                    return;
+                }
+                if let Some(parser) = self.real_ssh.screens.get_mut(&terminal_id) {
+                    parser.process(&data);
+                } else {
+                    let mut parser = new_parser(24, 80);
+                    parser.process(&data);
+                    self.real_ssh.screens.insert(terminal_id, parser);
+                }
+            }
+            SshEvent::TerminalExited {
+                host_id,
+                generation,
+                terminal_id,
+                exit_code,
+                reason,
+                ..
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.read_only.insert(terminal_id.clone());
+                }
+                if self
+                    .real_ssh
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == &host_id && t == &terminal_id)
+                {
+                    self.real_ssh.focus = None;
+                }
+                let suffix = match (exit_code, reason) {
+                    (Some(code), _) => format!("（退出码 {code}）"),
+                    (None, Some(reason)) => format!("（{reason}）"),
+                    _ => String::new(),
+                };
+                self.set_notice(
+                    NoticeKind::Info,
+                    format!("远端终端已结束{suffix}；该页签现在是只读历史，请手动重连。"),
+                );
+            }
+            SshEvent::Disconnected {
+                host_id,
+                generation,
+                reason,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.status = SshStatus::Interrupted {
+                        reason: reason.clone(),
+                    };
+                    for tid in ws.terminal_requests.keys() {
+                        ws.read_only.insert(tid.clone());
+                    }
+                    ws.pending_opens.clear();
+                    ws.connecting_request = None;
+                }
+                self.real_ssh.focus = None;
+                self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
+            }
+        }
+    }
+
+    fn real_ssh_default_grid(&self, ctx: &egui::Context, host_id: &str) -> (u32, u32) {
+        if let Some(ws) = self.runtime.workspace(host_id) {
+            if let Some(term) = ws.active_terminal() {
+                return (term.cols.max(20) as u32, term.rows.max(3) as u32);
+            }
+        }
+        self.real_ssh_initial_grid(ctx, host_id)
+    }
+
+    pub(super) fn real_ssh_new_terminal(&mut self, ctx: &egui::Context, host_id: &str) {
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
+        if !matches!(ws.status, SshStatus::Connected) {
+            self.set_notice(
+                NoticeKind::Info,
+                "SSH 当前未连接，无法新建终端；请先重连。".to_string(),
+            );
+            return;
+        }
+        if !ws.pending_opens.is_empty() {
+            self.set_notice(NoticeKind::Info, "正在打开新终端，请稍候…".to_string());
+            return;
+        }
+        let generation = ws.generation;
+        let (cols, rows) = self.real_ssh_default_grid(ctx, host_id);
+        let request_id = self.next_ssh_request_id();
+        let terminal_id = new_id("ssh-term");
+        if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
+            ws.open_failure = None;
+            ws.pending_opens
+                .insert(request_id, PendingOpen { cols, rows });
+        }
+        let Some(worker) = self.real_ssh.worker.as_ref() else {
+            return;
+        };
+        let _ = worker.send(SshCommand::OpenTerminal {
+            host_id: host_id.to_string(),
+            generation,
+            terminal_id,
+            request_id,
+            cols,
+            rows,
+        });
+    }
+
+    pub(super) fn real_ssh_close_terminal(&mut self, host_id: &str, terminal_id: &str) {
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
+        let generation = ws.generation;
+        let request_id = ws.terminal_requests.get(terminal_id).copied().unwrap_or(1);
+        if let Some(worker) = self.real_ssh.worker.as_ref() {
+            let _ = worker.send(SshCommand::CloseTerminal {
+                host_id: host_id.to_string(),
+                generation,
+                terminal_id: terminal_id.to_string(),
+                request_id,
+            });
+        }
+        self.runtime.close_terminal(host_id, terminal_id);
+        self.real_ssh.screens.remove(terminal_id);
+        if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
+            ws.terminal_requests.remove(terminal_id);
+            ws.read_only.remove(terminal_id);
+            ws.last_sizes.remove(terminal_id);
+            ws.last_resize_sent.remove(terminal_id);
+            ws.scrollback.remove(terminal_id);
+        }
+        if self
+            .real_ssh
+            .focus
+            .as_ref()
+            .is_some_and(|(h, t)| h == host_id && t == terminal_id)
+        {
+            self.real_ssh.focus = None;
+        }
+        self.pending_focus_terminal = false;
+    }
+
+    pub(super) fn real_terminal_focused(&self) -> Option<(String, String)> {
+        if let Some(active) = self.active_workspace_host() {
+            if let Some((host, term)) = &self.real_ssh.focus {
+                if host == active {
+                    let connected = self
+                        .real_ssh
+                        .workspaces
+                        .get(host)
+                        .is_some_and(|ws| matches!(ws.status, SshStatus::Connected));
+                    let read_only = self
+                        .real_ssh
+                        .workspaces
+                        .get(host)
+                        .is_some_and(|ws| ws.read_only.contains(term));
+                    if connected && !read_only {
+                        return Some((host.clone(), term.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn real_ssh_interrupt(&mut self) -> bool {
+        let Some((host_id, term)) = self.terminal_input_focused_target() else {
+            return false;
+        };
+        self.real_ssh_send_bytes(&host_id, &term, b"\x03".to_vec())
+    }
+
+    fn terminal_input_focused_target(&self) -> Option<(String, String)> {
+        let active = self.active_workspace_host()?.to_string();
+        let (host, term) = self.real_ssh.focus.as_ref()?;
+        if host != &active {
+            return None;
+        }
+        let ws = self.real_ssh.workspaces.get(host)?;
+        if matches!(ws.status, SshStatus::Connected) && !ws.read_only.contains(term) {
+            Some((host.clone(), term.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn real_ssh_send_bytes(&mut self, host_id: &str, terminal_id: &str, data: Vec<u8>) -> bool {
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return false;
+        };
+        if data.is_empty()
+            || !matches!(ws.status, SshStatus::Connected)
+            || ws.read_only.contains(terminal_id)
+        {
+            return false;
+        }
+        let generation = ws.generation;
+        let request_id = ws.terminal_requests.get(terminal_id).copied().unwrap_or(1);
+        let Some(worker) = self.real_ssh.worker.as_ref() else {
+            return false;
+        };
+        worker.send(SshCommand::Input {
+            host_id: host_id.to_string(),
+            generation,
+            terminal_id: terminal_id.to_string(),
+            request_id,
+            data,
+        })
+    }
+
+    /// Pasting is explicit (Ctrl+Shift+V / Cmd+V) and normalizes newlines to CR
+    /// for the remote line discipline.
+    pub(super) fn real_ssh_paste(&mut self, text: &str) -> bool {
+        let Some((host, term)) = self.terminal_input_focused_target() else {
+            return false;
+        };
+        let normalized = text.replace("\r\n", "\n").replace('\n', "\r");
+        self.real_ssh_send_bytes(&host, &term, normalized.into_bytes())
+    }
+
+    pub(super) fn real_ssh_copy_screen(&mut self, ctx: &egui::Context) -> bool {
+        let Some((host, term)) = self.terminal_input_focused_target() else {
+            return false;
+        };
+        let _ = host;
+        let Some(parser) = self.real_ssh.screens.get(&term) else {
+            return false;
+        };
+        let text = parser.screen().contents();
+        ctx.copy_text(text.clone());
+        self.set_notice(
+            NoticeKind::Success,
+            format!("已复制当前真实终端屏幕内容（{} 字节）。", text.len()),
+        );
+        true
+    }
+
+    pub(super) fn dismiss_real_ssh_modal(&mut self) -> bool {
+        if let Some(prompt) = self.real_ssh.hostkey_prompt.take() {
+            if let Some(worker) = self.real_ssh.worker.as_ref() {
+                let _ = worker.send(SshCommand::HostKeyDecision {
+                    host_id: prompt.workspace_id,
+                    generation: prompt.generation,
+                    prompt_id: prompt.prompt_id,
+                    accept: false,
+                });
+            }
+            return true;
+        }
+        if self.real_ssh.auth_prompt.take().is_some() {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn show_real_ssh_overlays(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.real_ssh.has_modal() {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("tp_real_ssh_scrim"),
+            ))
+            .rect_filled(ctx.screen_rect(), 0.0, p.scrim);
+        }
+        if let Some(mut prompt) = self.real_ssh.auth_prompt.take() {
+            let mut submit = false;
+            let mut cancel = false;
+            egui::Area::new(Id::new("tp_ssh_auth_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(460.0);
+                            ui.label(
+                                RichText::new("SSH 登录")
+                                    .font(font_bold(20.0))
+                                    .color(p.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  {}@{}:{}",
+                                    prompt.display_name, prompt.username, prompt.host, prompt.port
+                                ))
+                                .font(font_ui(12.4))
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("口令（仅用于本次认证，只保存在内存中）")
+                                    .font(font_ui(12.2))
+                                    .color(p.text_muted),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut prompt.password)
+                                    .password(true)
+                                    .hint_text("输入 SSH 口令")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if prompt.focus_first {
+                                resp.request_focus();
+                                prompt.focus_first = false;
+                            }
+                            if let Some(err) = &prompt.error {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("⚠ {err}"))
+                                        .font(font_ui(12.0))
+                                        .color(p.danger),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("连接").color(ink_on_accent(p)),
+                                        )
+                                        .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    submit = true;
+                                }
+                                if ui.button("取消").clicked() {
+                                    cancel = true;
+                                }
+                                ui.label(
+                                    RichText::new("B02：只支持口令认证；不保存口令。")
+                                        .font(font_ui(11.4))
+                                        .color(p.text_faint),
+                                );
+                            });
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.ime_composing
+                                && !self.ime_commit_this_frame
+                            {
+                                submit = true;
+                            }
+                        });
+                });
+            if submit {
+                self.real_ssh_submit_auth(ctx, prompt);
+            } else if !cancel {
+                self.real_ssh.auth_prompt = Some(prompt);
+            }
+        }
+        if let Some(prompt) = self.real_ssh.hostkey_prompt.take() {
+            let mut decision: Option<bool> = None;
+            egui::Area::new(Id::new("tp_ssh_hostkey_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(500.0);
+                            ui.label(
+                                RichText::new(if prompt.changed {
+                                    "⚠ 主机密钥已变化"
+                                } else {
+                                    "首次连接：确认主机密钥"
+                                })
+                                .font(font_bold(20.0))
+                                .color(if prompt.changed { p.danger } else { p.text }),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("{}:{}", prompt.host, prompt.port))
+                                    .font(font_mono(13.0))
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(format!("算法 {}", prompt.algorithm))
+                                    .font(font_ui(12.4))
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&prompt.fingerprint)
+                                    .font(font_mono(13.0))
+                                    .color(p.accent_text),
+                            );
+                            if prompt.changed {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("这与本地信任记录中的指纹不同，连接已停止。只有你确认这是预期的服务器密钥变化后才更新信任记录；否则请拒绝。")
+                                        .font(font_ui(12.2))
+                                        .color(p.danger),
+                                );
+                                for previous in &prompt.previous {
+                                    ui.label(
+                                        RichText::new(format!("已信任：{previous}"))
+                                            .font(font_mono(11.2))
+                                            .color(p.text_muted),
+                                    );
+                                }
+                            } else {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("接受后会把该指纹保存在本地 known_hosts 表中（独立于配置快照）。")
+                                        .font(font_ui(12.0))
+                                        .color(p.text_muted),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if prompt.changed {
+                                                "信任新密钥并继续"
+                                            } else {
+                                                "接受并继续"
+                                            })
+                                            .color(ink_on_accent(p)),
+                                        )
+                                        .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    decision = Some(true);
+                                }
+                                if ui.button("拒绝并取消连接").clicked() {
+                                    decision = Some(false);
+                                }
+                            });
+                        });
+                });
+            match decision {
+                Some(accept) => {
+                    if let Some(worker) = self.real_ssh.worker.as_ref() {
+                        let _ = worker.send(SshCommand::HostKeyDecision {
+                            host_id: prompt.workspace_id,
+                            generation: prompt.generation,
+                            prompt_id: prompt.prompt_id,
+                            accept,
+                        });
+                    }
+                    if !accept {
+                        self.set_notice(
+                            NoticeKind::Info,
+                            "已拒绝该主机密钥，连接取消；信任记录未修改。".to_string(),
+                        );
+                    }
+                }
+                None => {
+                    self.real_ssh.hostkey_prompt = Some(prompt);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------- real SSH panels
+
+    pub(super) fn real_files_panel(&mut self, ui: &mut Ui, p: &Palette, host_id: &str, rect: Rect) {
+        let _ = host_id;
+        ui.painter().rect_filled(rect, 0.0, p.panel);
+        ui.painter().vline(
+            rect.right() - 0.5,
+            rect.y_range(),
+            Stroke::new(1.0, p.border),
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("远程文件")
+                    .font(font_bold(14.0))
+                    .color(p.text),
+            );
+            let _ = chip(ui, p, "B04 接入", p.accent_text, p.accent_soft);
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("真实 SFTP 文件浏览与传输将在 B04 批次接入。")
+                    .font(font_ui(12.2))
+                    .color(p.text_muted),
+            );
+        });
+    }
+
+    pub(super) fn real_system_panel(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        host_id: &str,
+        rect: Rect,
+    ) {
+        let _ = host_id;
+        ui.painter().rect_filled(rect, 0.0, p.panel);
+        ui.painter().vline(
+            rect.left() + 0.5,
+            rect.y_range(),
+            Stroke::new(1.0, p.border),
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("系统信息")
+                    .font(font_bold(14.0))
+                    .color(p.text),
+            );
+            let _ = chip(ui, p, "B05 接入", p.accent_text, p.accent_soft);
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("真实系统采集、进程、Docker 与服务视图将在 B05 批次接入。")
+                    .font(font_ui(12.2))
+                    .color(p.text_muted),
+            );
+        });
+    }
+
+    /// Minimal, functional real-terminal panel. It deliberately reuses the
+    /// existing three-column layout, palette and typography rather than doing
+    /// a UI redesign.
+    pub(super) fn real_terminal_panel(&mut self, ui: &mut Ui, p: &Palette, host_id: &str) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, p.terminal_bg);
+        ui.painter().vline(
+            rect.left() + 0.5,
+            rect.y_range(),
+            Stroke::new(1.0, p.terminal_border),
+        );
+        ui.painter().vline(
+            rect.right() - 0.5,
+            rect.y_range(),
+            Stroke::new(1.0, p.terminal_border),
+        );
+        let Some(meta) = self.real_ssh.workspaces.get(host_id).cloned() else {
+            return;
+        };
+        let Some(runtime_ws) = self.runtime.workspace(host_id).cloned() else {
+            return;
+        };
+        let header_h = 36.0_f32;
+        let header_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + header_h));
+        ui.painter().rect_filled(header_rect, 0.0, p.panel);
+        ui.painter().hline(
+            header_rect.x_range(),
+            header_rect.bottom() - 0.5,
+            Stroke::new(1.0, p.border),
+        );
+        let mut switch_to: Option<String> = None;
+        let mut close_term: Option<String> = None;
+        let mut new_terminal = false;
+        let mut reconnect = false;
+        let mut retry_open = false;
+        let mut independent = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(header_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(header_rect);
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(status_text(&meta.status))
+                        .font(font_bold(11.8))
+                        .color(status_color(p, &meta.status)),
+                );
+                ui.label(
+                    RichText::new(format!("· 代际 {}", meta.generation))
+                        .font(font_ui(10.8))
+                        .color(p.text_faint),
+                );
+                ui.add_space(6.0);
+                for terminal in &runtime_ws.terminals {
+                    let active =
+                        runtime_ws.active_terminal.as_deref() == Some(terminal.id.as_str());
+                    let btn = egui::Button::new(RichText::new(&terminal.title).font(if active {
+                        font_bold(12.2)
+                    } else {
+                        font_ui(12.2)
+                    }))
+                    .frame(false)
+                    .fill(if active { p.surface2 } else { p.panel });
+                    if ui.add(btn).clicked() {
+                        switch_to = Some(terminal.id.clone());
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("×").font(font_ui(13.0)))
+                                .frame(false)
+                                .min_size(Vec2::new(22.0, 22.0)),
+                        )
+                        .on_hover_text("关闭此终端（只关闭它自己的通道）")
+                        .clicked()
+                    {
+                        close_term = Some(terminal.id.clone());
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("＋").font(font_bold(14.0)))
+                            .frame(false)
+                            .min_size(Vec2::new(26.0, 26.0)),
+                    )
+                    .on_hover_text("复制终端：在同一条已认证 SSH 连接上开新的 PTY+Shell")
+                    .clicked()
+                {
+                    new_terminal = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    match meta.status {
+                        SshStatus::Interrupted { .. }
+                        | SshStatus::Failed { .. }
+                        | SshStatus::Closed => {
+                            if ui.button("重连 / 重新登录").clicked() {
+                                reconnect = true;
+                            }
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new("真实 SSH · xterm-256color")
+                                    .font(font_ui(10.6))
+                                    .color(p.text_faint),
+                            );
+                        }
+                    }
+                });
+            },
+        );
+        if let Some(term_id) = switch_to {
+            if let Some(ws) = self.runtime.workspace_mut(host_id) {
+                ws.active_terminal = Some(term_id.clone());
+            }
+            self.real_ssh.focus = Some((host_id.to_string(), term_id));
+            self.terminal_input_focused = true;
+        }
+        if let Some(term_id) = close_term {
+            self.real_ssh_close_terminal(host_id, &term_id);
+            return;
+        }
+        if new_terminal {
+            self.real_ssh_new_terminal(ui.ctx(), host_id);
+        }
+        if reconnect {
+            self.real_ssh_begin_reconnect(host_id);
+            return;
+        }
+        // Failure/recovery banner below the header.
+        let mut body_top = rect.top() + header_h;
+        if let Some(failure) = meta.open_failure.as_ref() {
+            let alert_rect = Rect::from_min_max(
+                pos2(rect.left() + 1.0, body_top),
+                pos2(rect.right() - 1.0, body_top + 62.0),
+            );
+            ui.painter().rect_filled(alert_rect, 0.0, p.danger_soft);
+            ui.painter().hline(
+                alert_rect.x_range(),
+                alert_rect.bottom() - 0.5,
+                Stroke::new(1.0, p.danger),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(alert_rect.shrink2(Vec2::new(12.0, 5.0)))
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(alert_rect);
+                    ui.label(
+                        RichText::new(format!("无法打开终端：{}", failure.reason))
+                            .font(font_ui(11.8))
+                            .color(p.danger),
+                    );
+                    ui.horizontal(|ui| {
+                        if matches!(meta.status, SshStatus::Connected)
+                            && ui.button("重试打开新终端").clicked()
+                        {
+                            retry_open = true;
+                        }
+                        if ui
+                            .button("另开独立连接…")
+                            .on_hover_text(
+                                "将重新认证一次，建立新的 SSH 连接；原有连接与终端保持不变。",
+                            )
+                            .clicked()
+                        {
+                            independent = true;
+                        }
+                    });
+                },
+            );
+            body_top = alert_rect.bottom();
+            if retry_open {
+                self.real_ssh_new_terminal(ui.ctx(), host_id);
+            }
+            if independent {
+                self.real_ssh_begin_independent(host_id);
+                return;
+            }
+        }
+        let body_rect = Rect::from_min_max(
+            pos2(rect.left() + 1.0, body_top),
+            pos2(rect.right() - 1.0, rect.bottom()),
+        );
+        let font_size = f32::from(self.settings.terminal_font_size);
+        let term_font = font_mono(font_size);
+        let line_h = font_size * 1.48;
+        let char_w = ui.fonts(|f| f.glyph_width(&term_font, 'M')).max(1.0);
+        self.measured_char_width = char_w;
+        self.terminal_min_width = layout::terminal_min_width(char_w, 44.0);
+
+        let active_term = runtime_ws
+            .active_terminal
+            .as_deref()
+            .and_then(|id| runtime_ws.terminals.iter().find(|t| t.id == id))
+            .cloned();
+        let Some(term) = active_term else {
+            // Empty state: connection progress, error, or reconnect entry.
+            let mut start_reconnect = false;
+            let mut retry_open_here = false;
+            let mut new_here = false;
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(body_rect)
+                    .layout(Layout::top_down(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(body_rect);
+                    ui.add_space((body_rect.height() * 0.22).max(24.0));
+                    let (title, color) = match &meta.status {
+                        SshStatus::Connecting => {
+                            ("正在连接 SSH 主机…".to_string(), p.terminal_text)
+                        }
+                        SshStatus::VerifyingHostKey => ("等待确认主机密钥…".to_string(), p.warn),
+                        SshStatus::Authenticating => {
+                            ("正在进行口令认证…".to_string(), p.terminal_text)
+                        }
+                        SshStatus::Connected => {
+                            ("已连接，尚无终端页签".to_string(), p.terminal_text)
+                        }
+                        SshStatus::Interrupted { reason } => {
+                            (format!("连接已中断：{reason}"), p.danger)
+                        }
+                        SshStatus::Failed { reason, .. } => {
+                            (format!("连接失败：{reason}"), p.danger)
+                        }
+                        SshStatus::Closed => ("连接已关闭".to_string(), p.terminal_text),
+                    };
+                    ui.label(RichText::new(title).font(font_bold(16.0)).color(color));
+                    if matches!(meta.status, SshStatus::Connected) {
+                        ui.add_space(8.0);
+                        if ui.button("打开新终端").clicked() {
+                            new_here = true;
+                        }
+                    }
+                    if matches!(
+                        meta.status,
+                        SshStatus::Failed { .. }
+                            | SshStatus::Interrupted { .. }
+                            | SshStatus::Closed
+                    ) {
+                        ui.add_space(8.0);
+                        if ui.button("重连 / 重新登录").clicked() {
+                            start_reconnect = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("重连会重新校验主机密钥并认证；旧输入不会自动重发。")
+                                .font(font_ui(11.8))
+                                .color(p.terminal_muted),
+                        );
+                    }
+                    if meta.open_failure.is_some() {
+                        ui.add_space(8.0);
+                        if ui.button("重试打开新终端").clicked() {
+                            retry_open_here = true;
+                        }
+                    }
+                },
+            );
+            if new_here || retry_open_here {
+                self.real_ssh_new_terminal(ui.ctx(), host_id);
+            }
+            if start_reconnect {
+                self.real_ssh_begin_reconnect(host_id);
+            }
+            return;
+        };
+
+        let term_id = term.id.clone();
+        let read_only = meta.read_only.contains(&term_id);
+        let connected = matches!(meta.status, SshStatus::Connected);
+        let body_rect = if read_only {
+            let banner_h = 24.0;
+            let banner = Rect::from_min_max(
+                body_rect.min,
+                pos2(body_rect.right(), body_rect.top() + banner_h),
+            );
+            ui.painter().rect_filled(banner, 0.0, p.warn_soft);
+            ui.painter().text(
+                pos2(banner.left() + 10.0, banner.center().y),
+                Align2::LEFT_CENTER,
+                "此终端已断开，为只读历史；旧输入不会重发。请点击右上角“重连 / 重新登录”。",
+                font_ui(11.4),
+                p.warn,
+            );
+            let mut reconnect = false;
+            // Clicking the banner itself is not required; header has the button.
+            let _ = &mut reconnect;
+            Rect::from_min_max(pos2(body_rect.left(), banner.bottom()), body_rect.max)
+        } else {
+            body_rect
+        };
+        let inner = body_rect.shrink2(Vec2::new(14.0, 12.0));
+        let cols = ((inner.width() / char_w).floor() as i64).max(20) as usize;
+        let rows = ((inner.height() / line_h).floor() as i64).max(3) as usize;
+        // Persist the measured grid for status bar/menu state.
+        if let Some(ws) = self.runtime.workspace_mut(host_id) {
+            if let Some(t) = ws.terminal_mut(&term_id) {
+                t.cols = cols;
+                t.rows = rows;
+            }
+        }
+        // Pointer press outside the terminal body removes keyboard focus.
+        let any_pressed = ui.input(|i| i.pointer.any_pressed());
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        if any_pressed && !pointer_pos.is_some_and(|pos| body_rect.contains(pos)) {
+            self.real_ssh.focus = None;
+        }
+        let body_id = Id::new(("tp_real_term_body", host_id, term_id.as_str()));
+        let body_resp = ui.interact(body_rect, body_id, Sense::click());
+        if body_resp.clicked() && connected && !read_only {
+            self.real_ssh.focus = Some((host_id.to_string(), term_id.clone()));
+        }
+        let focused = self.real_ssh.focus.as_ref() == Some(&(host_id.to_string(), term_id.clone()))
+            && connected
+            && !read_only
+            && !self.real_ssh.has_modal();
+        if focused {
+            self.terminal_input_focused = true;
+        }
+        let (new_cols, new_rows) = (cols as u32, rows as u32);
+        let mut resize_to_send: Option<(u32, u32)> = None;
+        let now = Instant::now();
+        let scroll_y = if body_resp.hovered() {
+            ui.input(|i| i.raw_scroll_delta.y)
+        } else {
+            0.0
+        };
+        let mut scroll_offset = meta.scrollback.get(&term_id).copied().unwrap_or(0);
+        let mut scroll_changed = false;
+        {
+            let parser = self
+                .real_ssh
+                .screens
+                .entry(term_id.clone())
+                .or_insert_with(|| new_parser(new_rows, new_cols));
+            if scroll_y != 0.0 {
+                let max_scroll = parser.screen().scrollback_len();
+                let step = ((scroll_y.abs() / line_h).ceil() as usize).max(1);
+                if scroll_y > 0.0 {
+                    scroll_offset = (scroll_offset + step).min(max_scroll);
+                } else {
+                    scroll_offset = scroll_offset.saturating_sub(step);
+                }
+                parser.screen_mut().set_scrollback(scroll_offset);
+                scroll_changed = true;
+            }
+            let size_changed = meta.last_sizes.get(&term_id).copied() != Some((new_cols, new_rows));
+            if size_changed {
+                parser.screen_mut().set_size(
+                    NonZeroU16::new(new_rows as u16).unwrap_or(NonZeroU16::MIN),
+                    NonZeroU16::new(new_cols as u16).unwrap_or(NonZeroU16::MIN),
+                );
+                // Coalesce resize storms: the parser tracks every measured frame,
+                // but window-change is sent at most every 50 ms so rapid dragging
+                // ends with a final consistent size instead of a flood.
+                let can_send = meta
+                    .last_resize_sent
+                    .get(&term_id)
+                    .is_none_or(|at| now.duration_since(*at) >= Duration::from_millis(50));
+                if can_send {
+                    resize_to_send = Some((new_cols, new_rows));
+                }
+            }
+            let painter = ui.painter().with_clip_rect(body_rect);
+            let screen = parser.screen();
+            let (cursor_row, cursor_col) = screen.cursor_position();
+            for row in 0..new_rows as u16 {
+                for col in 0..new_cols as u16 {
+                    let Some(cell) = screen.cell(row, col) else {
+                        continue;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let contents = cell.contents();
+                    let mut fg = vt_color(cell.fgcolor(), p.terminal_text, cell.bold());
+                    let mut bg = vt_color(cell.bgcolor(), p.terminal_bg, false);
+                    if cell.inverse() {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if cell.dim() {
+                        fg = fg.gamma_multiply(0.65);
+                    }
+                    let cell_rect = Rect::from_min_size(
+                        pos2(
+                            inner.left() + f32::from(col) * char_w,
+                            inner.top() + f32::from(row) * line_h,
+                        ),
+                        Vec2::new(char_w, line_h),
+                    );
+                    // OSC 52 (clipboard escape sequences) is intentionally not
+                    // implemented: vt100 is a pure in-memory screen model and this
+                    // renderer never writes to the OS clipboard from terminal bytes.
+                    if bg != p.terminal_bg {
+                        painter.rect_filled(cell_rect, 0.0, bg);
+                    }
+                    if !contents.is_empty() {
+                        painter.text(
+                            cell_rect.min,
+                            Align2::LEFT_TOP,
+                            contents,
+                            term_font.clone(),
+                            fg,
+                        );
+                    }
+                    if cell.underline() {
+                        painter.hline(
+                            cell_rect.x_range(),
+                            cell_rect.bottom() - 1.0,
+                            Stroke::new(1.0, fg),
+                        );
+                    }
+                }
+            }
+            if focused {
+                let cursor_rect = Rect::from_min_size(
+                    pos2(
+                        inner.left() + f32::from(cursor_col) * char_w,
+                        inner.top() + f32::from(cursor_row) * line_h,
+                    ),
+                    Vec2::new(char_w, line_h),
+                );
+                painter.rect_stroke(
+                    cursor_rect,
+                    0.0,
+                    Stroke::new(1.0, p.terminal_prompt),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if scroll_changed {
+            if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
+                ws.scrollback.insert(term_id.clone(), scroll_offset);
+            }
+        }
+        if let Some((c, r)) = resize_to_send {
+            if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
+                ws.last_sizes.insert(term_id.clone(), (c, r));
+                ws.last_resize_sent.insert(term_id.clone(), now);
+            }
+            if connected && !read_only {
+                if let Some(ws) = self.real_ssh.workspaces.get(host_id) {
+                    if let Some(worker) = self.real_ssh.worker.as_ref() {
+                        let _ = worker.send(SshCommand::Resize {
+                            host_id: host_id.to_string(),
+                            generation: ws.generation,
+                            terminal_id: term_id.clone(),
+                            cols: c,
+                            rows: r,
+                        });
+                    }
+                }
+            }
+        }
+        if focused {
+            let events = ui.input(|i| i.events.clone());
+            let bytes = encode_terminal_events(&events);
+            if !bytes.is_empty() {
+                let sent = self.real_ssh_send_bytes(host_id, &term_id, bytes);
+                if sent {
+                    if let Some(parser) = self.real_ssh.screens.get_mut(&term_id) {
+                        parser.screen_mut().set_scrollback(0);
+                    }
+                    if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
+                        ws.scrollback.insert(term_id.clone(), 0);
+                    }
+                }
+            }
+        }
+    }
+}

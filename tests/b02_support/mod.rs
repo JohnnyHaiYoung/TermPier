@@ -1,0 +1,443 @@
+//! In-process SSH test double for B02 (no external network, temporary keys only).
+#![allow(dead_code)]
+
+use rand_core::OsRng;
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, Msg, Server as _, Session};
+use russh::{Channel, ChannelId, CryptoVec, Pty};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub user: String,
+    pub password: String,
+    /// 0 = unlimited; N = at most N open session channels per SSH connection.
+    pub max_sessions: usize,
+    pub accept_pty: bool,
+    pub accept_shell: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            user: "dev".into(),
+            password: "test-secret".into(),
+            max_sessions: 0,
+            accept_pty: true,
+            accept_shell: true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ServerState {
+    pub auth_attempts: usize,
+    pub auth_successes: usize,
+    pub channel_opens: usize,
+    pub channel_rejections: usize,
+    pub channel_closes: usize,
+    pub pty_requests: usize,
+    pub shell_requests: usize,
+    pub pty_rejections: usize,
+    pub inputs: HashMap<usize, Vec<u8>>,
+    /// Full raw byte history received per tty (never drained).
+    pub raw_inputs: HashMap<usize, Vec<u8>>,
+    pub sizes: HashMap<usize, (u32, u32)>,
+    pub cwds: HashMap<usize, String>,
+    /// tty index -> (server handle, channel id)
+    pub handles: HashMap<usize, (russh::server::Handle, ChannelId)>,
+    pub channel_to_tty: HashMap<ChannelId, usize>,
+    pub next_tty: usize,
+    pub disconnected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub auth_attempts: usize,
+    pub auth_successes: usize,
+    pub channel_opens: usize,
+    pub channel_rejections: usize,
+    pub channel_closes: usize,
+    pub pty_requests: usize,
+    pub shell_requests: usize,
+    pub pty_rejections: usize,
+    pub inputs: HashMap<usize, Vec<u8>>,
+    pub raw_inputs: HashMap<usize, Vec<u8>>,
+    pub sizes: HashMap<usize, (u32, u32)>,
+    pub cwds: HashMap<usize, String>,
+    pub tty_count: usize,
+}
+
+pub struct TestSshServer {
+    pub port: u16,
+    pub state: Arc<Mutex<ServerState>>,
+    rt: tokio::runtime::Handle,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+    pub config: ServerConfig,
+}
+
+struct ServerImpl {
+    state: Arc<Mutex<ServerState>>,
+    config: ServerConfig,
+    next_conn: usize,
+}
+
+struct HandlerImpl {
+    state: Arc<Mutex<ServerState>>,
+    config: ServerConfig,
+    active_sessions: usize,
+    local_channels: HashMap<ChannelId, usize>,
+}
+
+impl russh::server::Server for ServerImpl {
+    type Handler = HandlerImpl;
+    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
+        self.next_conn += 1;
+        HandlerImpl {
+            state: self.state.clone(),
+            config: self.config.clone(),
+            active_sessions: 0,
+            local_channels: HashMap::new(),
+        }
+    }
+}
+
+fn push_output_now(session: &mut Session, channel: ChannelId, text: &str) {
+    let _ = session.data(channel, CryptoVec::from(text.as_bytes().to_vec()));
+}
+
+impl russh::server::Handler for HandlerImpl {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        let mut st = self.state.lock().unwrap();
+        st.auth_attempts += 1;
+        if user == self.config.user && password == self.config.password {
+            st.auth_successes += 1;
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let mut st = self.state.lock().unwrap();
+        if self.config.max_sessions > 0 && self.active_sessions >= self.config.max_sessions {
+            st.channel_rejections += 1;
+            return Ok(false);
+        }
+        self.active_sessions += 1;
+        st.channel_opens += 1;
+        let _ = channel;
+        Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.pty_requests += 1;
+            if !self.config.accept_pty {
+                st.pty_rejections += 1;
+                let _ = session.channel_failure(channel);
+                return Ok(());
+            }
+            let tty = st.next_tty;
+            st.next_tty += 1;
+            st.sizes.insert(tty, (col_width, row_height));
+            st.cwds.insert(tty, "/home/test".to_string());
+            st.inputs.insert(tty, Vec::new());
+            st.channel_to_tty.insert(channel, tty);
+            self.local_channels.insert(channel, tty);
+        }
+        let _ = session.channel_success(channel);
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !self.config.accept_shell {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
+        let tty = {
+            let mut st = self.state.lock().unwrap();
+            st.shell_requests += 1;
+            let tty = *st.channel_to_tty.get(&channel).unwrap_or(&9999);
+            st.handles.insert(tty, (session.handle(), channel));
+            tty
+        };
+        let _ = session.channel_success(channel);
+        push_output_now(session, channel, &format!("mock-ssh ready tty={tty}\r\n$ "));
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(tty) = st.channel_to_tty.get(&channel).copied() {
+            st.sizes.insert(tty, (col_width, row_height));
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut respond: Vec<String> = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            let Some(tty) = st.channel_to_tty.get(&channel).copied() else {
+                return Ok(());
+            };
+            let mut lines: Vec<String> = Vec::new();
+            st.raw_inputs
+                .entry(tty)
+                .or_default()
+                .extend_from_slice(data);
+            {
+                let buf = st.inputs.entry(tty).or_default();
+                buf.extend_from_slice(data);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\r' || *b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let mut line =
+                        String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]).to_string();
+                    line = line.trim_end_matches('\n').to_string();
+                    lines.push(line);
+                }
+            }
+            for line in lines {
+                respond.push(format!("$ {line}\r\n"));
+                match line.as_str() {
+                    "pwd" => respond.push(format!(
+                        "{}\r\n",
+                        st.cwds.get(&tty).cloned().unwrap_or_default()
+                    )),
+                    "tty" => respond.push(format!("/dev/pts/{}\r\n", tty + 1)),
+                    "stty size" => {
+                        let (cols, rows) = st.sizes.get(&tty).copied().unwrap_or((80, 24));
+                        respond.push(format!("{rows} {cols}\r\n"));
+                    }
+                    other if other.starts_with("cd ") => {
+                        let target = other.trim_start_matches("cd ").trim();
+                        let next = if target.starts_with('/') {
+                            target.to_string()
+                        } else if target == ".." {
+                            "/home".to_string()
+                        } else {
+                            format!(
+                                "{}/{}",
+                                st.cwds.get(&tty).cloned().unwrap_or_default(),
+                                target
+                            )
+                        };
+                        st.cwds.insert(tty, next);
+                    }
+                    other if other.starts_with("echo ") => {
+                        respond.push(format!("{}\r\n", &other[5..]));
+                    }
+                    _ => {}
+                }
+            }
+            if data.contains(&0x03) {
+                respond.push("^C\r\n".to_string());
+            }
+        }
+        for text in respond {
+            push_output_now(session, channel, &text);
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.local_channels.remove(&channel).is_some() {
+            self.active_sessions = self.active_sessions.saturating_sub(1);
+            let mut st = self.state.lock().unwrap();
+            st.channel_closes += 1;
+            if let Some(tty) = st.channel_to_tty.get(&channel).copied() {
+                st.handles.remove(&tty);
+            }
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channel_close(channel, session).await
+    }
+}
+
+impl TestSshServer {
+    pub fn start(config: ServerConfig) -> Self {
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(u16, tokio::runtime::Handle)>();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_thread = state.clone();
+        let config_thread = config.clone();
+        let join = std::thread::Builder::new()
+            .name("termpier-test-ssh-server".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let handle = rt.handle().clone();
+                rt.block_on(async move {
+                    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    std_listener.set_nonblocking(true).unwrap();
+                    let port = std_listener.local_addr().unwrap().port();
+                    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                    let mut server_cfg = russh::server::Config {
+                        auth_rejection_time: Duration::from_millis(20),
+                        ..Default::default()
+                    };
+                    server_cfg
+                        .keys
+                        .push(PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap());
+                    let server_cfg = Arc::new(server_cfg);
+                    let mut server = ServerImpl {
+                        state: state_thread,
+                        config: config_thread,
+                        next_conn: 0,
+                    };
+                    let mut running = server.run_on_socket(server_cfg, &listener);
+                    let _ = ready_tx.send((port, handle));
+                    tokio::select! {
+                        _ = &mut running => {},
+                        _ = &mut shutdown_rx => {},
+                    }
+                });
+            })
+            .unwrap();
+        let (port, rt) = ready_rx.recv().unwrap();
+        Self {
+            port,
+            state,
+            rt,
+            shutdown: Some(shutdown_tx),
+            join: Some(join),
+            config,
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let st = self.state.lock().unwrap();
+        Snapshot {
+            auth_attempts: st.auth_attempts,
+            auth_successes: st.auth_successes,
+            channel_opens: st.channel_opens,
+            channel_rejections: st.channel_rejections,
+            channel_closes: st.channel_closes,
+            pty_requests: st.pty_requests,
+            shell_requests: st.shell_requests,
+            pty_rejections: st.pty_rejections,
+            inputs: st.inputs.clone(),
+            raw_inputs: st.raw_inputs.clone(),
+            sizes: st.sizes.clone(),
+            cwds: st.cwds.clone(),
+            tty_count: st.next_tty,
+        }
+    }
+
+    /// Sends raw output from the test server into a channel identified by tty index.
+    pub fn send_output(&self, tty: usize, text: &str) {
+        let (handle, channel) = {
+            let st = self.state.lock().unwrap();
+            match st.handles.get(&tty) {
+                Some((h, c)) => (h.clone(), *c),
+                None => return,
+            }
+        };
+        let data = text.as_bytes().to_vec();
+        let _ = self
+            .rt
+            .block_on(async move { handle.data(channel, CryptoVec::from(data)).await });
+    }
+
+    /// Server-side close of one channel (simulates a remote shell exiting).
+    pub fn close_channel(&self, tty: usize) {
+        let (handle, channel) = {
+            let st = self.state.lock().unwrap();
+            match st.handles.get(&tty) {
+                Some((h, c)) => (h.clone(), *c),
+                None => return,
+            }
+        };
+        let _ = self.rt.block_on(async move { handle.close(channel).await });
+    }
+
+    /// Server-initiated whole-connection disconnect (sends SSH_MSG_DISCONNECT).
+    pub fn disconnect_all(&self) {
+        let handle = {
+            let st = self.state.lock().unwrap();
+            st.handles.values().next().map(|(h, _)| h.clone())
+        };
+        if let Some(handle) = handle {
+            let _ = self.rt.block_on(async move {
+                handle
+                    .disconnect(
+                        russh::Disconnect::ByApplication,
+                        "test server disconnected".to_string(),
+                        String::new(),
+                    )
+                    .await
+            });
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.join
+            .as_ref()
+            .map(|j| !j.is_finished())
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for TestSshServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}

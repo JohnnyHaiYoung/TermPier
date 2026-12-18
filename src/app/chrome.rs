@@ -298,6 +298,7 @@ impl TermPierApp {
             match self.mode {
                 Mode::Ssh => {
                     if let Some(host_id) = self.active_workspace_host().map(str::to_string) {
+                        let real_meta = self.real_ssh.workspaces.get(&host_id).cloned();
                         let host = self.config.host(&host_id).cloned();
                         let ws = self.runtime.workspace(&host_id);
                         let (generation, terminal_count, active_cols, active_rows, discarded) =
@@ -311,14 +312,29 @@ impl TermPierApp {
                                 ),
                                 None => (0, 0, 0, 0, 0),
                             };
-                        let user = host.as_ref().map(|h| h.username.as_str()).unwrap_or("user");
-                        let name = host.as_ref().map(|h| h.name.as_str()).unwrap_or("host");
+                        let user = real_meta
+                            .as_ref()
+                            .map(|m| m.username.as_str())
+                            .or(host.as_ref().map(|h| h.username.as_str()))
+                            .unwrap_or("user");
+                        let name = real_meta
+                            .as_ref()
+                            .map(|m| m.display_name.as_str())
+                            .or(host.as_ref().map(|h| h.name.as_str()))
+                            .unwrap_or("host");
                         ui.label(
                             RichText::new(format!("{user}@{name}"))
                                 .font(font_ui(11.5))
                                 .color(p.text),
                         );
-                        ui.label(small("· 模拟登录（演示）".to_string()));
+                        if let Some(meta) = &real_meta {
+                            ui.label(small(format!(
+                                "· {}",
+                                super::real_ssh::status_text(&meta.status)
+                            )));
+                        } else {
+                            ui.label(small("· 模拟登录（演示）".to_string()));
+                        }
                         ui.label(small("·".to_string()));
                         ui.label(small(format!("代际 {generation}")));
                         ui.label(small("·".to_string()));

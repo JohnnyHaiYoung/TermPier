@@ -23,6 +23,10 @@ fn line_color(kind: LineKind, p: &Palette) -> Color32 {
 
 impl TermPierApp {
     pub(super) fn terminal_panel(&mut self, ui: &mut Ui, p: &Palette, host_id: &str) {
+        if self.real_ssh.contains(host_id) {
+            self.real_terminal_panel(ui, p, host_id);
+            return;
+        }
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.terminal_bg);
         ui.painter().vline(
