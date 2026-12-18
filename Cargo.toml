@@ -24,6 +24,7 @@ russh = { version = "=0.54.1", default-features = false, features = ["ring"] }
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 vt100 = "=0.18.1"
 zeroize = "1.9"
+keyring = "4.2"
 
 [dev-dependencies]
 tempfile = "3"

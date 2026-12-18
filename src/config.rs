@@ -518,6 +518,12 @@ impl ConfigState {
             username: draft.username,
             env: draft.env,
             group_id: draft.group_id,
+            auth_method: AuthMethod::Password,
+            identity_file: None,
+            credential_ref: None,
+            favorite: false,
+            last_used_at: None,
+            tags: Vec::new(),
         };
         self.ssh_hosts.push(host.clone());
         Ok(host)

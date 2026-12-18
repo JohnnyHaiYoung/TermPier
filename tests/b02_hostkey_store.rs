@@ -3,12 +3,12 @@ use termpier::store::{Profile, Store, SCHEMA_VERSION};
 
 #[test]
 fn known_hosts_table_is_schema_v2_persistent_and_independent_from_config() {
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
     let dir = tempdir().unwrap();
     let path = dir.path().join("termpier.sqlite3");
     {
         let mut store = Store::open(&path, Profile::Normal).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert!(store
             .known_host_keys("example.test", 2222)
             .unwrap()

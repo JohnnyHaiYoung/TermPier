@@ -3,6 +3,7 @@ mod b02_support;
 use b02_support::{ServerConfig, TestSshServer};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::model::AuthMethod;
 use termpier::ssh::{RequestId, SshCommand, SshErrorKind, SshEvent, SshStatus, SshWorker};
 use termpier::store::{Profile, Store};
 use zeroize::Zeroizing;
@@ -70,6 +71,10 @@ fn connect(
         port,
         username: "dev".into(),
         password: Zeroizing::new(password.to_string()),
+        auth_method: AuthMethod::Password,
+        identity_file: None,
+        save_credential_ref: None,
+        keepalive_secs: 0,
         initial_terminal_id: initial_terminal.into(),
         request_id,
         cols,

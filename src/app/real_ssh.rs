@@ -4,6 +4,7 @@
 
 use super::widgets::{chip, ink_on_accent};
 use super::*;
+use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{
@@ -52,9 +53,14 @@ pub(super) struct AuthPromptUi {
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub method: AuthMethod,
+    pub identity_file: String,
+    pub save_secret: bool,
     pub error: Option<String>,
     pub reconnect: bool,
     pub focus_first: bool,
+    pub loading: bool,
+    pub saved_reference: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,15 +83,39 @@ impl Drop for AuthPromptUi {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct KeyboardPromptUi {
+    pub host_id: String,
+    pub generation: u64,
+    pub prompt_id: u64,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<(String, bool)>,
+    pub answers: Vec<String>,
+    pub focus_first: bool,
+}
+
+impl Drop for KeyboardPromptUi {
+    fn drop(&mut self) {
+        for answer in &mut self.answers {
+            answer.zeroize();
+        }
+    }
+}
+
 pub(super) struct RealSshUi {
     pub worker: Option<SshWorker>,
     pub workspaces: HashMap<String, RealWorkspace>,
     pub screens: HashMap<String, vt100::Parser>,
     pub auth_prompt: Option<AuthPromptUi>,
     pub hostkey_prompt: Option<HostKeyPromptUi>,
+    pub ki_prompt: Option<KeyboardPromptUi>,
     pub focus: Option<(String, String)>,
     next_request_id: RequestId,
     pub next_independent: u32,
+    pub cred_worker: Option<CredentialWorker>,
+    pub cred_status: Option<Result<(), String>>,
+    pub cred_probed: bool,
 }
 
 impl Default for RealSshUi {
@@ -96,9 +126,13 @@ impl Default for RealSshUi {
             screens: HashMap::new(),
             auth_prompt: None,
             hostkey_prompt: None,
+            ki_prompt: None,
             focus: None,
             next_request_id: 1,
             next_independent: 0,
+            cred_worker: None,
+            cred_status: None,
+            cred_probed: false,
         }
     }
 }
@@ -108,7 +142,7 @@ impl RealSshUi {
         self.workspaces.contains_key(host_id)
     }
     pub(super) fn has_modal(&self) -> bool {
-        self.auth_prompt.is_some() || self.hostkey_prompt.is_some()
+        self.auth_prompt.is_some() || self.hostkey_prompt.is_some() || self.ki_prompt.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -261,8 +295,51 @@ fn vt_color(color: vt100::Color, default: Color32, bold: bool) -> Color32 {
 }
 
 impl TermPierApp {
+    fn real_ssh_apply_host_prefs(&self, config_host_id: &str, prompt: &mut AuthPromptUi) {
+        if let Some(host) = self.config.host(config_host_id) {
+            prompt.method = host.auth_method;
+            prompt.identity_file = host.identity_file.clone().unwrap_or_default();
+        }
+    }
+
+    fn real_ssh_finish_prompt_setup(&mut self, mut prompt: AuthPromptUi) {
+        self.real_ssh_ensure_cred_worker();
+        let config_id = prompt.config_host_id.clone();
+        let saved_ref = self
+            .config
+            .host(&config_id)
+            .and_then(|host| host.credential_ref.clone());
+        if let Some(reference) = saved_ref {
+            let can_save_kind = matches!(prompt.method, AuthMethod::Password | AuthMethod::PublicKey);
+            let key_ready = prompt.method != AuthMethod::PublicKey || !prompt.identity_file.trim().is_empty();
+            if can_save_kind && key_ready {
+                match &self.real_ssh.cred_status {
+                    Some(Err(reason)) => {
+                        prompt.error = Some(format!(
+                            "系统凭据库不可用：{reason}。已退回「仅本次使用」；请输入凭据后登录，其他入口照常可用。"
+                        ));
+                        prompt.save_secret = false;
+                    }
+                    _ => {
+                        prompt.loading = true;
+                        prompt.saved_reference = Some(reference.clone());
+                        self.real_ssh.auth_prompt = Some(prompt);
+                        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+                            worker.send(CredentialCommand::Load {
+                                host_id: config_id,
+                                reference,
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        self.real_ssh.auth_prompt = Some(prompt);
+    }
+
     pub(super) fn real_ssh_begin_auth_for_config(&mut self, host: &SshHostConfig) {
-        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+        let mut prompt = AuthPromptUi {
             workspace_id: host.id.clone(),
             config_host_id: host.id.clone(),
             display_name: host.name.clone(),
@@ -270,28 +347,42 @@ impl TermPierApp {
             port: host.port,
             username: host.username.clone(),
             password: String::new(),
+            method: host.auth_method,
+            identity_file: host.identity_file.clone().unwrap_or_default(),
+            save_secret: false,
             error: None,
             reconnect: false,
             focus_first: true,
-        });
+            loading: false,
+            saved_reference: None,
+        };
+        self.real_ssh_apply_host_prefs(&host.id, &mut prompt);
+        self.real_ssh_finish_prompt_setup(prompt);
     }
 
     pub(super) fn real_ssh_begin_reconnect(&mut self, workspace_id: &str) {
         let Some(ws) = self.real_ssh.workspaces.get(workspace_id).cloned() else {
             return;
         };
-        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+        let mut prompt = AuthPromptUi {
             workspace_id: workspace_id.to_string(),
-            config_host_id: ws.config_host_id,
+            config_host_id: ws.config_host_id.clone(),
             display_name: ws.display_name,
             host: ws.host,
             port: ws.port,
             username: ws.username,
             password: String::new(),
+            method: AuthMethod::Password,
+            identity_file: String::new(),
+            save_secret: false,
             error: None,
             reconnect: true,
             focus_first: true,
-        });
+            loading: false,
+            saved_reference: None,
+        };
+        self.real_ssh_apply_host_prefs(&ws.config_host_id, &mut prompt);
+        self.real_ssh_finish_prompt_setup(prompt);
     }
 
     pub(super) fn real_ssh_begin_independent(&mut self, workspace_id: &str) {
@@ -302,18 +393,168 @@ impl TermPierApp {
         let number = self.real_ssh.next_independent;
         let new_workspace = format!("{}#independent-{}", ws.config_host_id, number);
         let display_name = format!("{} · 独立连接 {number}", ws.display_name);
-        self.real_ssh.auth_prompt = Some(AuthPromptUi {
+        let mut prompt = AuthPromptUi {
             workspace_id: new_workspace,
-            config_host_id: ws.config_host_id,
+            config_host_id: ws.config_host_id.clone(),
             display_name,
             host: ws.host,
             port: ws.port,
             username: ws.username,
             password: String::new(),
+            method: AuthMethod::Password,
+            identity_file: String::new(),
+            save_secret: false,
             error: None,
             reconnect: false,
             focus_first: true,
-        });
+            loading: false,
+            saved_reference: None,
+        };
+        self.real_ssh_apply_host_prefs(&ws.config_host_id, &mut prompt);
+        self.real_ssh_finish_prompt_setup(prompt);
+    }
+
+    fn handle_credential_result(&mut self, ctx: &egui::Context, result: CredentialResult) {
+        match result {
+            CredentialResult::Probe(status) => {
+                self.real_ssh.cred_status = Some(status.clone());
+                if let Err(reason) = status {
+                    if let Some(prompt) = self.real_ssh.auth_prompt.as_mut() {
+                        if prompt.error.is_none() && !prompt.loading {
+                            prompt.error = Some(format!(
+                                "系统凭据库不可用：{reason}。仅本次使用仍可登录；其他入口照常可用。"
+                            ));
+                            prompt.save_secret = false;
+                        }
+                    }
+                }
+            }
+            CredentialResult::Loaded {
+                host_id,
+                reference,
+                result,
+            } => {
+                let matches_prompt = self.real_ssh.auth_prompt.as_ref().is_some_and(|p| {
+                    p.loading
+                        && p.saved_reference.as_deref() == Some(reference.as_str())
+                        && p.config_host_id == host_id
+                });
+                if !matches_prompt {
+                    return;
+                }
+                let Some(mut prompt) = self.real_ssh.auth_prompt.take() else {
+                    return;
+                };
+                prompt.loading = false;
+                prompt.saved_reference = None;
+                match result {
+                    Ok(Some(secret)) => {
+                        self.real_ssh_submit_auth(ctx, prompt, Some(secret));
+                    }
+                    Ok(None) => {
+                        prompt.error = Some(
+                            "未找到已保存的凭据（可能已被删除）；请重新输入，本次为仅本次使用。"
+                                .to_string(),
+                        );
+                        self.real_ssh.auth_prompt = Some(prompt);
+                    }
+                    Err(reason) => {
+                        self.real_ssh.cred_status = Some(Err(reason.clone()));
+                        prompt.error = Some(format!(
+                            "系统凭据库不可用：{reason}。已退回「仅本次使用」；请输入凭据后登录，其他入口照常可用。"
+                        ));
+                        prompt.save_secret = false;
+                        self.real_ssh.auth_prompt = Some(prompt);
+                    }
+                }
+            }
+            CredentialResult::Deleted {
+                host_id,
+                reference,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let mut cfg_err = None;
+                    let should_clear = self.config.ssh_hosts.iter().any(|h| {
+                        h.id == host_id && h.credential_ref.as_deref() == Some(reference.as_str())
+                    });
+                    if should_clear {
+                        let mut updated = self.config.clone();
+                        if let Some(host) = updated.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
+                            host.credential_ref = None;
+                        }
+                        match self.store.save_config(&updated) {
+                            Ok(new_config) => self.config = new_config,
+                            Err(err) => cfg_err = Some(err.to_string()),
+                        }
+                    }
+                    if let Some(err) = cfg_err {
+                        self.set_notice(
+                            NoticeKind::Warn,
+                            format!("凭据已删除，但更新配置引用失败：{err}"),
+                        );
+                    } else {
+                        self.set_notice(
+                            NoticeKind::Success,
+                            "已从系统凭据库删除保存的凭据，并移除配置中的凭据引用。".to_string(),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    self.set_notice(
+                        NoticeKind::Warn,
+                        format!("删除系统凭据库中的凭据失败：{reason}。配置引用保持不变。"),
+                    );
+                }
+            },
+        }
+    }
+
+    pub(super) fn real_ssh_forget_credential(&mut self, config_host_id: &str) {
+        let Some(reference) = self
+            .config
+            .host(config_host_id)
+            .and_then(|host| host.credential_ref.clone())
+        else {
+            return;
+        };
+        self.real_ssh_ensure_cred_worker();
+        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+            worker.send(CredentialCommand::Delete {
+                host_id: config_host_id.to_string(),
+                reference,
+            });
+            self.set_notice(
+                NoticeKind::Info,
+                "正在后台删除系统凭据库中的凭据…".to_string(),
+            );
+        }
+    }
+
+    fn real_ssh_persist_auth_prefs(&mut self, config_host_id: &str, method: AuthMethod, identity: Option<&str>) {
+        let mut changed = false;
+        if let Some(host) = self.config.ssh_hosts.iter_mut().find(|h| h.id == config_host_id) {
+            if host.auth_method != method {
+                host.auth_method = method;
+                changed = true;
+            }
+            if method == AuthMethod::PublicKey {
+                let path = identity.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+                if path.is_some() && host.identity_file != path {
+                    host.identity_file = path;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            match self.store.save_config(&self.config) {
+                Ok(new_config) => self.config = new_config,
+                Err(err) => self.set_notice(
+                    NoticeKind::Warn,
+                    format!("认证方式偏好保存失败（本次登录不受影响）：{err}"),
+                ),
+            }
+        }
     }
 
     fn next_ssh_request_id(&mut self) -> RequestId {
@@ -346,8 +587,37 @@ impl TermPierApp {
         (cols, rows)
     }
 
-    fn real_ssh_submit_auth(&mut self, ctx: &egui::Context, mut prompt: AuthPromptUi) {
-        let password = Zeroizing::new(std::mem::take(&mut prompt.password));
+    fn real_ssh_submit_auth(
+        &mut self,
+        ctx: &egui::Context,
+        mut prompt: AuthPromptUi,
+        saved_secret: Option<Zeroizing<String>>,
+    ) {
+        let mut password = match saved_secret {
+            Some(secret) => secret,
+            None => Zeroizing::new(std::mem::take(&mut prompt.password)),
+        };
+        if matches!(prompt.method, AuthMethod::Agent | AuthMethod::KeyboardInteractive) {
+            password = Zeroizing::new(String::new());
+        }
+        let save_credential_ref = if prompt.save_secret
+            && matches!(prompt.method, AuthMethod::Password | AuthMethod::PublicKey)
+            && matches!(self.real_ssh.cred_status, Some(Ok(())))
+        {
+            Some(credential_ref(self.profile.dir_name(), &prompt.config_host_id))
+        } else {
+            None
+        };
+        let identity_file = if prompt.method == AuthMethod::PublicKey && !prompt.identity_file.trim().is_empty() {
+            Some(prompt.identity_file.trim().to_string())
+        } else {
+            None
+        };
+        self.real_ssh_persist_auth_prefs(
+            &prompt.config_host_id,
+            prompt.method,
+            identity_file.as_deref(),
+        );
         if self.real_ssh.worker.is_none() {
             self.real_ssh.worker = Some(SshWorker::spawn(self.store.path(), self.profile));
         }
@@ -428,6 +698,10 @@ impl TermPierApp {
             port: prompt.port,
             username: prompt.username.clone(),
             password,
+            auth_method: prompt.method,
+            identity_file: identity_file.clone(),
+            save_credential_ref,
+            keepalive_secs: self.settings.ssh_keepalive_secs,
             initial_terminal_id: terminal_id,
             request_id,
             cols,
@@ -436,6 +710,15 @@ impl TermPierApp {
     }
 
     pub(super) fn poll_real_ssh(&mut self, ctx: &egui::Context) {
+        let mut cred_results = Vec::new();
+        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+            while let Some(result) = worker.try_recv() {
+                cred_results.push(result);
+            }
+        }
+        for result in cred_results {
+            self.handle_credential_result(ctx, result);
+        }
         let mut events = Vec::new();
         if let Some(worker) = self.real_ssh.worker.as_ref() {
             while let Some(event) = worker.try_recv() {
@@ -445,8 +728,27 @@ impl TermPierApp {
         for event in events {
             self.handle_real_ssh_event(ctx, event);
         }
-        if self.real_ssh.has_active_work() {
+        let waiting_creds = self.real_ssh.cred_worker.is_some()
+            && (self.real_ssh.cred_status.is_none()
+                || self
+                    .real_ssh
+                    .auth_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.loading));
+        if self.real_ssh.has_active_work() || waiting_creds {
             ctx.request_repaint_after(Duration::from_millis(35));
+        }
+    }
+
+    fn real_ssh_ensure_cred_worker(&mut self) {
+        if self.real_ssh.cred_worker.is_none() {
+            self.real_ssh.cred_worker = Some(CredentialWorker::spawn());
+        }
+        if !self.real_ssh.cred_probed {
+            if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+                worker.send(CredentialCommand::Probe);
+            }
+            self.real_ssh.cred_probed = true;
         }
     }
 
@@ -674,6 +976,73 @@ impl TermPierApp {
                 self.real_ssh.focus = None;
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
+            SshEvent::KeyboardInteractivePrompt {
+                host_id,
+                generation,
+                prompt_id,
+                name,
+                instructions,
+                prompts,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
+                    ws.status = SshStatus::Authenticating;
+                }
+                self.real_ssh.ki_prompt = Some(KeyboardPromptUi {
+                    host_id,
+                    generation,
+                    prompt_id,
+                    name,
+                    instructions,
+                    answers: vec![String::new(); prompts.len()],
+                    prompts,
+                    focus_first: true,
+                });
+            }
+            SshEvent::CredentialSaved {
+                host_id,
+                generation,
+                credential_ref,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                let config_id = self
+                    .real_ssh
+                    .workspaces
+                    .get(&host_id)
+                    .map(|ws| ws.config_host_id.clone())
+                    .unwrap_or_else(|| host_id.clone());
+                if let Some(host) = self.config.ssh_hosts.iter_mut().find(|h| h.id == config_id) {
+                    host.credential_ref = Some(credential_ref);
+                    match self.store.save_config(&self.config) {
+                        Ok(new_config) => self.config = new_config,
+                        Err(err) => {
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                format!("凭据已保存到系统凭据库，但保存凭据引用到配置失败：{err}"),
+                            );
+                            return;
+                        }
+                    }
+                    self.set_notice(
+                        NoticeKind::Success,
+                        "已按你的选择把凭据保存到系统凭据库；配置中只记录凭据引用。".to_string(),
+                    );
+                }
+            }
+            SshEvent::CredentialSaveFailed {
+                host_id,
+                generation,
+                message,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                self.set_notice(NoticeKind::Warn, message);
+            }
         }
     }
 
@@ -864,6 +1233,17 @@ impl TermPierApp {
             }
             return true;
         }
+        if let Some(prompt) = self.real_ssh.ki_prompt.take() {
+            if let Some(worker) = self.real_ssh.worker.as_ref() {
+                let _ = worker.send(SshCommand::KeyboardInteractiveRespond {
+                    host_id: prompt.host_id.clone(),
+                    generation: prompt.generation,
+                    prompt_id: prompt.prompt_id,
+                    responses: None,
+                });
+            }
+            return true;
+        }
         if self.real_ssh.auth_prompt.take().is_some() {
             return true;
         }
@@ -881,6 +1261,8 @@ impl TermPierApp {
         if let Some(mut prompt) = self.real_ssh.auth_prompt.take() {
             let mut submit = false;
             let mut cancel = false;
+            let cred_status = self.real_ssh.cred_status.clone();
+            let previous_method = prompt.method;
             egui::Area::new(Id::new("tp_ssh_auth_modal"))
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -891,7 +1273,7 @@ impl TermPierApp {
                         .corner_radius(egui::CornerRadius::same(14))
                         .inner_margin(Margin::same(22))
                         .show(ui, |ui| {
-                            ui.set_width(460.0);
+                            ui.set_width(490.0);
                             ui.label(
                                 RichText::new("SSH 登录")
                                     .font(font_bold(20.0))
@@ -906,21 +1288,139 @@ impl TermPierApp {
                                 .font(font_ui(12.4))
                                 .color(p.text_muted),
                             );
-                            ui.add_space(10.0);
+                            if prompt.loading {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new("正在后台读取系统凭据库中已保存的凭据…")
+                                        .font(font_ui(13.0))
+                                        .color(p.text),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("取消").clicked() {
+                                        cancel = true;
+                                    }
+                                });
+                                return;
+                            }
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("口令（仅用于本次认证，只保存在内存中）")
-                                    .font(font_ui(12.2))
+                                RichText::new("认证方式（非敏感偏好，可随本次登录更改）")
+                                    .font(font_ui(11.8))
                                     .color(p.text_muted),
                             );
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut prompt.password)
-                                    .password(true)
-                                    .hint_text("输入 SSH 口令")
-                                    .desired_width(f32::INFINITY),
+                            ui.horizontal_wrapped(|ui| {
+                                for method in AuthMethod::ALL {
+                                    ui.selectable_value(
+                                        &mut prompt.method,
+                                        method,
+                                        method.label(),
+                                    );
+                                }
+                            });
+                            ui.add_space(8.0);
+                            let mut show_password = false;
+                            match prompt.method {
+                                AuthMethod::Password => {
+                                    ui.label(
+                                        RichText::new("口令（仅本次使用；只保存在内存中）")
+                                            .font(font_ui(12.2))
+                                            .color(p.text_muted),
+                                    );
+                                    show_password = true;
+                                }
+                                AuthMethod::PublicKey => {
+                                    ui.label(
+                                        RichText::new("私钥文件路径（配置只保存路径，不保存私钥正文）")
+                                            .font(font_ui(12.2))
+                                            .color(p.text_muted),
+                                    );
+                                    let path_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut prompt.identity_file)
+                                            .hint_text("例如 C:\\Users\\you\\.ssh\\id_ed25519")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    if prompt.focus_first {
+                                        path_resp.request_focus();
+                                        prompt.focus_first = false;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("私钥口令（未加密可留空；如已加密仅保存在内存中）")
+                                            .font(font_ui(12.2))
+                                            .color(p.text_muted),
+                                    );
+                                    show_password = true;
+                                }
+                                AuthMethod::Agent => {
+                                    ui.label(
+                                        RichText::new("使用系统 SSH Agent 中已有身份签名；不导出私钥、不自动添加身份、不开启 Agent 转发。")
+                                            .font(font_ui(12.2))
+                                            .color(p.text_muted),
+                                    );
+                                }
+                                AuthMethod::KeyboardInteractive => {
+                                    ui.label(
+                                        RichText::new("连接后按服务器每一轮提示输入（例如一次性验证码）；每一轮回复只保存在内存，不保存为凭据。")
+                                            .font(font_ui(12.2))
+                                            .color(p.text_muted),
+                                    );
+                                }
+                            }
+                            if show_password {
+                                let hint = if prompt.method == AuthMethod::PublicKey {
+                                    "输入私钥口令（可留空）"
+                                } else {
+                                    "输入 SSH 口令"
+                                };
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut prompt.password)
+                                        .password(true)
+                                        .hint_text(hint)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if prompt.focus_first && prompt.method == AuthMethod::Password {
+                                    resp.request_focus();
+                                    prompt.focus_first = false;
+                                }
+                            }
+                            ui.add_space(6.0);
+                            let supports_save = matches!(
+                                prompt.method,
+                                AuthMethod::Password | AuthMethod::PublicKey
                             );
-                            if prompt.focus_first {
-                                resp.request_focus();
-                                prompt.focus_first = false;
+                            match &cred_status {
+                                Some(Ok(())) => {
+                                    if supports_save {
+                                        ui.checkbox(
+                                            &mut prompt.save_secret,
+                                            "认证成功后保存到系统凭据库（默认仅本次使用）",
+                                        );
+                                        ui.label(
+                                            RichText::new("只有你勾选且认证成功后才写入系统凭据库；动态验证码/键盘交互回复永不保存。")
+                                                .font(font_ui(11.4))
+                                                .color(p.text_faint),
+                                        );
+                                    }
+                                }
+                                Some(Err(reason)) => {
+                                    prompt.save_secret = false;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ 系统凭据库不可用：{reason}。当前仅可使用「仅本次」；不会写入任何明文凭据文件，其他入口照常可用。"
+                                        ))
+                                        .font(font_ui(11.8))
+                                        .color(p.warn),
+                                    );
+                                }
+                                None => {
+                                    prompt.save_secret = false;
+                                    ui.label(
+                                        RichText::new("正在后台检查系统凭据库可用性…")
+                                            .font(font_ui(11.6))
+                                            .color(p.text_faint),
+                                    );
+                                }
                             }
                             if let Some(err) = &prompt.error {
                                 ui.add_space(4.0);
@@ -947,7 +1447,7 @@ impl TermPierApp {
                                     cancel = true;
                                 }
                                 ui.label(
-                                    RichText::new("B02：只支持口令认证；不保存口令。")
+                                    RichText::new("仅本次默认；凭据不写配置/日志/历史。")
                                         .font(font_ui(11.4))
                                         .color(p.text_faint),
                                 );
@@ -960,10 +1460,132 @@ impl TermPierApp {
                             }
                         });
                 });
+            if prompt.method != previous_method {
+                prompt.password.zeroize();
+                prompt.error = None;
+                prompt.saved_reference = None;
+                prompt.save_secret = false;
+                prompt.loading = false;
+            }
             if submit {
-                self.real_ssh_submit_auth(ctx, prompt);
+                if prompt.method == AuthMethod::PublicKey
+                    && prompt.identity_file.trim().is_empty()
+                {
+                    prompt.error = Some("请输入私钥文件路径。".to_string());
+                    self.real_ssh.auth_prompt = Some(prompt);
+                } else {
+                    self.real_ssh_submit_auth(ctx, prompt, None);
+                }
             } else if !cancel {
                 self.real_ssh.auth_prompt = Some(prompt);
+            }
+        }
+        if let Some(mut prompt) = self.real_ssh.ki_prompt.take() {
+            let mut submit = false;
+            let mut cancel = false;
+            egui::Area::new(Id::new("tp_ssh_ki_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(500.0);
+                            ui.label(
+                                RichText::new("键盘交互认证")
+                                    .font(font_bold(20.0))
+                                    .color(p.text),
+                            );
+                            if !prompt.name.is_empty() {
+                                ui.label(
+                                    RichText::new(&prompt.name)
+                                        .font(font_ui(13.0))
+                                        .color(p.accent_text),
+                                );
+                            }
+                            if !prompt.instructions.is_empty() {
+                                ui.label(
+                                    RichText::new(&prompt.instructions)
+                                        .font(font_ui(12.2))
+                                        .color(p.text_muted),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            for index in 0..prompt.prompts.len() {
+                                let (text, echo) = &prompt.prompts[index];
+                                ui.label(
+                                    RichText::new(text)
+                                        .font(font_ui(12.2))
+                                        .color(p.text_muted),
+                                );
+                                let answer = egui::TextEdit::singleline(&mut prompt.answers[index]);
+                                let answer = if *echo { answer } else { answer.password(true) };
+                                let resp = ui.add(answer.desired_width(f32::INFINITY));
+                                if prompt.focus_first && index == 0 {
+                                    resp.request_focus();
+                                    prompt.focus_first = false;
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("本轮回复只保存在内存并立即清零；不会写入系统凭据库、配置、日志或历史。取消后本次登录终止。")
+                                    .font(font_ui(11.6))
+                                    .color(p.text_faint),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("发送本轮回复").color(ink_on_accent(p)),
+                                        )
+                                        .fill(p.accent),
+                                    )
+                                    .clicked()
+                                {
+                                    submit = true;
+                                }
+                                if ui.button("取消登录").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !self.ime_composing
+                                && !self.ime_commit_this_frame
+                            {
+                                submit = true;
+                            }
+                        });
+                });
+            if submit {
+                let responses: Vec<zeroize::Zeroizing<String>> = prompt
+                    .answers
+                    .iter_mut()
+                    .map(|answer| zeroize::Zeroizing::new(std::mem::take(answer)))
+                    .collect();
+                if let Some(worker) = self.real_ssh.worker.as_ref() {
+                    let _ = worker.send(SshCommand::KeyboardInteractiveRespond {
+                        host_id: prompt.host_id.clone(),
+                        generation: prompt.generation,
+                        prompt_id: prompt.prompt_id,
+                        responses: Some(responses),
+                    });
+                }
+            } else if cancel {
+                if let Some(worker) = self.real_ssh.worker.as_ref() {
+                    let _ = worker.send(SshCommand::KeyboardInteractiveRespond {
+                        host_id: prompt.host_id.clone(),
+                        generation: prompt.generation,
+                        prompt_id: prompt.prompt_id,
+                        responses: None,
+                    });
+                }
+                self.set_notice(NoticeKind::Info, "已取消键盘交互认证。".to_string());
+            } else {
+                self.real_ssh.ki_prompt = Some(prompt);
             }
         }
         if let Some(prompt) = self.real_ssh.hostkey_prompt.take() {

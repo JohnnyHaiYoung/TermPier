@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 const SETTINGS_KEY: &str = "app_settings";
 const DEMO_SEEDED_KEY: &str = "demo_seeded";
@@ -218,8 +218,17 @@ CREATE TABLE IF NOT EXISTS known_hosts (
 );
 ";
 
+const MIGRATION_V3: &str = "
+ALTER TABLE ssh_hosts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password';
+ALTER TABLE ssh_hosts ADD COLUMN identity_file TEXT;
+ALTER TABLE ssh_hosts ADD COLUMN credential_ref TEXT;
+ALTER TABLE ssh_hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ssh_hosts ADD COLUMN last_used_at INTEGER;
+ALTER TABLE ssh_hosts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+";
+
 /// Ordered migrations. Version N is applied when PRAGMA user_version < N.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
 
 /// Computes the isolated directory for a run profile below a base data root.
 pub fn profile_dir(base_root: &Path, profile: Profile) -> PathBuf {
@@ -317,7 +326,7 @@ impl Store {
         }
 
         let mut stmt = tx.prepare(
-            "SELECT id, name, address, port, username, env, group_id FROM ssh_hosts ORDER BY rowid",
+            "SELECT id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags FROM ssh_hosts ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -328,14 +337,35 @@ impl Store {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, Option<i64>>(11)?,
+                row.get::<_, String>(12)?,
             ))
         })?;
         for row in rows {
-            let (id, name, address, port, username, env, group_id) = row?;
+            let (
+                id,
+                name,
+                address,
+                port,
+                username,
+                env,
+                group_id,
+                auth_method,
+                identity_file,
+                credential_ref,
+                favorite,
+                last_used_at,
+                tags,
+            ) = row?;
             let env = EnvTag::from_db_str(&env)
                 .ok_or_else(|| StoreError::Data(format!("未知环境标记：{env}")))?;
             let port =
                 u16::try_from(port).map_err(|_| StoreError::Data(format!("无效端口：{port}")))?;
+            let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
             config.ssh_hosts.push(SshHostConfig {
                 id,
                 name,
@@ -344,6 +374,12 @@ impl Store {
                 username,
                 env,
                 group_id,
+                auth_method: AuthMethod::from_db_str(&auth_method).unwrap_or_default(),
+                identity_file,
+                credential_ref,
+                favorite: favorite != 0,
+                last_used_at: last_used_at.and_then(|v| u64::try_from(v).ok()),
+                tags,
             });
         }
 
@@ -423,8 +459,9 @@ impl Store {
             }
         }
         for h in &config.ssh_hosts {
+            let tags_json = serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".to_string());
             tx.execute(
-                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     h.id,
                     h.name,
@@ -432,7 +469,13 @@ impl Store {
                     h.port as i64,
                     h.username,
                     h.env.as_db_str(),
-                    h.group_id
+                    h.group_id,
+                    h.auth_method.db_str(),
+                    h.identity_file,
+                    h.credential_ref,
+                    i64::from(h.favorite),
+                    h.last_used_at.and_then(|v| i64::try_from(v).ok()),
+                    tags_json
                 ],
             )?;
         }

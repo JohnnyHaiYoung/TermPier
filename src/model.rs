@@ -127,6 +127,51 @@ pub struct Group {
     pub name: String,
 }
 
+/// Non-sensitive SSH authentication method preference (B03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    PublicKey,
+    Agent,
+    KeyboardInteractive,
+}
+
+impl AuthMethod {
+    pub const ALL: [AuthMethod; 4] = [
+        AuthMethod::Password,
+        AuthMethod::PublicKey,
+        AuthMethod::Agent,
+        AuthMethod::KeyboardInteractive,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "密码",
+            AuthMethod::PublicKey => "公钥文件",
+            AuthMethod::Agent => "系统 SSH Agent",
+            AuthMethod::KeyboardInteractive => "键盘交互（多轮）",
+        }
+    }
+    pub fn db_str(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::PublicKey => "public_key",
+            AuthMethod::Agent => "agent",
+            AuthMethod::KeyboardInteractive => "keyboard_interactive",
+        }
+    }
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "password" => Some(AuthMethod::Password),
+            "public_key" => Some(AuthMethod::PublicKey),
+            "agent" => Some(AuthMethod::Agent),
+            "keyboard_interactive" => Some(AuthMethod::KeyboardInteractive),
+            _ => None,
+        }
+    }
+}
+
 /// A reusable, non-sensitive SSH host configuration.
 /// Credentials (password / key / agent) are deliberately absent in B01.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +183,22 @@ pub struct SshHostConfig {
     pub username: String,
     pub env: EnvTag,
     pub group_id: Option<String>,
+    /// Non-sensitive authentication preference (never contains a secret).
+    #[serde(default)]
+    pub auth_method: AuthMethod,
+    /// Public-key file path/reference only; never the key body.
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    /// Reference into the OS credential store (never the credential itself).
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    /// Unix seconds of the last successful connection, for the local Recents view.
+    #[serde(default)]
+    pub last_used_at: Option<u64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,6 +374,9 @@ pub struct Settings {
     pub terminal_font_size: u16,
     /// Whether dot-files are listed in the file panel.
     pub show_hidden_files: bool,
+    /// SSH keepalive interval in seconds (0 = off). Only sends SSH keepalives;
+    /// it never triggers a new login or authentication loop.
+    pub ssh_keepalive_secs: u32,
 }
 
 impl Default for Settings {
@@ -321,6 +385,7 @@ impl Default for Settings {
             theme: ThemeSetting::System,
             terminal_font_size: 14,
             show_hidden_files: false,
+            ssh_keepalive_secs: 30,
         }
     }
 }
@@ -334,6 +399,7 @@ impl Settings {
         self.terminal_font_size = self
             .terminal_font_size
             .clamp(Self::TERMINAL_FONT_MIN, Self::TERMINAL_FONT_MAX);
+        self.ssh_keepalive_secs = self.ssh_keepalive_secs.min(3600);
         self
     }
 }

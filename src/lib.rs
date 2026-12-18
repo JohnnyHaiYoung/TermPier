@@ -7,7 +7,9 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod credentials;
 pub mod demo;
+pub mod host_tools;
 pub mod layout;
 pub mod menu;
 pub mod model;
