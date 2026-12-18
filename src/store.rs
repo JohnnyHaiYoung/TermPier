@@ -5,14 +5,13 @@
 //! this module. Normal and demo profiles live in separate directories and
 //! separate database files.
 
-use crate::config::{ConfigState, GroupDeleteReport};
+use crate::config::ConfigState;
 use crate::demo::{
     DEMO_GROUP_PROD_ID, DEMO_GROUP_TEST_ID, DEMO_HOST_A_ADDRESS, DEMO_HOST_A_ID, DEMO_HOST_A_NAME,
     DEMO_HOST_A_USER, DEMO_HOST_B_ADDRESS, DEMO_HOST_B_ID, DEMO_HOST_B_NAME, DEMO_HOST_B_USER,
 };
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -220,8 +219,6 @@ pub struct Store {
     conn: Connection,
     profile: Profile,
     path: PathBuf,
-    /// Revision of the configuration snapshot last loaded or saved by this handle.
-    config_rev: Cell<i64>,
 }
 
 impl Store {
@@ -244,7 +241,6 @@ impl Store {
             conn,
             profile,
             path,
-            config_rev: Cell::new(0),
         })
     }
 
@@ -268,8 +264,11 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
-    /// Reads all groups and connection profiles. Demo seeding happens once at
-    /// open time; normal profiles never contain seeded rows.
+    /// Reads all groups and connection profiles into a snapshot that carries
+    /// the exact revision read in the same transaction. This is a pure read:
+    /// it never changes any state on the Store or on previously returned
+    /// snapshots. Demo seeding happens once at open time; normal profiles
+    /// never contain seeded rows.
     pub fn load_config(&self) -> StoreResult<ConfigState> {
         // One read transaction gives a consistent snapshot even while another
         // instance commits a save between our individual SELECT statements.
@@ -366,15 +365,17 @@ impl Store {
         }
 
         let rev = read_config_revision(&tx)?;
-        self.config_rev.set(rev);
+        config.set_revision(rev);
         Ok(config)
     }
 
-    /// Atomically replaces all configuration rows in one transaction.
+    /// Atomically replaces all configuration rows in one transaction using
+    /// the revision carried by the supplied snapshot itself. Returns the new
+    /// snapshot (same data, revision + 1) for the caller to commit in memory.
     /// Groups are inserted without parents first, then linked, so arbitrary
     /// vector order (for example after moves) never violates foreign keys.
-    pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<()> {
-        let expected = self.config_rev.get();
+    pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<ConfigState> {
+        let expected = config.revision();
         // IMMEDIATE takes the write lock before reading the revision, so two
         // instances racing with the same snapshot cannot both succeed.
         let tx = self
@@ -432,45 +433,9 @@ impl Store {
         }
         write_config_revision(&tx, actual + 1)?;
         tx.commit()?;
-        self.config_rev.set(actual + 1);
-        Ok(())
-    }
-
-    /// Applies a validated group deletion atomically. Members and child groups
-    /// are re-parented, then the group row itself is removed.
-    pub fn apply_group_delete(
-        &mut self,
-        kind: GroupKind,
-        report: &GroupDeleteReport,
-    ) -> StoreResult<()> {
-        let expected = self.config_rev.get();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actual = read_config_revision(&tx)?;
-        if actual != expected {
-            return Err(StoreError::Conflict { expected, actual });
-        }
-        tx.execute(
-            "UPDATE groups SET parent_id = ?1 WHERE parent_id = ?2",
-            params![report.new_parent_id, report.group_id],
-        )?;
-        if kind == GroupKind::Ssh {
-            tx.execute(
-                "UPDATE ssh_hosts SET group_id = ?1 WHERE group_id = ?2",
-                params![report.new_parent_id, report.group_id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE db_configs SET group_id = ?1 WHERE group_id = ?2",
-                params![report.new_parent_id, report.group_id],
-            )?;
-        }
-        tx.execute("DELETE FROM groups WHERE id = ?1", params![report.group_id])?;
-        write_config_revision(&tx, actual + 1)?;
-        tx.commit()?;
-        self.config_rev.set(actual + 1);
-        Ok(())
+        let mut saved = config.clone();
+        saved.set_revision(actual + 1);
+        Ok(saved)
     }
 
     pub fn load_layouts(&self) -> StoreResult<HashMap<String, LayoutPrefs>> {
@@ -886,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_group_delete_is_atomic_and_keeps_members() {
+    fn group_delete_snapshot_save_is_atomic_and_keeps_members() {
         let (_dir, mut store) = normal_store();
         let mut config = ConfigState::default();
         let root = config.add_group(GroupKind::Ssh, "根", None).unwrap();
@@ -906,11 +871,16 @@ mod tests {
                 group_id: Some(mid.id.clone()),
             })
             .unwrap();
-        store.save_config(&config).unwrap();
-        let report = config.delete_group(GroupKind::Ssh, &mid.id).unwrap();
-        store.apply_group_delete(GroupKind::Ssh, &report).unwrap();
+        let saved = store.save_config(&config).unwrap();
+        assert_eq!(saved.revision(), 1);
+        let mut next = saved.clone();
+        let report = next.delete_group(GroupKind::Ssh, &mid.id).unwrap();
+        assert_eq!(report.moved_ssh_hosts, 1);
+        let saved_next = store.save_config(&next).unwrap();
+        assert_eq!(saved_next.revision(), 2);
         let loaded = store.load_config().unwrap();
-        assert_eq!(loaded, config);
+        assert_eq!(loaded, next);
+        assert_eq!(loaded.revision(), saved_next.revision());
         assert_eq!(
             loaded.group(&leaf.id).unwrap().parent_id.as_deref(),
             Some(root.id.as_str())
@@ -919,6 +889,50 @@ mod tests {
             loaded.host(&host.id).unwrap().group_id.as_deref(),
             Some(root.id.as_str())
         );
+    }
+
+    #[test]
+    fn load_config_is_pure_and_old_snapshots_keep_their_own_revision() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("normal").join("termpier.sqlite3");
+        let mut a = Store::open(&path, Profile::Normal).unwrap();
+        let mut b = Store::open(&path, Profile::Normal).unwrap();
+        let old = a.load_config().unwrap();
+        assert_eq!(old.revision(), 0);
+        let mut peer = b.load_config().unwrap();
+        peer.add_group(GroupKind::Database, "peer", None).unwrap();
+        let saved_peer = b.save_config(&peer).unwrap();
+        assert_eq!(saved_peer.revision(), 1);
+        // Reading the newer snapshot through the same handle must not upgrade
+        // the revision carried by the older snapshot.
+        let fresh = a.load_config().unwrap();
+        assert_eq!(fresh.revision(), 1);
+        assert_eq!(old.revision(), 0);
+        let mut stale = old.clone();
+        stale.add_group(GroupKind::Ssh, "stale", None).unwrap();
+        assert_eq!(stale.revision(), 0);
+        assert!(matches!(
+            a.save_config(&stale),
+            Err(StoreError::Conflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        let current = Store::open(&path, Profile::Normal)
+            .unwrap()
+            .load_config()
+            .unwrap();
+        assert_eq!(current.revision(), 1);
+        assert!(current.groups.iter().any(|g| g.name == "peer"));
+        assert!(!current.groups.iter().any(|g| g.name == "stale"));
+        // The explicitly carried revision is what succeeds after a fresh load.
+        let mut next = fresh;
+        next.add_group(GroupKind::Ssh, "next", None).unwrap();
+        let saved_next = a.save_config(&next).unwrap();
+        assert_eq!(saved_next.revision(), 2);
+        // Old snapshots remain old after further reads and writes.
+        assert_eq!(old.revision(), 0);
+        assert_eq!(saved_peer.revision(), 1);
     }
 
     #[test]

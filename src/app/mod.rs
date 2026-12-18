@@ -5,6 +5,8 @@ mod database;
 mod dialogs;
 mod files;
 mod overlays;
+#[cfg(test)]
+mod r2_tests;
 #[cfg(debug_assertions)]
 mod selftest;
 mod settings_ui;
@@ -76,6 +78,9 @@ pub(super) enum SystemTab {
 pub struct TermPierApp {
     brand_mark: egui::TextureHandle,
     pub(super) config: ConfigState,
+    /// True when a conflict was detected but reading the fresh committed snapshot failed.
+    /// While set, no configuration write is allowed until a refresh succeeds.
+    config_requires_refresh: bool,
     pub(super) store: Store,
     pub(super) profile: Profile,
     pub(super) demo: bool,
@@ -268,6 +273,7 @@ impl TermPierApp {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
             config,
+            config_requires_refresh: false,
             store,
             profile: run.profile,
             demo: run.demo,
@@ -987,34 +993,63 @@ impl TermPierApp {
         self.apply_config_checked(None, mutate)
     }
 
-    /// Applies a configuration mutation with optimistic concurrency.
+    /// Reads the latest committed snapshot and makes it the application's
+    /// committed state (data **and** revision together). On failure leaves
+    /// `self.config` untouched but blocks further writes until a later refresh
+    /// succeeds, so old data can never be paired with a newer revision.
+    fn refresh_committed_config(&mut self) -> Result<ConfigState, String> {
+        match self.store.load_config() {
+            Ok(fresh) => {
+                self.config = fresh.clone();
+                self.config_requires_refresh = false;
+                Ok(fresh)
+            }
+            Err(e) => {
+                self.config_requires_refresh = true;
+                Err(format!("读取最新配置失败：{e}"))
+            }
+        }
+    }
+
+    /// Applies a configuration mutation using explicit snapshot revisions.
     ///
     /// `original` is the object snapshot captured when an edit/move dialog was
     /// opened. It is checked before any write and again after a revision
     /// conflict. If the object changed (or disappeared) in the meantime, the
-    /// save is refused even when the local draft is unchanged: the old form
-    /// must never roll back a newer value. The draft stays in the dialog while
-    /// the in-memory view is refreshed to the latest persisted state.
+    /// save is refused even when the local draft is unchanged.
     ///
-    /// For new-object operations (`original == None`) or edits whose target is
-    /// unchanged, unrelated concurrent changes are rebased and merged; the
-    /// object-ID overlap check still rejects ambiguous new-object conflicts.
+    /// Every conflict reload is committed into `self.config` immediately
+    /// (data plus the revision read in the same transaction). A failed refresh
+    /// sets `config_requires_refresh` and blocks all writes until a later
+    /// refresh succeeds. Unrelated concurrent additions are rebased and merged;
+    /// target/ID overlap and retry exhaustion are rejected after the refresh.
     pub(super) fn apply_config_checked<R>(
         &mut self,
         original: Option<&ConfigTarget>,
         mut mutate: impl FnMut(&mut ConfigState) -> Result<R, crate::config::ConfigError>,
     ) -> Result<R, String> {
         const MAX_ATTEMPTS: usize = 6;
+        if self.config_requires_refresh {
+            if let Err(e) = self.refresh_committed_config() {
+                let msg = format!(
+                    "配置状态尚未与存储同步，已暂停保存：{e}。请解除占用后重试，刷新成功后才能继续保存。"
+                );
+                self.set_notice(NoticeKind::Warn, msg.clone());
+                return Err(msg);
+            }
+        }
         let mut base = self.config.clone();
         let mut conflict_retries = 0usize;
         for attempt in 0..MAX_ATTEMPTS {
             if let Some(original) = original {
                 if !original.still_matches(&base) {
-                    let fresh = match self.store.load_config() {
-                        Ok(fresh) => fresh,
-                        Err(e) => return Err(format!("读取最新配置失败：{e}")),
-                    };
-                    self.config = fresh;
+                    if let Err(e) = self.refresh_committed_config() {
+                        let msg = format!(
+                            "目标配置可能已被另一个实例修改，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                        );
+                        self.set_notice(NoticeKind::Warn, msg.clone());
+                        return Err(msg);
+                    }
                     return Err(self.announce_stale_target());
                 }
             }
@@ -1023,16 +1058,19 @@ impl TermPierApp {
                 Ok(value) => value,
                 Err(err) => {
                     if attempt > 0 {
-                        // Another instance changed the data underneath us. Show the
-                        // persisted state while leaving the dialog's draft untouched.
+                        // Previous conflict reloads already synced self.config
+                        // to base; keep that committed state on a validation error.
                         self.config = base;
+                        self.config_requires_refresh = false;
                     }
                     return Err(err.to_string());
                 }
             };
             match self.store.save_config(&next) {
-                Ok(()) => {
-                    self.config = next;
+                Ok(saved) => {
+                    // save_config returns the committed snapshot with revision + 1.
+                    self.config = saved;
+                    self.config_requires_refresh = false;
                     if conflict_retries > 0 {
                         self.set_notice(
                             NoticeKind::Success,
@@ -1043,31 +1081,47 @@ impl TermPierApp {
                 }
                 Err(StoreError::Conflict { .. }) => {
                     conflict_retries += 1;
-                    let fresh = match self.store.load_config() {
+                    let fresh = match self.refresh_committed_config() {
                         Ok(fresh) => fresh,
-                        Err(e) => return Err(format!("读取最新配置失败：{e}")),
+                        Err(e) => {
+                            let msg = format!(
+                                "配置已被另一个实例修改，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                            );
+                            self.set_notice(NoticeKind::Warn, msg.clone());
+                            return Err(msg);
+                        }
                     };
+                    // self.config is now a fresh committed snapshot (data + exact
+                    // revision). A later failed write will not revert this sync.
                     if let Some(original) = original {
                         if !original.still_matches(&fresh) {
-                            self.config = fresh;
                             return Err(self.announce_stale_target());
                         }
                     } else {
                         let mine = config_changes(&base, &next);
                         let theirs = config_changes(&base, &fresh);
-                        if mine.overlaps(&theirs) || attempt + 1 == MAX_ATTEMPTS {
-                            self.config = fresh;
+                        if mine.overlaps(&theirs) {
                             let msg = "配置已被另一个实例修改，本次未覆盖对方更改。请核对最新内容后重新提交。".to_string();
                             self.set_notice(NoticeKind::Warn, msg.clone());
                             return Err(msg);
                         }
+                    }
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        let msg = "配置保存冲突重试次数已达上限，本次未写入；界面已刷新为最新配置，请核对后重新提交。".to_string();
+                        self.set_notice(NoticeKind::Warn, msg.clone());
+                        return Err(msg);
                     }
                     base = fresh;
                 }
                 Err(err) => return Err(err.to_string()),
             }
         }
-        Err("配置保存冲突多次重试仍未成功，请稍后重试。".to_string())
+        if let Err(e) = self.refresh_committed_config() {
+            return Err(format!(
+                "配置保存冲突重试仍未成功，且{e}。已暂停配置保存，请重试刷新。"
+            ));
+        }
+        Err("配置保存冲突重试次数已达上限，本次未写入；请核对最新内容后重新提交。".to_string())
     }
 
     fn announce_stale_target(&mut self) -> String {
@@ -1081,6 +1135,10 @@ impl TermPierApp {
     /// the captured scope. Unrelated concurrent changes can be rebased; any
     /// change to the confirmed scope returns `Stale` without writing, and
     /// the caller rebuilds the dialog from the refreshed configuration.
+    ///
+    /// Conflict reloads are committed into `self.config` immediately. A
+    /// failed reload blocks writes until a successful refresh; a busy write
+    /// after a successful reload leaves the fresh snapshot in place.
     pub(super) fn delete_group_confirmed(
         &mut self,
         expected: &GroupDeleteScope,
@@ -1088,16 +1146,26 @@ impl TermPierApp {
         const MAX_ATTEMPTS: usize = 6;
         let kind = expected.kind;
         let id = expected.group.id.clone();
+        if self.config_requires_refresh {
+            if let Err(e) = self.refresh_committed_config() {
+                return DeleteConfirmOutcome::Rejected(format!(
+                    "配置状态尚未与存储同步，已暂停保存：{e}。请解除占用后重试，刷新成功后才能继续保存。"
+                ));
+            }
+        }
         let mut base = self.config.clone();
         for attempt in 0..MAX_ATTEMPTS {
             if base.delete_group_scope(kind, &id).as_ref() != Some(expected) {
-                match self.store.load_config() {
-                    Ok(fresh) => self.config = fresh,
+                return match self.refresh_committed_config() {
+                    Ok(_) => DeleteConfirmOutcome::Stale,
                     Err(e) => {
-                        return DeleteConfirmOutcome::Rejected(format!("读取最新配置失败：{e}"))
+                        let msg = format!(
+                            "目标配置可能已被另一个实例修改，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                        );
+                        self.set_notice(NoticeKind::Warn, msg.clone());
+                        DeleteConfirmOutcome::Rejected(msg)
                     }
-                }
-                return DeleteConfirmOutcome::Stale;
+                };
             }
             let mut next = base.clone();
             let report = match next.delete_group(kind, &id) {
@@ -1105,24 +1173,37 @@ impl TermPierApp {
                 Err(err) => {
                     if attempt > 0 {
                         self.config = base;
+                        self.config_requires_refresh = false;
                     }
                     return DeleteConfirmOutcome::Rejected(err.to_string());
                 }
             };
             match self.store.save_config(&next) {
-                Ok(()) => {
-                    self.config = next;
+                Ok(saved) => {
+                    self.config = saved;
+                    self.config_requires_refresh = false;
                     return DeleteConfirmOutcome::Deleted(report);
                 }
                 Err(StoreError::Conflict { .. }) => {
-                    let fresh = match self.store.load_config() {
+                    let fresh = match self.refresh_committed_config() {
                         Ok(fresh) => fresh,
                         Err(e) => {
-                            return DeleteConfirmOutcome::Rejected(format!("读取最新配置失败：{e}"))
+                            let msg = format!(
+                                "配置已被另一个实例修改，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                            );
+                            self.set_notice(NoticeKind::Warn, msg.clone());
+                            return DeleteConfirmOutcome::Rejected(msg);
                         }
                     };
                     if fresh.delete_group_scope(kind, &id).as_ref() != Some(expected) {
-                        self.config = fresh;
+                        return DeleteConfirmOutcome::Stale;
+                    }
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        self.set_notice(
+                            NoticeKind::Warn,
+                            "删除确认重试次数已达上限，本次未删除；界面已刷新为最新配置，请重新核对后确认。"
+                                .to_string(),
+                        );
                         return DeleteConfirmOutcome::Stale;
                     }
                     base = fresh;
@@ -1130,8 +1211,10 @@ impl TermPierApp {
                 Err(err) => return DeleteConfirmOutcome::Rejected(err.to_string()),
             }
         }
-        if let Ok(fresh) = self.store.load_config() {
-            self.config = fresh;
+        if let Err(e) = self.refresh_committed_config() {
+            return DeleteConfirmOutcome::Rejected(format!(
+                "删除确认重试仍未成功，且{e}。已暂停配置保存，请重试刷新。"
+            ));
         }
         DeleteConfirmOutcome::Stale
     }

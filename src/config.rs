@@ -64,12 +64,39 @@ pub struct GroupDeleteReport {
     pub moved_db_configs: usize,
 }
 
-/// All persistent configuration in one pure value.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// All persistent configuration in one value: the exact data plus the
+/// persisted revision it was loaded from (or last saved at).
+///
+/// The revision travels with the data; it is deliberately not part of
+/// equality because it is bookkeeping, not configuration content. A snapshot
+/// is never given a newer revision just because some other read happened.
+#[derive(Debug, Clone, Default)]
 pub struct ConfigState {
     pub groups: Vec<Group>,
     pub ssh_hosts: Vec<SshHostConfig>,
     pub db_configs: Vec<DbConfig>,
+    /// Revision this snapshot is based on. 0 for a fresh/default state.
+    snapshot_rev: i64,
+}
+
+impl PartialEq for ConfigState {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.ssh_hosts == other.ssh_hosts
+            && self.db_configs == other.db_configs
+    }
+}
+
+impl ConfigState {
+    /// Revision of this configuration snapshot. Pass this snapshot to
+    /// `Store::save_config` to make the compare-and-set explicit.
+    pub fn revision(&self) -> i64 {
+        self.snapshot_rev
+    }
+
+    pub(crate) fn set_revision(&mut self, revision: i64) {
+        self.snapshot_rev = revision;
+    }
 }
 
 fn clean(raw: &str) -> String {

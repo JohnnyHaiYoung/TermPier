@@ -192,6 +192,62 @@ impl Ui {
     }
 }
 
+fn ctrl_command() -> Mods {
+    Mods {
+        ctrl: true,
+        command: true,
+        ..Mods::default()
+    }
+}
+
+fn second_instance(u: &Ui) -> Ui {
+    let mut other = Ui::new(false);
+    other.run = u.run.clone();
+    other.restart();
+    other
+}
+
+fn replace_text(u: &mut Ui, text: &str) {
+    u.key(Key::A, ctrl_command());
+    u.text(text);
+}
+
+fn shared_read_hosts(u: &Ui) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(&u.run.db_path).unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    db.execute_batch("BEGIN DEFERRED;").unwrap();
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM ssh_hosts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "fixture must have one peer host; journal={mode}");
+    db
+}
+
+fn expect_busy_write_and_release_reader(u: &mut Ui, action: &str, reader: rusqlite::Connection) {
+    let started = std::time::Instant::now();
+    u.left(action);
+    let busy = u.has("database is locked") || u.has("database is busy");
+    println!(
+        "action={action} elapsed_ms={} busy={} dialog_open={}",
+        started.elapsed().as_millis(),
+        busy,
+        u.visible("取消")
+    );
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    assert!(
+        busy && u.visible("取消"),
+        "the fixture must observe a failed save and keep the dialog open"
+    );
+    assert_eq!(
+        u.db().load_config().unwrap().ssh_hosts.len(),
+        1,
+        "the peer host must still exist after the failed save"
+    );
+}
+
 fn ctrl_shift() -> Mods {
     Mods {
         ctrl: true,
@@ -549,6 +605,94 @@ fn r01b_parent_rename_invalidates_child_delete_confirmation() {
         Some(parent_id.as_str())
     );
     u.left("取消");
+}
+
+#[test]
+fn r01c_edit_retry_after_conflict_and_busy_preserves_peer_host() {
+    let mut a = Ui::new(false);
+    a.create_group("QA-old");
+    let mut b = second_instance(&a);
+    a.right(a.find("QA-old"));
+    a.left("重命名分组…");
+    replace_text(&mut a, "QA-updated");
+    b.add_host("QA-host", "qa.invalid");
+    let reader = shared_read_hosts(&a);
+    expect_busy_write_and_release_reader(&mut a, "保存名称", reader);
+    // Retry the same dialog after the lock is gone: the conflict-reloaded
+    // snapshot must include B's host and the rename must be applied on top.
+    a.left("保存名称");
+    a.restart();
+    let c = a.db().load_config().unwrap();
+    println!(
+        "after edit retry: group={} host_count={}",
+        c.groups[0].name,
+        c.ssh_hosts.len()
+    );
+    assert_eq!(c.ssh_hosts.len(), 1, "retry lost the peer host");
+    assert_eq!(c.groups[0].name, "QA-updated");
+}
+
+#[test]
+fn r01c_delete_retry_after_conflict_and_busy_preserves_peer_host() {
+    let mut a = Ui::new(false);
+    a.create_group("QA-delete");
+    let mut b = second_instance(&a);
+    let gp = a
+        .labels
+        .iter()
+        .find(|(text, p)| text == "QA-delete" && p.x < 320.)
+        .unwrap()
+        .1;
+    a.right(gp);
+    a.left("删除分组…");
+    b.add_host("QA-host", "qa.invalid");
+    let reader = shared_read_hosts(&a);
+    expect_busy_write_and_release_reader(&mut a, "删除分组", reader);
+    a.left("删除分组");
+    a.restart();
+    let c = a.db().load_config().unwrap();
+    println!(
+        "after delete retry: groups={} host_count={}",
+        c.groups.len(),
+        c.ssh_hosts.len()
+    );
+    assert_eq!(
+        c.ssh_hosts.len(),
+        1,
+        "delete retry lost the unrelated peer host"
+    );
+    assert!(c.groups.is_empty());
+}
+
+#[test]
+fn r01c_cancel_after_busy_then_save_on_another_page_preserves_peer_host() {
+    let mut a = Ui::new(false);
+    a.create_group("QA-old");
+    let mut b = second_instance(&a);
+    a.right(a.find("QA-old"));
+    a.left("重命名分组…");
+    replace_text(&mut a, "QA-aborted");
+    b.add_host("QA-host", "qa.invalid");
+    let reader = shared_read_hosts(&a);
+    expect_busy_write_and_release_reader(&mut a, "保存名称", reader);
+    a.left("取消");
+    // The cancelled dialog must not leave the app on an old snapshot/revision pair.
+    a.left("数据库");
+    a.create_group("QA-other");
+    a.restart();
+    let c = a.db().load_config().unwrap();
+    println!(
+        "after cancel + DB page save: groups={:?} host_count={}",
+        c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+        c.ssh_hosts.len()
+    );
+    assert!(c.groups.iter().any(|g| g.name == "QA-old"));
+    assert!(c.groups.iter().any(|g| g.name == "QA-other"));
+    assert_eq!(
+        c.ssh_hosts.len(),
+        1,
+        "a save after cancel used an old snapshot with a new revision"
+    );
 }
 
 #[test]
