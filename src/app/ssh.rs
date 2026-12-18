@@ -9,8 +9,8 @@ use crate::menu::MenuTarget;
 use crate::model::*;
 use crate::theme::*;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, Ui, UiBuilder, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, Id, Layout, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, Ui, UiBuilder, Vec2,
 };
 
 impl TermPierApp {
@@ -210,29 +210,6 @@ impl TermPierApp {
                 self.persist_layout(host_id);
                 self.divider_drag = None;
             }
-        }
-
-        // Adaptive hints so hidden-by-width panels remain discoverable.
-        let hints: Vec<(Align2, Pos2, &str)> = {
-            let mut v = Vec::new();
-            if plan.left_adaptive_hidden && self.open_drawer != Some(Side::Left) {
-                v.push((
-                    Align2::LEFT_BOTTOM,
-                    Pos2::new(area.left() + 14.0, area.bottom() - 12.0),
-                    "窗口较窄：「文件」已收为抽屉 · 点击顶部「文件」打开",
-                ));
-            }
-            if plan.right_adaptive_hidden && self.open_drawer != Some(Side::Right) {
-                v.push((
-                    Align2::RIGHT_BOTTOM,
-                    Pos2::new(area.right() - 14.0, area.bottom() - 12.0),
-                    "窗口较窄：「系统」已收为抽屉 · 点击顶部「系统」打开",
-                ));
-            }
-            v
-        };
-        for (anchor, pos, text) in hints {
-            ui.painter().text(pos, anchor, text, font_ui(11.0), p.warn);
         }
     }
 

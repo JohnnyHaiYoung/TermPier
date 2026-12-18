@@ -68,18 +68,9 @@ impl TermPierApp {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
             ui.add_space(10.0);
 
-            // Brand mark.
-            let (mark_rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
-            ui.painter()
-                .rect_filled(mark_rect, CornerRadius::same(8), p.accent);
-            ui.painter().text(
-                mark_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "T",
-                font_bold(16.0),
-                ink_on_accent(p),
-            );
-            ui.add_space(1.0);
+            // The adjacent wordmark provides the accessible name.
+            let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            egui::Image::new(&self.brand_mark).paint_at(ui, mark_rect);
             ui.label(
                 RichText::new("TermPier")
                     .font(font_bold(15.5))
@@ -119,11 +110,7 @@ impl TermPierApp {
                     } else {
                         Color32::TRANSPARENT
                     })
-                    .stroke(if selected {
-                        Stroke::new(1.0, p.accent)
-                    } else {
-                        Stroke::NONE
-                    })
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(70.0, 30.0)),
                 );
@@ -265,15 +252,28 @@ impl TermPierApp {
                     if focus.clicked() {
                         self.toggle_focus(&active_host_id);
                     }
-                    let right_active = (!focus_active && prefs.right_visible) || drawer_right;
-                    let system = toggle_chip(ui, p, "系统", right_active, true)
-                        .on_hover_text("系统面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位");
+                    let plan = crate::layout::compute_layout(
+                        full_width,
+                        prefs,
+                        focus_active,
+                        self.terminal_min_width,
+                    );
+                    let system =
+                        toggle_chip(ui, p, "系统", plan.right_inline || drawer_right, true)
+                            .on_hover_text(if plan.right_adaptive_hidden {
+                                "窗口较窄，点击可打开或收起系统抽屉"
+                            } else {
+                                "系统面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
+                            });
                     if system.clicked() {
                         self.on_sidebar_button(Side::Right, ui.ctx());
                     }
-                    let left_active = (!focus_active && prefs.left_visible) || drawer_left;
-                    let files = toggle_chip(ui, p, "文件", left_active, true)
-                        .on_hover_text("文件面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位");
+                    let files = toggle_chip(ui, p, "文件", plan.left_inline || drawer_left, true)
+                        .on_hover_text(if plan.left_adaptive_hidden {
+                            "窗口较窄，点击可打开或收起文件抽屉"
+                        } else {
+                            "文件面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
+                        });
                     if files.clicked() {
                         self.on_sidebar_button(Side::Left, ui.ctx());
                     }

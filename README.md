@@ -1,4 +1,4 @@
-# TermPier（栈港）
+# <img src="assets/termpier.png" width="36" height="36" align="absmiddle" alt=""> TermPier（栈港）
 
 按服务器组织终端、文件和数据库的桌面工作台。本仓库当前交付 **B01 · 桌面与工作区**：可运行的 Rust 原生桌面应用框架（eframe / egui 0.31）、分组与连接配置、显式演示工作区、布局与设置持久化，以及状态隔离测试。
 

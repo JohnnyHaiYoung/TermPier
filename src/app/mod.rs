@@ -33,7 +33,16 @@ use eframe::CreationContext;
 use egui::{Context, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+
+// The viewport and the toolbar share the same embedded, straight-alpha PNG.
+static APP_ICON: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| {
+    Arc::new(
+        eframe::icon_data::from_png_bytes(include_bytes!("../../assets/termpier.png"))
+            .expect("invalid embedded TermPier icon"),
+    )
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeKind {
@@ -65,6 +74,7 @@ pub(super) enum SystemTab {
 }
 
 pub struct TermPierApp {
+    brand_mark: egui::TextureHandle,
     pub(super) config: ConfigState,
     pub(super) store: Store,
     pub(super) profile: Profile,
@@ -146,6 +156,7 @@ pub fn run() -> eframe::Result<()> {
         run_config.profile_dir.display()
     );
     let viewport = egui::ViewportBuilder::default()
+        .with_icon(Arc::clone(&APP_ICON))
         .with_inner_size([initial_width, initial_height])
         .with_min_inner_size([720.0, 440.0])
         .with_title("TermPier（栈港）");
@@ -248,6 +259,14 @@ impl TermPierApp {
         let terminal_min_width = layout::terminal_min_width(measured_char_width, 44.0);
         let pending_focus_terminal = active_host.is_some();
         let app = Self {
+            brand_mark: cc.egui_ctx.load_texture(
+                "TermPier",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [APP_ICON.width as usize, APP_ICON.height as usize],
+                    &APP_ICON.rgba,
+                ),
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            ),
             config,
             store,
             profile: run.profile,

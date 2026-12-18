@@ -103,52 +103,54 @@ impl TermPierApp {
         });
         ui.add_space(4.0);
         // Action row (upload/new are intentionally deferred to B04 and live in menus as disabled).
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            let parent = demo::parent_path(&dir);
-            if tiny_button(ui, p, "上级", parent.is_some()).clicked() {
-                if let Some(parent) = parent {
-                    if let Some(ws) = self.runtime.workspace_mut(host_id) {
-                        ws.file_dir = parent;
-                        ws.selected_file = None;
-                        ws.file_scroll_y = 0.0;
+        Frame::new()
+            .inner_margin(Margin::symmetric(12, 0))
+            .show(ui, |ui| {
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let parent = demo::parent_path(&dir);
+                    if tiny_button(ui, p, "上级", parent.is_some()).clicked() {
+                        if let Some(parent) = parent {
+                            if let Some(ws) = self.runtime.workspace_mut(host_id) {
+                                ws.file_dir = parent;
+                                ws.selected_file = None;
+                                ws.file_scroll_y = 0.0;
+                            }
+                        }
                     }
-                }
-            }
-            if tiny_button(ui, p, "刷新", true)
-                .on_hover_text("刷新演示列表（不访问网络）")
-                .clicked()
-            {
-                self.set_notice(
-                    super::NoticeKind::Info,
-                    "演示文件列表已刷新（模拟数据，不访问网络）。",
-                );
-            }
-            let hide_label = if show_hidden {
-                "隐藏点文件"
-            } else {
-                "显示隐藏文件"
-            };
-            if tiny_button(ui, p, hide_label, true)
-                .on_hover_text("在设置中也可修改；仅影响演示文件列表，不修改远端文件")
-                .clicked()
-            {
-                self.settings.show_hidden_files = !self.settings.show_hidden_files;
-                self.save_settings();
-            }
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                let copy = tiny_button(ui, p, "复制路径", true)
-                    .on_hover_text("复制当前演示目录路径（不访问文件）");
-                if copy.clicked() {
-                    ui.ctx().copy_text(dir.clone());
-                    self.set_notice(
-                        super::NoticeKind::Success,
-                        format!("已复制演示路径：{dir}（未访问远端文件）。"),
-                    );
-                }
+                    if tiny_button(ui, p, "刷新", true)
+                        .on_hover_text("刷新演示列表（不访问网络）")
+                        .clicked()
+                    {
+                        self.set_notice(
+                            super::NoticeKind::Info,
+                            "演示文件列表已刷新（模拟数据，不访问网络）。",
+                        );
+                    }
+                    let hide_label = if show_hidden {
+                        "隐藏点文件"
+                    } else {
+                        "显示隐藏文件"
+                    };
+                    if tiny_button(ui, p, hide_label, true)
+                        .on_hover_text("在设置中也可修改；仅影响演示文件列表，不修改远端文件")
+                        .clicked()
+                    {
+                        self.settings.show_hidden_files = !self.settings.show_hidden_files;
+                        self.save_settings();
+                    }
+                    let copy = tiny_button(ui, p, "复制路径", true)
+                        .on_hover_text("复制当前演示目录路径（不访问文件）");
+                    if copy.clicked() {
+                        ui.ctx().copy_text(dir.clone());
+                        self.set_notice(
+                            super::NoticeKind::Success,
+                            format!("已复制演示路径：{dir}（未访问远端文件）。"),
+                        );
+                    }
+                });
             });
-        });
         ui.add_space(5.0);
         let header_bottom = ui.cursor().top();
         ui.painter()
@@ -254,28 +256,30 @@ impl TermPierApp {
             );
         }
 
-        // File / directory glyph tile.
-        let tile = Rect::from_min_size(rect.min + Vec2::new(10.0, 5.0), Vec2::new(20.0, 18.0));
+        // The silhouettes distinguish files from directories without relying on color.
+        let origin = egui::pos2(rect.left() + 12.0, rect.center().y - 8.0);
+        let at = |x, y| origin + Vec2::new(x, y);
         if entry.is_dir {
             ui.painter()
-                .rect_filled(tile, CornerRadius::same(4), p.accent_soft);
-            ui.painter().text(
-                tile.center(),
-                Align2::CENTER_CENTER,
-                "D",
-                font_mono(9.5),
-                p.accent_text,
-            );
-        } else {
+                .rect_filled(Rect::from_min_max(at(0., 2.), at(7., 7.)), 1.5, p.accent);
             ui.painter()
-                .rect_filled(tile, CornerRadius::same(4), p.surface2);
-            ui.painter().text(
-                tile.center(),
-                Align2::CENTER_CENTER,
-                "F",
-                font_mono(9.5),
-                p.text_muted,
-            );
+                .rect_filled(Rect::from_min_max(at(0., 4.), at(16., 15.)), 2., p.accent);
+        } else {
+            let pen = Stroke::new(1.2, p.text_muted);
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    at(2.5, 0.5),
+                    at(9.5, 0.5),
+                    at(13.5, 4.5),
+                    at(13.5, 15.5),
+                    at(2.5, 15.5),
+                ],
+                pen,
+            ));
+            ui.painter()
+                .line_segment([at(5.5, 7.5), at(10.5, 7.5)], pen);
+            ui.painter()
+                .line_segment([at(5.5, 10.5), at(9.5, 10.5)], pen);
         }
 
         let more_rect = Rect::from_center_size(

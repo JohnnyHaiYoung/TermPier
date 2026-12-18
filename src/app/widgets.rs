@@ -85,7 +85,7 @@ pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
         egui::Button::new(
             RichText::new(label)
                 .font(font_bold(13.0))
-                .color(Color32::WHITE),
+                .color(ink_on_accent(p)),
         )
         .fill(p.danger)
         .stroke(Stroke::NONE)
@@ -108,18 +108,21 @@ pub fn toggle_chip(ui: &mut Ui, p: &Palette, label: &str, active: bool, enabled:
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if active {
-        Stroke::new(1.0, p.accent)
-    } else {
-        Stroke::new(1.0, Color32::TRANSPARENT)
-    };
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).font(font_ui(12.6)).color(text_color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 28.0)),
+        egui::Button::new(
+            RichText::new(label)
+                .font(if active {
+                    font_bold(12.6)
+                } else {
+                    font_ui(12.6)
+                })
+                .color(text_color),
+        )
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 
@@ -143,20 +146,19 @@ pub fn small_icon_button(ui: &mut Ui, p: &Palette, label: &str, tooltip: &str) -
     .on_hover_text(tooltip)
 }
 
-/// Adds a small rounded chip. Returns the inner label response for optional tooltips.
-pub fn chip(ui: &mut Ui, p: &Palette, text: &str, fg: Color32, bg: Color32) -> Response {
-    let _ = p;
-    Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).font(font_ui(11.0)).color(fg))
-                    .wrap_mode(TextWrapMode::Extend),
-            )
-        })
-        .inner
+/// Size the background to the text, even within a full-height toolbar.
+pub fn chip(ui: &mut Ui, _p: &Palette, text: &str, fg: Color32, bg: Color32) -> Response {
+    let label = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_ui(11.5), fg);
+    let size = label.size() + Vec2::new(14.0, 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    ui.painter()
+        .galley(rect.min + Vec2::new(7.0, 3.0), label, fg);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    response
 }
 
 pub fn demo_badge(ui: &mut Ui, p: &Palette) -> Response {
