@@ -2,6 +2,7 @@
 //! Network ownership stays in crate::ssh worker; this module keeps only
 //! projection state: parsers, statuses, open intents and small login prompts.
 
+use super::real_sftp::SftpUiState;
 use super::widgets::{chip, ink_on_accent};
 use super::*;
 use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
@@ -141,6 +142,7 @@ pub(super) struct RealSshUi {
     pub tag_editor: Option<TagEditorUi>,
     pub import_dialog: Option<ImportUi>,
     pub export_dialog: Option<ExportUi>,
+    pub sftp: HashMap<String, SftpUiState>,
 }
 
 impl Default for RealSshUi {
@@ -164,6 +166,7 @@ impl Default for RealSshUi {
             tag_editor: None,
             import_dialog: None,
             export_dialog: None,
+            sftp: HashMap::new(),
         }
     }
 }
@@ -703,7 +706,7 @@ impl TermPierApp {
         }
     }
 
-    fn next_ssh_request_id(&mut self) -> RequestId {
+    pub(super) fn next_ssh_request_id(&mut self) -> RequestId {
         let id = self.real_ssh.next_request_id.max(1);
         self.real_ssh.next_request_id = id.wrapping_add(1).max(1);
         id
@@ -956,6 +959,7 @@ impl TermPierApp {
                     }
                 }
                 if matches!(status, SshStatus::Connected) {
+                    self.real_sftp_on_connected(&host_id, generation);
                     if let Some(config_host_id) = self
                         .real_ssh
                         .workspaces
@@ -963,6 +967,18 @@ impl TermPierApp {
                         .map(|ws| ws.config_host_id.clone())
                     {
                         self.real_ssh_touch_last_used(&config_host_id);
+                    }
+                } else if matches!(
+                    status,
+                    SshStatus::Interrupted { .. } | SshStatus::Failed { .. } | SshStatus::Closed
+                ) {
+                    if let Some(ws) = self.real_ssh.workspaces.get(&host_id) {
+                        if ws.generation == generation {
+                            self.real_sftp_on_unavailable(
+                                &host_id,
+                                super::real_ssh::status_text(&status),
+                            );
+                        }
                     }
                 }
                 if let Some((kind, text)) = notice {
@@ -1138,6 +1154,7 @@ impl TermPierApp {
                     ws.connecting_request = None;
                 }
                 self.real_ssh.focus = None;
+                self.real_sftp_on_disconnected(&host_id, &reason);
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
             SshEvent::KeyboardInteractivePrompt {
@@ -1222,6 +1239,27 @@ impl TermPierApp {
                     return;
                 }
                 self.set_notice(NoticeKind::Warn, message);
+            }
+            SshEvent::SftpDirectory {
+                host_id,
+                generation,
+                request_id,
+                path,
+                entries,
+                truncated,
+            } => {
+                self.real_sftp_apply_directory(
+                    &host_id, generation, request_id, path, entries, truncated,
+                );
+            }
+            SshEvent::SftpError {
+                host_id,
+                generation,
+                request_id,
+                kind,
+                reason,
+            } => {
+                self.real_sftp_apply_error(&host_id, generation, request_id, kind, reason);
             }
         }
     }
@@ -2170,32 +2208,7 @@ impl TermPierApp {
     // ------------------------------------------------------- real SSH panels
 
     pub(super) fn real_files_panel(&mut self, ui: &mut Ui, p: &Palette, host_id: &str, rect: Rect) {
-        let _ = host_id;
-        ui.painter().rect_filled(rect, 0.0, p.panel);
-        ui.painter().vline(
-            rect.right() - 0.5,
-            rect.y_range(),
-            Stroke::new(1.0, p.border),
-        );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("远程文件")
-                    .font(font_bold(14.0))
-                    .color(p.text),
-            );
-            let _ = chip(ui, p, "B04 接入", p.accent_text, p.accent_soft);
-        });
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("真实 SFTP 文件浏览与传输将在 B04 批次接入。")
-                    .font(font_ui(12.2))
-                    .color(p.text_muted),
-            );
-        });
+        self.real_sftp_files_panel(ui, p, host_id, rect);
     }
 
     pub(super) fn real_system_panel(

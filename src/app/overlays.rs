@@ -376,5 +376,19 @@ fn menu_header(
                 .unwrap_or("演示主机");
             format!("系统信息 · {host}（模拟数据）")
         }
+        MenuTarget::RealFileRow { host_id, name, .. } => {
+            let host = config
+                .host(host_id)
+                .map(|h| h.name.as_str())
+                .unwrap_or("远程工作区");
+            format!("SFTP 条目 · {name} @ {host}（只读）")
+        }
+        MenuTarget::RealFileBlank { host_id } => {
+            let host = config
+                .host(host_id)
+                .map(|h| h.name.as_str())
+                .unwrap_or("远程工作区");
+            format!("SFTP 目录空白区 · {host}（只读）")
+        }
     }
 }

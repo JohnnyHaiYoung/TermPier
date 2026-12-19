@@ -7,6 +7,7 @@ mod files;
 mod overlays;
 #[cfg(test)]
 mod r2_tests;
+mod real_sftp;
 mod real_ssh;
 #[cfg(debug_assertions)]
 mod selftest;
@@ -1005,6 +1006,15 @@ impl TermPierApp {
             }
             MenuAction::ResetLayoutForHost { host_id } => {
                 self.reset_layout_for_host(&host_id);
+            }
+            MenuAction::RealOpenDirectory { host_id, path } => {
+                self.real_sftp_open_directory(&host_id, path);
+            }
+            MenuAction::RealCopyPath { host_id: _, path } => {
+                self.real_sftp_copy_path(ctx, &path);
+            }
+            MenuAction::RealRefreshFiles { host_id } => {
+                self.real_sftp_refresh(&host_id);
             }
         }
     }

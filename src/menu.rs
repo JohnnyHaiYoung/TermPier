@@ -8,6 +8,7 @@ use crate::config::ConfigState;
 use crate::demo;
 use crate::model::*;
 use crate::shortcuts::Platform;
+use crate::ssh::SftpEntryKind;
 use crate::workspace::Runtime;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +33,17 @@ pub enum MenuTarget {
     FileBlank {
         host_id: String,
         dir: String,
+    },
+    /// Real SFTP entry in a real SSH workspace. Target captures the entry kind
+    /// and remote path so the menu builder never needs UI state.
+    RealFileRow {
+        host_id: String,
+        name: String,
+        path: String,
+        kind: SftpEntryKind,
+    },
+    RealFileBlank {
+        host_id: String,
     },
     TerminalTab {
         host_id: String,
@@ -68,6 +80,9 @@ impl OpenMenu {
     pub fn capture(target: MenuTarget, pos: [f32; 2], ctx: &MenuContext<'_>) -> Self {
         let generation = match &target {
             MenuTarget::TerminalTab { host_id, .. } | MenuTarget::TerminalBody { host_id, .. } => {
+                ctx.runtime.generation(host_id)
+            }
+            MenuTarget::RealFileRow { host_id, .. } | MenuTarget::RealFileBlank { host_id } => {
                 ctx.runtime.generation(host_id)
             }
             _ => None,
@@ -168,6 +183,17 @@ pub enum MenuAction {
     CopyFilePath {
         host_id: String,
         path: String,
+    },
+    RealOpenDirectory {
+        host_id: String,
+        path: String,
+    },
+    RealCopyPath {
+        host_id: String,
+        path: String,
+    },
+    RealRefreshFiles {
+        host_id: String,
     },
     RefreshFiles {
         host_id: String,
@@ -314,6 +340,12 @@ pub fn target_exists(target: &MenuTarget, ctx: &MenuContext<'_>) -> bool {
                 && demo::is_dir(host_id, dir)
         }
         MenuTarget::SystemHeader { host_id } => active_demo_host(host_id),
+        MenuTarget::RealFileRow { host_id, path, .. } => {
+            !ctx.demo && ctx.runtime.workspace(host_id).is_some() && path.starts_with('/')
+        }
+        MenuTarget::RealFileBlank { host_id } => {
+            !ctx.demo && ctx.runtime.workspace(host_id).is_some()
+        }
     }
 }
 
@@ -526,6 +558,118 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 ),
                 MenuEntry::disabled("上传文件…（B04 接入）", "真实 SFTP 传输将在 B04 批次接入"),
                 MenuEntry::disabled("粘贴（B04 接入）", "B01 不提供文件剪贴板"),
+            ]);
+        }
+        MenuTarget::RealFileRow {
+            host_id,
+            name,
+            path,
+            kind,
+        } => {
+            let _ = name;
+            match kind {
+                SftpEntryKind::Directory => {
+                    sections.push(vec![
+                        MenuEntry::item(
+                            "打开目录",
+                            MenuAction::RealOpenDirectory {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "复制路径",
+                            MenuAction::RealCopyPath {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                    ]);
+                }
+                SftpEntryKind::Symlink => {
+                    sections.push(vec![
+                        MenuEntry::disabled(
+                            "打开符号链接（04a 不跟随）",
+                            "符号链接在本项只显示，不跟随、不读取链接目标；也不会执行任何写操作",
+                        ),
+                        MenuEntry::item(
+                            "复制路径",
+                            MenuAction::RealCopyPath {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                    ]);
+                }
+                _ => {
+                    sections.push(vec![
+                        MenuEntry::item(
+                            "复制路径",
+                            MenuAction::RealCopyPath {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::disabled(
+                            "打开 / 预览文件（04c 接入）",
+                            "04a 只读目录浏览：不读取、不编辑文件内容，文本查看与冲突处理将在 04c 接入",
+                        ),
+                    ]);
+                }
+            }
+            sections.push(vec![
+                MenuEntry::disabled(
+                    "下载…（04b 接入）",
+                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
+                ),
+                MenuEntry::disabled(
+                    "上传 / 覆盖…（04b 接入）",
+                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
+                ),
+                MenuEntry::disabled(
+                    "重命名 / 移动…（04c 接入）",
+                    "04a 只读：不执行任何写操作；重命名、移动将在 04c 接入",
+                ),
+                MenuEntry::disabled(
+                    "权限 / 删除…（04c 接入）",
+                    "04a 只读：不执行任何写操作；改权限、删除将在 04c 接入",
+                ),
+            ]);
+        }
+        MenuTarget::RealFileBlank { host_id } => {
+            sections.push(vec![
+                MenuEntry::item(
+                    "刷新文件列表",
+                    MenuAction::RealRefreshFiles {
+                        host_id: host_id.clone(),
+                    },
+                ),
+                MenuEntry::item(
+                    if ctx.settings.show_hidden_files {
+                        "不显示隐藏文件"
+                    } else {
+                        "显示隐藏文件"
+                    },
+                    MenuAction::ToggleHiddenFiles,
+                ),
+            ]);
+            sections.push(vec![
+                MenuEntry::disabled(
+                    "新建目录…（04b 接入）",
+                    "04a 只读目录浏览；新建目录、上传与传输队列将在 04b 接入",
+                ),
+                MenuEntry::disabled(
+                    "新建文件…（04b 接入）",
+                    "04a 只读目录浏览；写入文件将在 04b/04c 接入",
+                ),
+                MenuEntry::disabled(
+                    "上传文件…（04b 接入）",
+                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
+                ),
+                MenuEntry::disabled(
+                    "粘贴（04c 接入）",
+                    "04a 只读：不提供文件剪贴板、重命名、移动或删除",
+                ),
             ]);
         }
         MenuTarget::TerminalTab {

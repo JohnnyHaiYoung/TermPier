@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod sftp;
+#[allow(unused_imports)]
+pub use sftp::{SftpFixture, SftpTestFs};
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub user: String,
@@ -25,6 +29,8 @@ pub struct ServerConfig {
     pub keyboard_interactive: bool,
     pub ki_code1: String,
     pub ki_code2: String,
+    pub sftp_supported: bool,
+    pub sftp_fs: Arc<SftpTestFs>,
 }
 
 impl Default for ServerConfig {
@@ -40,6 +46,8 @@ impl Default for ServerConfig {
             keyboard_interactive: false,
             ki_code1: String::new(),
             ki_code2: String::new(),
+            sftp_supported: true,
+            sftp_fs: Arc::new(SftpTestFs::default()),
         }
     }
 }
@@ -57,6 +65,10 @@ pub struct ServerState {
     pub publickey_successes: usize,
     pub keyboard_rounds_served: usize,
     pub keyboard_successes: usize,
+    pub sftp_subsystem_requests: usize,
+    pub sftp_subsystem_rejections: usize,
+    pub sftp_opendirs: usize,
+    pub sftp_readdirs: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     /// Full raw byte history received per tty (never drained).
     pub raw_inputs: HashMap<usize, Vec<u8>>,
@@ -82,6 +94,10 @@ pub struct Snapshot {
     pub publickey_successes: usize,
     pub keyboard_rounds_served: usize,
     pub keyboard_successes: usize,
+    pub sftp_subsystem_requests: usize,
+    pub sftp_subsystem_rejections: usize,
+    pub sftp_opendirs: usize,
+    pub sftp_readdirs: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     pub raw_inputs: HashMap<usize, Vec<u8>>,
     pub sizes: HashMap<usize, (u32, u32)>,
@@ -110,6 +126,7 @@ struct HandlerImpl {
     active_sessions: usize,
     local_channels: HashMap<ChannelId, usize>,
     ki_round: u8,
+    channels: HashMap<ChannelId, Channel<Msg>>,
 }
 
 impl russh::server::Server for ServerImpl {
@@ -122,6 +139,7 @@ impl russh::server::Server for ServerImpl {
             active_sessions: 0,
             local_channels: HashMap::new(),
             ki_round: 0,
+            channels: HashMap::new(),
         }
     }
 }
@@ -236,8 +254,43 @@ impl russh::server::Handler for HandlerImpl {
         }
         self.active_sessions += 1;
         st.channel_opens += 1;
-        let _ = channel;
+        drop(st);
+        self.channels.insert(channel.id(), channel);
         Ok(true)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.sftp_subsystem_requests += 1;
+        }
+        if name == "sftp" && self.config.sftp_supported {
+            if let Some(channel) = self.channels.remove(&channel_id) {
+                let _ = session.channel_success(channel_id);
+                let handler =
+                    sftp::TestSftpHandler::new(self.config.sftp_fs.clone(), self.state.clone());
+                let stream = channel.into_stream();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        russh_sftp::server::run(stream, handler),
+                    )
+                    .await;
+                });
+                return Ok(());
+            }
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.sftp_subsystem_rejections += 1;
+        }
+        let _ = session.channel_failure(channel_id);
+        Ok(())
     }
 
     async fn pty_request(
@@ -472,6 +525,10 @@ impl TestSshServer {
             publickey_successes: st.publickey_successes,
             keyboard_rounds_served: st.keyboard_rounds_served,
             keyboard_successes: st.keyboard_successes,
+            sftp_subsystem_requests: st.sftp_subsystem_requests,
+            sftp_subsystem_rejections: st.sftp_subsystem_rejections,
+            sftp_opendirs: st.sftp_opendirs,
+            sftp_readdirs: st.sftp_readdirs,
             inputs: st.inputs.clone(),
             raw_inputs: st.raw_inputs.clone(),
             sizes: st.sizes.clone(),
