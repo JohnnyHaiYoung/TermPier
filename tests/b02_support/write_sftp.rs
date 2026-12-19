@@ -3,8 +3,8 @@
 
 use super::ServerState;
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
-    StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString,
+    Status, StatusCode, Version,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,8 @@ pub struct WriteSftpFs {
     pub fail_read_prefixes: Vec<String>,
     pub write_delay_ms: u64,
     pub read_delay_ms: u64,
+    pub delete_delay_ms: u64,
+    pub advertise_posix_rename: bool,
 }
 
 impl Default for WriteSftpFs {
@@ -44,6 +46,8 @@ impl Default for WriteSftpFs {
             fail_read_prefixes: Vec::new(),
             write_delay_ms: 0,
             read_delay_ms: 0,
+            delete_delay_ms: 0,
+            advertise_posix_rename: true,
         };
         for path in ["/", "/home", "/home/dev"] {
             fs.nodes.insert(
@@ -123,6 +127,20 @@ impl WriteSftpFs {
     pub fn read_delay_ms(&mut self, delay: u64) -> &mut Self {
         self.read_delay_ms = delay;
         self
+    }
+    pub fn delete_delay_ms(&mut self, delay: u64) -> &mut Self {
+        self.delete_delay_ms = delay;
+        self
+    }
+    pub fn advertise_posix_rename(&mut self, advertise: bool) -> &mut Self {
+        self.advertise_posix_rename = advertise;
+        self
+    }
+    pub fn mode(&self, path: &str) -> Option<u32> {
+        self.nodes.get(&normalize(path)).map(|node| node.mode)
+    }
+    pub fn remove_node(&mut self, path: &str) -> bool {
+        self.nodes.remove(&normalize(path)).is_some()
     }
     pub fn file_data(&self, path: &str) -> Option<Vec<u8>> {
         self.nodes
@@ -235,6 +253,19 @@ fn normalize(raw: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+fn take_sftp_string(data: &mut &[u8]) -> Option<String> {
+    if data.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if data.len() < 4 + len {
+        return None;
+    }
+    let bytes = data[4..4 + len].to_vec();
+    *data = &data[4 + len..];
+    String::from_utf8(bytes).ok()
+}
+
 fn ok_status(id: u32) -> Status {
     Status {
         id,
@@ -298,7 +329,18 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if self
+            .fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advertise_posix_rename
+        {
+            version
+                .extensions
+                .insert("posix-rename@openssh.com".to_string(), "1".to_string());
+        }
+        Ok(version)
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
@@ -403,7 +445,7 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
         id: u32,
         filename: SftpString,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let resolved = self.path_for(&filename.to_string());
         let key = self.handle_key();
@@ -443,7 +485,7 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
                     WriteNode {
                         kind: WriteNodeKind::File,
                         data: Vec::new(),
-                        mode: 0o644,
+                        mode: attrs.permissions.map(|p| p & 0o7777).unwrap_or(0o644),
                         mtime: 1_700_123_456,
                         link_target: String::new(),
                     },
@@ -570,6 +612,14 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
 
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
         let resolved = self.path_for(&path.to_string());
+        let delay = self
+            .fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let mut fs = self.fs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(node) = fs.nodes.get(&resolved) else {
             return Err(StatusCode::NoSuchFile);
@@ -586,6 +636,14 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
         let resolved = self.path_for(&filename.to_string());
+        let delay = self
+            .fs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         let mut fs = self.fs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(node) = fs.nodes.get(&resolved) else {
             return Err(StatusCode::NoSuchFile);
@@ -639,5 +697,86 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
             fs.nodes.insert(new, node);
         }
         Ok(ok_status(id))
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let resolved = self.path_for(&path.to_string());
+        let mut fs = self.fs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = fs.nodes.get_mut(&resolved) else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        if node.kind == WriteNodeKind::Symlink {
+            return Err(StatusCode::Failure);
+        }
+        if let Some(perms) = attrs.permissions {
+            node.mode = perms & 0o7777;
+        }
+        if let Some(mtime) = attrs.mtime {
+            if !node.kind.eq(&WriteNodeKind::Dir) {
+                node.mtime = mtime;
+            }
+        }
+        Ok(ok_status(id))
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let mut rest = data.as_slice();
+        let Some(old_raw) = take_sftp_string(&mut rest) else {
+            return Err(StatusCode::Failure);
+        };
+        let Some(new_raw) = take_sftp_string(&mut rest) else {
+            return Err(StatusCode::Failure);
+        };
+        let old = self.path_for(&old_raw);
+        let new = self.path_for(&new_raw);
+        let mut fs = self.fs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = fs.nodes.get(&old).cloned() else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        if let Some(existing) = fs.nodes.get(&new) {
+            if existing.kind == WriteNodeKind::Dir
+                && (node.kind != WriteNodeKind::Dir || !fs.children(&new).is_empty())
+            {
+                return Err(StatusCode::Failure);
+            }
+            fs.nodes.remove(&new);
+        }
+        let Some(parent) = WriteSftpFs::parent(&new) else {
+            return Err(StatusCode::Failure);
+        };
+        if !fs.is_dir(&parent) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if node.kind == WriteNodeKind::Dir {
+            let prefix = format!("{old}/");
+            let moved: Vec<(String, WriteNode)> = fs
+                .nodes
+                .iter()
+                .filter(|(path, _)| *path == &old || path.starts_with(&prefix))
+                .map(|(path, n)| (path.clone(), n.clone()))
+                .collect();
+            for (path, n) in moved {
+                fs.nodes.remove(&path);
+                let suffix = path.strip_prefix(&old).unwrap_or("");
+                fs.nodes.insert(format!("{new}{suffix}"), n);
+            }
+        } else {
+            fs.nodes.remove(&old);
+            fs.nodes.insert(new, node);
+        }
+        Ok(Packet::Status(ok_status(id)))
     }
 }

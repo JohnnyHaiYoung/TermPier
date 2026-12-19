@@ -7,6 +7,14 @@
 //! terminal is involved — terminal id and request id.
 
 use crate::model::AuthMethod;
+use crate::sftp_ops::{
+    execute_action, execute_delete, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
+};
+pub use crate::sftp_ops::{
+    RemoteTextDocument as SftpTextDocument, RemoteTextSnapshot as SftpTextSnapshot,
+    SftpFsAction as SftpFileAction, SftpFsOutcome as SftpFileOutcome, SftpSaveConflictKind,
+    SftpTextSaveRequest as SftpTextSave,
+};
 use crate::sftp_transfer::{execute_transfer, TransferControl};
 pub use crate::sftp_transfer::{
     SftpConflictResolution, SftpTransferKind, SftpTransferPhase, SftpTransferResult,
@@ -212,6 +220,26 @@ pub enum SshEvent {
         kind_label: String,
         result: SftpTransferResult,
     },
+    SftpFsOpFinished {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        outcome: SftpFsOutcome,
+    },
+    SftpDeleteProgress {
+        host_id: String,
+        generation: u64,
+        task_id: u64,
+        done: u64,
+        total: u64,
+        current: String,
+    },
+    SftpDeleteFinished {
+        host_id: String,
+        generation: u64,
+        task_id: u64,
+        result: SftpDeleteSummary,
+    },
     /// Keyboard-interactive round from the server. Responses are requested via
     /// SshCommand::KeyboardInteractiveRespond and never persisted.
     KeyboardInteractivePrompt {
@@ -291,6 +319,24 @@ pub enum SshCommand {
     SftpConflictDecision {
         transfer_id: u64,
         resolution: SftpConflictResolution,
+    },
+    SftpFsOp {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        action: SftpFsAction,
+    },
+    SftpDeleteStart {
+        host_id: String,
+        generation: u64,
+        task_id: u64,
+        paths: Vec<String>,
+        recursive: bool,
+    },
+    SftpDeleteCancel {
+        host_id: String,
+        generation: u64,
+        task_id: u64,
     },
     /// List one remote directory over the existing authenticated Transport's
     /// lazily-opened SFTP subsystem channel. None means the login (home) dir.
@@ -376,6 +422,21 @@ impl SshCommand {
                 ..
             }
             | SshCommand::SftpTransferCancel {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::SftpFsOp {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::SftpDeleteStart {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::SftpDeleteCancel {
                 host_id,
                 generation,
                 ..
@@ -512,6 +573,18 @@ enum ConnCommand {
     SftpTransferCancel {
         transfer_id: u64,
     },
+    SftpFsOp {
+        request_id: RequestId,
+        action: SftpFsAction,
+    },
+    SftpDeleteStart {
+        task_id: u64,
+        paths: Vec<String>,
+        recursive: bool,
+    },
+    SftpDeleteCancel {
+        task_id: u64,
+    },
     Shutdown,
 }
 
@@ -542,7 +615,11 @@ enum ConnEvent {
         reason: String,
     },
     SftpReady {
-        result: SftpResult<Arc<RawSftpSession>>,
+        result: SftpResult<Arc<SftpSessionInfo>>,
+    },
+    SftpOpDone {
+        request_id: RequestId,
+        outcome: SftpFsOutcome,
     },
 }
 
@@ -699,6 +776,22 @@ async fn worker_main(
                             }),
                             SshCommand::SftpTransferCancel { transfer_id, .. } => {
                                 Some(ConnCommand::SftpTransferCancel { transfer_id })
+                            }
+                            SshCommand::SftpFsOp {
+                                request_id, action, ..
+                            } => Some(ConnCommand::SftpFsOp { request_id, action }),
+                            SshCommand::SftpDeleteStart {
+                                task_id,
+                                paths,
+                                recursive,
+                                ..
+                            } => Some(ConnCommand::SftpDeleteStart {
+                                task_id,
+                                paths,
+                                recursive,
+                            }),
+                            SshCommand::SftpDeleteCancel { task_id, .. } => {
+                                Some(ConnCommand::SftpDeleteCancel { task_id })
                             }
                             SshCommand::Disconnect { .. } => Some(ConnCommand::Shutdown),
                             _ => None,
@@ -1411,7 +1504,7 @@ pub(crate) fn map_sftp_client_error(error: &SftpClientError) -> (SftpErrorKind, 
 /// terminals. It never authenticates again and never runs a shell command.
 async fn open_sftp_session(
     handle: &client::Handle<ClientHandler>,
-) -> SftpResult<Arc<RawSftpSession>> {
+) -> SftpResult<Arc<SftpSessionInfo>> {
     let mut channel =
         match tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session()).await {
             Err(_) => {
@@ -1488,7 +1581,13 @@ async fn open_sftp_session(
             "SFTP 会话初始化超时。原终端未受影响。".to_string(),
         )),
         Ok(Err(err)) => Err(map_sftp_client_error(&err)),
-        Ok(Ok(_version)) => Ok(Arc::new(session)),
+        Ok(Ok(version)) => {
+            let posix_rename = version.extensions.contains_key("posix-rename@openssh.com");
+            Ok(Arc::new(SftpSessionInfo {
+                session: Arc::new(session),
+                posix_rename,
+            }))
+        }
     }
 }
 
@@ -1712,9 +1811,86 @@ struct PendingSftpRequest {
     path: Option<String>,
 }
 
+#[derive(Clone)]
+struct SftpSessionInfo {
+    session: Arc<RawSftpSession>,
+    posix_rename: bool,
+}
+
 enum SftpConnectionState {
     Initializing,
-    Ready(Arc<RawSftpSession>),
+    Ready(Arc<SftpSessionInfo>),
+}
+
+struct PendingSftpDelete {
+    task_id: u64,
+    paths: Vec<String>,
+    recursive: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_sftp_delete_task(
+    session: Arc<RawSftpSession>,
+    pending: PendingSftpDelete,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    host_id: &str,
+    generation: u64,
+    events: mpsc::Sender<SshEvent>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    let PendingSftpDelete {
+        task_id,
+        paths,
+        recursive,
+    } = pending;
+    let hi = host_id.to_string();
+    let task = tokio::spawn(async move {
+        let result = execute_delete(
+            session,
+            paths,
+            recursive,
+            cancel,
+            &hi,
+            generation,
+            task_id,
+            events.clone(),
+        )
+        .await;
+        let _ = events
+            .send(SshEvent::SftpDeleteFinished {
+                host_id: hi,
+                generation,
+                task_id,
+                result,
+            })
+            .await;
+    });
+    tasks.push(task);
+}
+
+struct PendingSftpOp {
+    request_id: RequestId,
+    action: SftpFsAction,
+}
+
+fn spawn_sftp_op_task(
+    session: Arc<RawSftpSession>,
+    posix_rename: bool,
+    pending: PendingSftpOp,
+    internal_tx: mpsc::Sender<ConnEvent>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    let PendingSftpOp { request_id, action } = pending;
+    let task = tokio::spawn(async move {
+        let outcome = execute_action(session, posix_rename, request_id, action).await;
+        let _ = internal_tx
+            .send(ConnEvent::SftpOpDone {
+                request_id,
+                outcome,
+            })
+            .await;
+    });
+    tasks.push(task);
 }
 
 fn spawn_sftp_list_task(
@@ -1937,6 +2113,9 @@ async fn run_connection(
     let mut sftp_state: Option<SftpConnectionState> = None;
     let mut pending_sftp: Vec<PendingSftpRequest> = Vec::new();
     let mut sftp_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut pending_ops: VecDeque<PendingSftpOp> = VecDeque::new();
+    let mut pending_deletes: VecDeque<PendingSftpDelete> = VecDeque::new();
+    let mut active_deletes: HashMap<u64, Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
     let mut pending_transfers: VecDeque<TransferJob> = VecDeque::new();
     let mut active_transfers: HashMap<u64, ActiveTransfer> = HashMap::new();
     let (transfer_event_tx, mut transfer_event_rx) = mpsc::channel::<SshEvent>(64);
@@ -2033,9 +2212,9 @@ async fn run_connection(
                         sftp_tasks.retain(|task| !task.is_finished());
                         let pending = PendingSftpRequest { request_id, path };
                         match &sftp_state {
-                            Some(SftpConnectionState::Ready(session)) => {
+                            Some(SftpConnectionState::Ready(info)) => {
                                 spawn_sftp_list_task(
-                                    session.clone(),
+                                    info.session.clone(),
                                     pending,
                                     internal_tx.clone(),
                                     &mut sftp_tasks,
@@ -2095,8 +2274,8 @@ async fn run_connection(
                             });
                             sftp_tasks.push(init_task);
                         }
-                        if let Some(SftpConnectionState::Ready(session)) = &sftp_state {
-                            let session = Arc::clone(session);
+                        if let Some(SftpConnectionState::Ready(info)) = &sftp_state {
+                            let session = Arc::clone(&info.session);
                             pump_sftp_transfers(
                                 &session,
                                 &host_id,
@@ -2136,6 +2315,84 @@ async fn run_connection(
                             }
                         }
                     }
+                    Some(ConnCommand::SftpFsOp { request_id, action }) => {
+                        sftp_tasks.retain(|task| !task.is_finished());
+                        let pending = PendingSftpOp {
+                            request_id,
+                            action,
+                        };
+                        match &sftp_state {
+                            Some(SftpConnectionState::Ready(info)) => {
+                                spawn_sftp_op_task(
+                                    info.session.clone(),
+                                    info.posix_rename,
+                                    pending,
+                                    internal_tx.clone(),
+                                    &mut sftp_tasks,
+                                );
+                            }
+                            Some(SftpConnectionState::Initializing) => {
+                                pending_ops.push_back(pending);
+                            }
+                            None => {
+                                sftp_state = Some(SftpConnectionState::Initializing);
+                                pending_ops.push_back(pending);
+                                let init_handle = Arc::clone(&handle);
+                                let init_tx = internal_tx.clone();
+                                let init_task = tokio::spawn(async move {
+                                    let result = open_sftp_session(&init_handle).await;
+                                    let _ = init_tx.send(ConnEvent::SftpReady { result }).await;
+                                });
+                                sftp_tasks.push(init_task);
+                            }
+                        }
+                    }
+                    Some(ConnCommand::SftpDeleteStart {
+                        task_id,
+                        paths,
+                        recursive,
+                    }) => {
+                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        active_deletes.insert(task_id, Arc::clone(&cancel));
+                        let pending = PendingSftpDelete {
+                            task_id,
+                            paths,
+                            recursive,
+                        };
+                        sftp_tasks.retain(|task| !task.is_finished());
+                        match &sftp_state {
+                            Some(SftpConnectionState::Ready(info)) => {
+                                spawn_sftp_delete_task(
+                                    Arc::clone(&info.session),
+                                    pending,
+                                    cancel,
+                                    &host_id,
+                                    generation,
+                                    transfer_event_tx.clone(),
+                                    &mut sftp_tasks,
+                                );
+                            }
+                            Some(SftpConnectionState::Initializing) => {
+                                pending_deletes.push_back(pending);
+                            }
+                            None => {
+                                sftp_state = Some(SftpConnectionState::Initializing);
+                                pending_deletes.push_back(pending);
+                                let init_handle = Arc::clone(&handle);
+                                let init_tx = internal_tx.clone();
+                                let init_task = tokio::spawn(async move {
+                                    let result = open_sftp_session(&init_handle).await;
+                                    let _ = init_tx.send(ConnEvent::SftpReady { result }).await;
+                                });
+                                sftp_tasks.push(init_task);
+                            }
+                        }
+                    }
+                    Some(ConnCommand::SftpDeleteCancel { task_id }) => {
+                        if let Some(cancel) = active_deletes.get(&task_id) {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
                     Some(ConnCommand::KeyboardInteractiveRespond { .. }) => {}
                     Some(ConnCommand::Shutdown) | None => {
                         intentional_close = true;
@@ -2153,7 +2410,14 @@ async fn run_connection(
                         SshEvent::SftpTransferFinished { transfer_id, .. } => Some(*transfer_id),
                         _ => None,
                     };
+                    let delete_finished_id = match &event {
+                        SshEvent::SftpDeleteFinished { task_id, .. } => Some(*task_id),
+                        _ => None,
+                    };
                     let _ = event_tx.send(event);
+                    if let Some(task_id) = delete_finished_id {
+                        active_deletes.remove(&task_id);
+                    }
                     if let Some(id) = finished_id {
                         if let Some(active) = active_transfers.remove(&id) {
                             active.task.abort();
@@ -2162,8 +2426,8 @@ async fn run_connection(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&id);
-                        if let Some(SftpConnectionState::Ready(session)) = &sftp_state {
-                            let session = Arc::clone(session);
+                        if let Some(SftpConnectionState::Ready(info)) = &sftp_state {
+                            let session = Arc::clone(&info.session);
                             pump_sftp_transfers(
                                 &session,
                                 &host_id,
@@ -2226,10 +2490,19 @@ async fn run_connection(
                             truncated,
                         });
                     }
+                    Some(ConnEvent::SftpOpDone { request_id, outcome }) => {
+                        let _ = event_tx.send(SshEvent::SftpFsOpFinished {
+                            host_id: host_id.clone(),
+                            generation,
+                            request_id,
+                            outcome,
+                        });
+                    }
                     Some(ConnEvent::SftpReady { result }) => {
                         match result {
-                            Ok(session) => {
-                                sftp_state = Some(SftpConnectionState::Ready(session.clone()));
+                            Ok(info) => {
+                                sftp_state = Some(SftpConnectionState::Ready(Arc::clone(&info)));
+                                let session = Arc::clone(&info.session);
                                 for pending in pending_sftp.drain(..) {
                                     spawn_sftp_list_task(
                                         session.clone(),
@@ -2237,6 +2510,28 @@ async fn run_connection(
                                         internal_tx.clone(),
                                         &mut sftp_tasks,
                                     );
+                                }
+                                for pending in pending_ops.drain(..) {
+                                    spawn_sftp_op_task(
+                                        session.clone(),
+                                        info.posix_rename,
+                                        pending,
+                                        internal_tx.clone(),
+                                        &mut sftp_tasks,
+                                    );
+                                }
+                                for pending in pending_deletes.drain(..) {
+                                    if let Some(cancel) = active_deletes.get(&pending.task_id).cloned() {
+                                        spawn_sftp_delete_task(
+                                            Arc::clone(&session),
+                                            pending,
+                                            cancel,
+                                            &host_id,
+                                            generation,
+                                            transfer_event_tx.clone(),
+                                            &mut sftp_tasks,
+                                        );
+                                    }
                                 }
                                 pump_sftp_transfers(
                                     &session,
@@ -2260,6 +2555,30 @@ async fn run_connection(
                                         request_id: pending.request_id,
                                         kind,
                                         reason: reason.clone(),
+                                    });
+                                }
+                                for pending in pending_ops.drain(..) {
+                                    let _ = event_tx.send(SshEvent::SftpFsOpFinished {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        request_id: pending.request_id,
+                                        outcome: SftpFsOutcome::Error {
+                                            operation: pending.action.label().to_string(),
+                                            message: format!("SFTP 初始化失败：{reason}"),
+                                        },
+                                    });
+                                }
+                                for pending in pending_deletes.drain(..) {
+                                    active_deletes.remove(&pending.task_id);
+                                    let _ = event_tx.send(SshEvent::SftpDeleteFinished {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        task_id: pending.task_id,
+                                        result: SftpDeleteSummary {
+                                            message: format!("SFTP 初始化失败：{reason}"),
+                                            failures: vec![reason.clone()],
+                                            ..Default::default()
+                                        },
                                     });
                                 }
                                 for job in pending_transfers.drain(..) {
@@ -2353,6 +2672,11 @@ async fn run_connection(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&job.transfer_id);
     }
+    for (_, cancel) in active_deletes.drain() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    pending_ops.clear();
+    pending_deletes.clear();
     drop(transfer_event_tx);
     drop(transfer_event_rx);
     drop(sftp_state);

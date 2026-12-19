@@ -7,6 +7,7 @@ mod files;
 mod overlays;
 #[cfg(test)]
 mod r2_tests;
+mod real_ops;
 mod real_sftp;
 mod real_ssh;
 mod real_transfer;
@@ -1042,6 +1043,28 @@ impl TermPierApp {
             }
             MenuAction::RealPaste { host_id } => {
                 self.real_transfer_open_paste(&host_id);
+            }
+            MenuAction::RealEditOpen { host_id, path } => {
+                self.real_ops_open_editor(&host_id, &path, false);
+            }
+            MenuAction::RealRenameOpen { host_id, path } => {
+                self.real_ops_open_rename(&host_id, &path);
+            }
+            MenuAction::RealPermissionsOpen { host_id, path } => {
+                self.real_ops_open_permissions(&host_id, &path);
+            }
+            MenuAction::RealDeleteOpen {
+                host_id,
+                path,
+                is_dir,
+            } => {
+                self.real_ops_open_delete(&host_id, &path, is_dir);
+            }
+            MenuAction::RealMkdirOpen { host_id } => {
+                self.real_ops_open_mkdir(&host_id);
+            }
+            MenuAction::RealCreateFileOpen { host_id } => {
+                self.real_ops_open_create_file(&host_id);
             }
         }
     }

@@ -1,0 +1,1299 @@
+//! B04c UI: create/rename/chmod/delete dialogs, recursive delete task panel,
+//! and a UTF-8 text editor with baseline conflict protection and Save As.
+
+use super::*;
+use crate::sftp_ops::{
+    RemoteTextDocument, RemoteTextSnapshot, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
+    SftpSaveConflictKind, SftpTextSaveRequest,
+};
+use crate::ssh::{SshCommand, SshEvent, SshStatus};
+use crate::theme::{font_bold, font_mono, font_ui, Palette};
+use egui::{Align2, RichText, Ui};
+
+#[derive(Clone)]
+pub(super) struct EditorUi {
+    pub host_id: String,
+    pub host_label: String,
+    pub generation: u64,
+    pub path: String,
+    pub content: String,
+    pub original_content: String,
+    pub baseline: RemoteTextSnapshot,
+    pub saving: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl EditorUi {
+    fn dirty(&self) -> bool {
+        self.content != self.original_content
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct EditorLoadingUi {
+    pub host_id: String,
+    pub host_label: String,
+    pub generation: u64,
+    pub request_id: u64,
+    pub path: String,
+}
+
+#[derive(Clone)]
+pub(super) struct EditConflictUi {
+    pub host_id: String,
+    pub host_label: String,
+    pub source_path: String,
+    pub target_path: String,
+    pub kind: SftpSaveConflictKind,
+    pub reason: String,
+    pub current: Option<RemoteTextSnapshot>,
+}
+
+#[derive(Clone)]
+pub(super) struct SaveAsUi {
+    pub host_id: String,
+    pub path: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) enum FsDialogKind {
+    Mkdir { parent: String },
+    CreateFile { parent: String },
+    Rename { from: String },
+    Permissions { path: String },
+    Delete { paths: Vec<String>, is_dir: bool },
+}
+
+#[derive(Clone)]
+pub(super) struct FsDialogUi {
+    pub host_id: String,
+    pub host_label: String,
+    pub generation: u64,
+    pub kind: FsDialogKind,
+    pub path_input: String,
+    pub mode_input: String,
+    pub recursive: bool,
+    pub error: Option<String>,
+    pub pending_request: Option<u64>,
+}
+
+impl FsDialogUi {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            FsDialogKind::Mkdir { .. } => "新建目录",
+            FsDialogKind::CreateFile { .. } => "新建文件",
+            FsDialogKind::Rename { .. } => "重命名 / 移动",
+            FsDialogKind::Permissions { .. } => "修改权限",
+            FsDialogKind::Delete { .. } => "删除确认",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DeleteTaskUi {
+    pub task_id: u64,
+    pub host_id: String,
+    pub generation: u64,
+    pub recursive: bool,
+    pub done: u64,
+    pub total: u64,
+    pub current: String,
+    pub summary: Option<SftpDeleteSummary>,
+}
+
+fn snapshot_sha_short(snapshot: &RemoteTextSnapshot) -> String {
+    snapshot.sha256.chars().take(12).collect()
+}
+
+impl TermPierApp {
+    pub(super) fn real_ops_dismiss_modal(&mut self) -> bool {
+        // Conflict/Save As dialogs cancel back to the editor without dropping
+        // the draft. The editor itself is not dismissed by Escape so a draft
+        // cannot be lost with a single stray key; use its close button.
+        if self.real_ssh.edit_conflict.take().is_some() {
+            return true;
+        }
+        if self.real_ssh.edit_save_as.take().is_some() {
+            return true;
+        }
+        if self.real_ssh.fs_dialog.take().is_some() {
+            return true;
+        }
+        if self.real_ssh.editor.is_some() || self.real_ssh.editor_loading.is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn real_ops_workspace(&self, host_id: &str) -> Option<(u64, String)> {
+        self.real_ssh
+            .workspaces
+            .get(host_id)
+            .map(|ws| (ws.generation, self.real_transfer_host_label(host_id)))
+    }
+
+    fn real_ops_connected(&self, host_id: &str) -> bool {
+        matches!(
+            self.real_ssh.workspaces.get(host_id).map(|ws| &ws.status),
+            Some(SshStatus::Connected)
+        )
+    }
+
+    fn real_ops_current_dir(&self, host_id: &str) -> Option<String> {
+        self.real_ssh
+            .sftp
+            .get(host_id)
+            .and_then(|state| state.current_path.clone())
+    }
+
+    fn real_ops_send(
+        &mut self,
+        host_id: &str,
+        generation: u64,
+        request_id: u64,
+        action: SftpFsAction,
+    ) -> bool {
+        let Some(worker) = self.real_ssh.worker.as_ref() else {
+            return false;
+        };
+        worker.send(SshCommand::SftpFsOp {
+            host_id: host_id.to_string(),
+            generation,
+            request_id,
+            action,
+        })
+    }
+
+    pub(super) fn real_ops_open_editor(&mut self, host_id: &str, path: &str, reload: bool) {
+        if !self.real_ops_connected(host_id) {
+            self.set_notice(NoticeKind::Warn, "SSH 当前未连接，无法打开文本编辑器。");
+            return;
+        }
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        let request_id = self.next_ssh_request_id();
+        if self.real_ops_send(
+            host_id,
+            generation,
+            request_id,
+            SftpFsAction::OpenText {
+                path: path.to_string(),
+            },
+        ) {
+            self.real_ssh.editor_loading = Some(EditorLoadingUi {
+                host_id: host_id.to_string(),
+                host_label,
+                generation,
+                request_id,
+                path: path.to_string(),
+            });
+            if !reload {
+                if let Some(editor) = self.real_ssh.editor.as_mut() {
+                    editor.error = None;
+                }
+            }
+        } else {
+            self.set_notice(
+                NoticeKind::Warn,
+                "无法发送文本加载请求：SSH worker 不可用。",
+            );
+        }
+    }
+
+    pub(super) fn real_ops_open_rename(&mut self, host_id: &str, path: &str) {
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        self.real_ssh.fs_dialog = Some(FsDialogUi {
+            host_id: host_id.to_string(),
+            host_label,
+            generation,
+            kind: FsDialogKind::Rename {
+                from: path.to_string(),
+            },
+            path_input: String::new(),
+            mode_input: String::new(),
+            recursive: false,
+            error: None,
+            pending_request: None,
+        });
+    }
+
+    pub(super) fn real_ops_open_permissions(&mut self, host_id: &str, path: &str) {
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        self.real_ssh.fs_dialog = Some(FsDialogUi {
+            host_id: host_id.to_string(),
+            host_label,
+            generation,
+            kind: FsDialogKind::Permissions {
+                path: path.to_string(),
+            },
+            path_input: String::new(),
+            mode_input: String::new(),
+            recursive: false,
+            error: None,
+            pending_request: None,
+        });
+    }
+
+    pub(super) fn real_ops_open_delete(&mut self, host_id: &str, path: &str, is_dir: bool) {
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        self.real_ssh.fs_dialog = Some(FsDialogUi {
+            host_id: host_id.to_string(),
+            host_label,
+            generation,
+            kind: FsDialogKind::Delete {
+                paths: vec![path.to_string()],
+                is_dir,
+            },
+            path_input: String::new(),
+            mode_input: String::new(),
+            recursive: false,
+            error: None,
+            pending_request: None,
+        });
+    }
+
+    pub(super) fn real_ops_open_mkdir(&mut self, host_id: &str) {
+        let Some(parent) = self.real_ops_current_dir(host_id) else {
+            self.set_notice(NoticeKind::Warn, "请先打开文件面板并进入目标目录。");
+            return;
+        };
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        self.real_ssh.fs_dialog = Some(FsDialogUi {
+            host_id: host_id.to_string(),
+            host_label,
+            generation,
+            kind: FsDialogKind::Mkdir { parent },
+            path_input: String::new(),
+            mode_input: String::new(),
+            recursive: false,
+            error: None,
+            pending_request: None,
+        });
+    }
+
+    pub(super) fn real_ops_open_create_file(&mut self, host_id: &str) {
+        let Some(parent) = self.real_ops_current_dir(host_id) else {
+            self.set_notice(NoticeKind::Warn, "请先打开文件面板并进入目标目录。");
+            return;
+        };
+        let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
+            return;
+        };
+        self.real_ssh.fs_dialog = Some(FsDialogUi {
+            host_id: host_id.to_string(),
+            host_label,
+            generation,
+            kind: FsDialogKind::CreateFile { parent },
+            path_input: String::new(),
+            mode_input: String::new(),
+            recursive: false,
+            error: None,
+            pending_request: None,
+        });
+    }
+
+    fn real_ops_refresh(&mut self, host_id: &str) {
+        self.real_sftp_refresh(host_id);
+    }
+
+    pub(super) fn real_ops_on_event(&mut self, event: SshEvent) {
+        match event {
+            SshEvent::SftpFsOpFinished {
+                host_id,
+                generation,
+                request_id,
+                outcome,
+            } => {
+                // Ignore stale generations/workspaces entirely.
+                let Some(ws) = self.real_ssh.workspaces.get(&host_id) else {
+                    return;
+                };
+                if ws.generation != generation {
+                    return;
+                }
+                self.real_ops_handle_outcome(&host_id, generation, request_id, outcome);
+            }
+            SshEvent::SftpDeleteProgress {
+                host_id,
+                generation,
+                task_id,
+                done,
+                total,
+                current,
+            } => {
+                if self
+                    .real_ssh
+                    .workspaces
+                    .get(&host_id)
+                    .is_none_or(|ws| ws.generation != generation)
+                {
+                    return;
+                }
+                if let Some(task) = self
+                    .real_ssh
+                    .deletes
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.task_id == task_id && t.host_id == host_id)
+                {
+                    task.done = done;
+                    task.total = total;
+                    task.current = current;
+                }
+            }
+            SshEvent::SftpDeleteFinished {
+                host_id,
+                generation,
+                task_id,
+                result,
+            } => {
+                if self
+                    .real_ssh
+                    .workspaces
+                    .get(&host_id)
+                    .is_none_or(|ws| ws.generation != generation)
+                {
+                    return;
+                }
+                if let Some(task) = self
+                    .real_ssh
+                    .deletes
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.task_id == task_id && t.host_id == host_id)
+                {
+                    task.done = task.total.max(task.done);
+                    task.summary = Some(result.clone());
+                } else {
+                    self.real_ssh.deletes.push(DeleteTaskUi {
+                        task_id,
+                        host_id: host_id.clone(),
+                        generation,
+                        recursive: false,
+                        done: 0,
+                        total: 0,
+                        current: String::new(),
+                        summary: Some(result.clone()),
+                    });
+                }
+                let kind = if result.cancelled {
+                    NoticeKind::Info
+                } else if !result.failures.is_empty() || !result.skipped.is_empty() {
+                    NoticeKind::Warn
+                } else {
+                    NoticeKind::Success
+                };
+                self.set_notice(kind, result.message.clone());
+                self.real_ops_refresh(&host_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn real_ops_handle_outcome(
+        &mut self,
+        host_id: &str,
+        generation: u64,
+        request_id: u64,
+        outcome: SftpFsOutcome,
+    ) {
+        // 1. A text-load request (open/reload).
+        if self
+            .real_ssh
+            .editor_loading
+            .as_ref()
+            .is_some_and(|loading| {
+                loading.request_id == request_id
+                    && loading.host_id == host_id
+                    && loading.generation == generation
+            })
+        {
+            let loading = self.real_ssh.editor_loading.take().unwrap();
+            match outcome {
+                SftpFsOutcome::TextLoaded { document } => {
+                    let document: RemoteTextDocument = document;
+                    let editor = EditorUi {
+                        host_id: loading.host_id.clone(),
+                        host_label: loading.host_label.clone(),
+                        generation: loading.generation,
+                        path: document.path.clone(),
+                        original_content: document.content.clone(),
+                        content: document.content,
+                        baseline: document.snapshot,
+                        saving: false,
+                        error: None,
+                        notice: Some("已加载远端文本；保存前会复核基线，不静默覆盖。".to_string()),
+                    };
+                    self.real_ssh.editor = Some(editor);
+                    self.real_ssh.edit_conflict = None;
+                    self.real_ssh.edit_save_as = None;
+                }
+                SftpFsOutcome::Error { message, .. } => {
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = Some(message.clone());
+                    }
+                    self.set_notice(NoticeKind::Warn, format!("加载文本失败：{message}"));
+                }
+                other => {
+                    let message = format!("加载文本返回了意外结果：{other:?}");
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = Some(message.clone());
+                    }
+                    self.set_notice(NoticeKind::Warn, message);
+                }
+            }
+            return;
+        }
+
+        // 2. A text save request from the editor.
+        if self.real_ssh.editor.as_ref().is_some_and(|editor| {
+            editor.saving && editor.host_id == host_id && editor.generation == generation
+        }) {
+            if let Some(editor) = self.real_ssh.editor.as_mut() {
+                editor.saving = false;
+            }
+            match outcome {
+                SftpFsOutcome::TextSaved {
+                    document,
+                    created,
+                    replaced,
+                    notice,
+                } => {
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.path = document.path.clone();
+                        editor.original_content = document.content.clone();
+                        editor.content = document.content;
+                        editor.baseline = document.snapshot;
+                        editor.error = None;
+                        editor.notice = Some(notice.clone());
+                    }
+                    self.real_ssh.edit_conflict = None;
+                    self.real_ssh.edit_save_as = None;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        if created {
+                            format!("已另存并校验：{}", document.path)
+                        } else if replaced {
+                            format!("已原子替换并复读校验：{}", document.path)
+                        } else {
+                            format!("保存完成：{}", document.path)
+                        },
+                    );
+                    self.real_ops_refresh(host_id);
+                }
+                SftpFsOutcome::SaveConflict {
+                    target_path,
+                    kind,
+                    reason,
+                    current,
+                } => {
+                    let conflict = EditConflictUi {
+                        host_id: host_id.to_string(),
+                        host_label: self.real_transfer_host_label(host_id),
+                        source_path: self
+                            .real_ssh
+                            .editor
+                            .as_ref()
+                            .map(|e| e.path.clone())
+                            .unwrap_or_default(),
+                        target_path,
+                        kind,
+                        reason,
+                        current,
+                    };
+                    self.real_ssh.edit_conflict = Some(conflict);
+                }
+                SftpFsOutcome::Error { message, .. } => {
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = Some(message.clone());
+                    }
+                    self.set_notice(NoticeKind::Warn, format!("保存失败：{message}"));
+                }
+                other => {
+                    let message = format!("保存返回了意外结果：{other:?}");
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = Some(message);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. A simple file operation dialog waiting for this request.
+        if self
+            .real_ssh
+            .fs_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.pending_request)
+            == Some(request_id)
+        {
+            let dialog = self.real_ssh.fs_dialog.take().unwrap();
+            match outcome {
+                SftpFsOutcome::Mkdir { path } => {
+                    self.set_notice(NoticeKind::Success, format!("已新建目录：{path}"));
+                    self.real_ops_refresh(host_id);
+                }
+                SftpFsOutcome::CreatedFile { path } => {
+                    self.set_notice(NoticeKind::Success, format!("已新建文件：{path}"));
+                    self.real_ops_refresh(host_id);
+                }
+                SftpFsOutcome::Renamed { from, to } => {
+                    self.set_notice(NoticeKind::Success, format!("已重命名/移动：{from} → {to}"));
+                    self.real_ops_refresh(host_id);
+                }
+                SftpFsOutcome::Permissions { path, mode } => {
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已修改权限并复核：{path} → {:04o}", mode),
+                    );
+                    self.real_ops_refresh(host_id);
+                }
+                SftpFsOutcome::Error { message, .. } => {
+                    let mut dialog = dialog;
+                    dialog.error = Some(message);
+                    dialog.pending_request = None;
+                    self.real_ssh.fs_dialog = Some(dialog);
+                }
+                other => {
+                    let mut dialog = dialog;
+                    dialog.error = Some(format!("操作返回了意外结果：{other:?}"));
+                    dialog.pending_request = None;
+                    self.real_ssh.fs_dialog = Some(dialog);
+                }
+            }
+            return;
+        }
+        // Stale or unrecognized result: ignore. (Never touch newer state.)
+        let _ = (request_id, outcome);
+    }
+
+    fn real_ops_send_save(&mut self, target_path: &str) -> bool {
+        let Some(editor) = self.real_ssh.editor.as_ref() else {
+            return false;
+        };
+        let host_id = editor.host_id.clone();
+        let generation = editor.generation;
+        let saving = editor.saving;
+        let request = SftpTextSaveRequest {
+            source_path: editor.path.clone(),
+            target_path: target_path.to_string(),
+            content: editor.content.clone(),
+            baseline: editor.baseline.clone(),
+            overwrite_target: false,
+            expected_target: None,
+        };
+        let Some((current_generation, _)) = self.real_ops_workspace(&host_id) else {
+            return false;
+        };
+        if generation != current_generation || saving {
+            return false;
+        }
+        let request_id = self.next_ssh_request_id();
+        if self.real_ops_send(
+            &host_id,
+            generation,
+            request_id,
+            SftpFsAction::SaveText { request },
+        ) {
+            if let Some(editor) = self.real_ssh.editor.as_mut() {
+                editor.saving = true;
+                editor.error = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn real_ops_send_overwrite_save(
+        &mut self,
+        target_path: &str,
+        expected: RemoteTextSnapshot,
+    ) -> bool {
+        let Some(editor) = self.real_ssh.editor.as_ref() else {
+            return false;
+        };
+        let host_id = editor.host_id.clone();
+        let generation = editor.generation;
+        let saving = editor.saving;
+        let request = SftpTextSaveRequest {
+            source_path: editor.path.clone(),
+            target_path: target_path.to_string(),
+            content: editor.content.clone(),
+            baseline: editor.baseline.clone(),
+            overwrite_target: true,
+            expected_target: Some(expected),
+        };
+        let Some((current_generation, _)) = self.real_ops_workspace(&host_id) else {
+            return false;
+        };
+        if generation != current_generation || saving {
+            return false;
+        }
+        let request_id = self.next_ssh_request_id();
+        if self.real_ops_send(
+            &host_id,
+            generation,
+            request_id,
+            SftpFsAction::SaveText { request },
+        ) {
+            if let Some(editor) = self.real_ssh.editor.as_mut() {
+                editor.saving = true;
+                editor.error = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn real_ops_open_save_as_dialog(&mut self, _suggested: String) {
+        let Some(editor) = self.real_ssh.editor.as_ref() else {
+            return;
+        };
+        self.real_ssh.edit_save_as = Some(SaveAsUi {
+            host_id: editor.host_id.clone(),
+            path: String::new(),
+            error: None,
+        });
+    }
+
+    pub(super) fn show_real_ops_tasks(&mut self, ui: &mut Ui, p: &Palette, host_id: &str) {
+        let tasks: Vec<DeleteTaskUi> = self
+            .real_ssh
+            .deletes
+            .iter()
+            .filter(|t| t.host_id == host_id)
+            .cloned()
+            .collect();
+        if tasks.is_empty() {
+            return;
+        }
+        for task in tasks {
+            let mut cancel = false;
+            let mut clear = false;
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 6.0).max(80.0));
+                    let header = if task.summary.is_none() {
+                        format!(
+                            "删除{} · 删除中",
+                            if task.recursive { "（递归）" } else { "" }
+                        )
+                    } else if task.summary.as_ref().is_some_and(|s| s.cancelled) {
+                        "删除 · 已取消".to_string()
+                    } else {
+                        "删除 · 已完成".to_string()
+                    };
+                    ui.label(RichText::new(header).font(font_bold(11.4)).color(p.text));
+                    let fraction = if task.total > 0 {
+                        (task.done as f32 / task.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(ui.available_width().max(60.0))
+                            .show_percentage(),
+                    );
+                    if let Some(summary) = &task.summary {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&summary.message)
+                                    .font(font_ui(10.8))
+                                    .color(p.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        for failure in summary.failures.iter().take(4) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("失败：{failure}"))
+                                        .font(font_ui(10.4))
+                                        .color(p.danger),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                        for skipped in summary.skipped.iter().take(2) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("跳过：{skipped}"))
+                                        .font(font_ui(10.2))
+                                        .color(p.warn),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} / {} 项 · {}",
+                                    task.done, task.total, task.current
+                                ))
+                                .font(font_ui(10.5))
+                                .color(p.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if task.summary.is_none() {
+                            if ui.button("取消删除").clicked() {
+                                cancel = true;
+                            }
+                        } else if ui.button("清除记录").clicked() {
+                            clear = true;
+                        }
+                    });
+                });
+            if cancel {
+                if let Some(worker) = self.real_ssh.worker.as_ref() {
+                    let _ = worker.send(SshCommand::SftpDeleteCancel {
+                        host_id: task.host_id.clone(),
+                        generation: task.generation,
+                        task_id: task.task_id,
+                    });
+                }
+            }
+            if clear {
+                self.real_ssh.deletes.retain(|t| t.task_id != task.task_id);
+            }
+        }
+    }
+
+    pub(super) fn show_real_ops_modals(&mut self, ctx: &egui::Context, p: &Palette) {
+        if let Some(loading) = self.real_ssh.editor_loading.clone() {
+            egui::Window::new("正在加载文本")
+                .id(egui::Id::new("tp_real_editor_loading"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("主机：{}", loading.host_label)).font(font_ui(12.0)),
+                    );
+                    ui.label(
+                        RichText::new(format!("远端文件：{}", loading.path)).font(font_mono(11.0)),
+                    );
+                    ui.label(
+                        RichText::new("正在读取并记录大小、修改时间、权限与 SHA-256 基线…")
+                            .font(font_ui(11.0))
+                            .color(p.text_muted),
+                    );
+                });
+        }
+
+        if let Some(mut editor) = self.real_ssh.editor.take() {
+            let mut close = false;
+            let mut reload = false;
+            let mut save_as = false;
+            let mut save = false;
+            let dirty = editor.dirty();
+            egui::Window::new("文本编辑（UTF-8）")
+                .id(egui::Id::new("tp_real_text_editor"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(760.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(860.0);
+                    ui.label(RichText::new(format!("主机：{}", editor.host_label)).font(font_ui(12.0)));
+                    ui.label(RichText::new(format!("远端路径：{}", editor.path)).font(font_mono(11.2)));
+                    ui.label(
+                        RichText::new(format!(
+                            "基线：{} 字节 · 权限 {} · mtime {} · sha256 {} / {}{}",
+                            editor.baseline.size,
+                            editor.baseline.permissions.map(|p| format!("{:04o}", p & 0o7777)).unwrap_or_else(|| "未知".to_string()),
+                            editor.baseline.modified.map(|m| m.to_string()).unwrap_or_else(|| "未知".to_string()),
+                            snapshot_sha_short(&editor.baseline),
+                            snapshot_sha_short(&RemoteTextSnapshot {
+                                path: editor.path.clone(),
+                                size: editor.content.len() as u64,
+                                modified: None,
+                                permissions: None,
+                                uid: None,
+                                gid: None,
+                                sha256: {
+                                    use sha2::{Digest, Sha256};
+                                    Sha256::digest(editor.content.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+                                },
+                            }),
+                            if dirty { " · 已修改" } else { " · 未修改" }
+                        ))
+                        .font(font_mono(10.2))
+                        .color(p.text_muted),
+                    );
+                    ui.label(RichText::new("保存会先复核远端大小/SHA-256；不静默覆盖。服务器不支持 POSIX 原子替换或基线变化时只保留草稿并可另存。").font(font_ui(10.6)).color(p.text_muted));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut editor.content)
+                            .font(egui::TextStyle::Monospace)
+                            .code_editor()
+                            .desired_rows(18)
+                            .desired_width(820.0),
+                    );
+                    if let Some(error) = editor.error.clone() {
+                        ui.add(egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
+                    }
+                    if let Some(notice) = editor.notice.clone() {
+                        ui.add(egui::Label::new(RichText::new(notice).font(font_ui(10.8)).color(p.warn)).wrap_mode(egui::TextWrapMode::Wrap));
+                    }
+                    if editor.saving {
+                        ui.label(RichText::new("正在保存并复核远端…").font(font_ui(11.0)).color(p.warn));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!editor.saving, egui::Button::new("保存")).clicked() {
+                            save = true;
+                        }
+                        if ui.add_enabled(!editor.saving, egui::Button::new("另存为…")).clicked() {
+                            save_as = true;
+                        }
+                        if ui.add_enabled(!editor.saving, egui::Button::new("重新加载")).clicked() {
+                            reload = true;
+                        }
+                        if ui.add_enabled(!editor.saving, egui::Button::new("关闭（丢弃草稿）")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                // Explicit user action: drop draft and close editor.
+            } else if reload {
+                let host_id = editor.host_id.clone();
+                let path = editor.path.clone();
+                let error = editor.error.take();
+                self.real_ssh.editor = Some(editor);
+                if let Some(editor) = self.real_ssh.editor.as_mut() {
+                    editor.error = error;
+                }
+                self.real_ops_open_editor(&host_id, &path, true);
+            } else if save_as {
+                self.real_ssh.editor = Some(editor);
+                let suggested = self
+                    .real_ssh
+                    .editor
+                    .as_ref()
+                    .map(|e| format!("{}.saved", e.path))
+                    .unwrap_or_default();
+                self.real_ops_open_save_as_dialog(suggested);
+            } else {
+                self.real_ssh.editor = Some(editor);
+                if save {
+                    let target = self
+                        .real_ssh
+                        .editor
+                        .as_ref()
+                        .map(|e| e.path.clone())
+                        .unwrap_or_default();
+                    if self.real_ops_send_save(&target) {
+                        // saving flag set; dialog stays until outcome event
+                    } else if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = Some("无法保存：SSH 未连接或正在保存中。".to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(mut save_as) = self.real_ssh.edit_save_as.take() {
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("另存为（远端）")
+                .id(egui::Id::new("tp_real_editor_save_as"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "主机：{}",
+                            self.real_transfer_host_label(&save_as.host_id)
+                        ))
+                        .font(font_ui(12.0)),
+                    );
+                    ui.label(
+                        RichText::new("远端目标完整路径（已存在时不会静默覆盖）：")
+                            .font(font_ui(11.0)),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut save_as.path)
+                            .hint_text("新的远端完整路径，例如 /home/dev/另存.txt")
+                            .desired_width(520.0),
+                    );
+                    if let Some(error) = save_as.error.clone() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(error).font(font_ui(11.0)).color(p.danger),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("确认另存为").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if cancel {
+                // return to editor, draft kept
+            } else if confirm {
+                let path = save_as.path.trim().to_string();
+                if path.is_empty() {
+                    save_as.error = Some("请输入远端目标完整路径。".to_string());
+                    self.real_ssh.edit_save_as = Some(save_as);
+                } else if self.real_ops_send_save(&path) {
+                    // request sent, editor.saving=true; wait for outcome
+                } else {
+                    save_as.error = Some("无法另存：SSH 未连接或正在保存中。".to_string());
+                    self.real_ssh.edit_save_as = Some(save_as);
+                }
+            } else {
+                self.real_ssh.edit_save_as = Some(save_as);
+            }
+        }
+
+        if let Some(conflict) = self.real_ssh.edit_conflict.take() {
+            let mut action: Option<&'static str> = None;
+            egui::Window::new("保存冲突 / 服务端受限")
+                .id(egui::Id::new("tp_real_editor_conflict"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(600.0);
+                    ui.label(
+                        RichText::new(format!("主机：{}", conflict.host_label)).font(font_ui(12.0)),
+                    );
+                    ui.label(
+                        RichText::new(format!("来源：{}", conflict.source_path))
+                            .font(font_mono(11.0)),
+                    );
+                    ui.label(
+                        RichText::new(format!("目标：{}", conflict.target_path))
+                            .font(font_mono(11.0)),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&conflict.reason)
+                                .font(font_ui(11.2))
+                                .color(p.warn),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if let Some(current) = &conflict.current {
+                        ui.label(
+                            RichText::new(format!(
+                                "当前远端快照：{} 字节 · sha256 {}",
+                                current.size,
+                                snapshot_sha_short(current)
+                            ))
+                            .font(font_mono(10.6))
+                            .color(p.text_muted),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(
+                            "草稿仍保留在编辑器中；请选择 重载 / 另存 / 取消，绝不静默覆盖。",
+                        )
+                        .font(font_ui(10.8))
+                        .color(p.text_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        if matches!(conflict.kind, SftpSaveConflictKind::TargetExists)
+                            && conflict.current.is_some()
+                            && ui.button("覆盖另存目标").clicked()
+                        {
+                            action = Some("overwrite_target");
+                        }
+                        if matches!(
+                            conflict.kind,
+                            SftpSaveConflictKind::SourceChanged
+                                | SftpSaveConflictKind::SourceMissing
+                                | SftpSaveConflictKind::SourceSymlink
+                                | SftpSaveConflictKind::SourceNotRegular
+                        ) && ui.button("重新加载远端（丢弃草稿）").clicked()
+                        {
+                            action = Some("reload");
+                        }
+                        if ui.button("另存为…").clicked() {
+                            action = Some("save_as");
+                        }
+                        if ui.button("取消").clicked() {
+                            action = Some("cancel");
+                        }
+                    });
+                });
+            match action {
+                None => {
+                    // No button clicked this frame: keep the modal open.
+                    self.real_ssh.edit_conflict = Some(conflict);
+                }
+                Some("cancel") => {
+                    // Draft remains on the editor; conflict dialog is dismissed.
+                }
+                Some("overwrite_target") => {
+                    if let Some(expected) = conflict.current.clone() {
+                        if !self.real_ops_send_overwrite_save(&conflict.target_path, expected) {
+                            self.real_ssh.edit_conflict = Some(conflict);
+                        }
+                    }
+                }
+                Some("reload") => {
+                    self.real_ops_open_editor(&conflict.host_id, &conflict.source_path, true);
+                }
+                Some("save_as") => {
+                    let suggested = if matches!(
+                        conflict.kind,
+                        SftpSaveConflictKind::TargetExists
+                            | SftpSaveConflictKind::TargetChanged
+                            | SftpSaveConflictKind::AtomicUnsupported
+                    ) {
+                        format!("{}.saved", conflict.target_path)
+                    } else {
+                        format!("{}.saved", conflict.source_path)
+                    };
+                    self.real_ops_open_save_as_dialog(suggested);
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(mut dialog) = self.real_ssh.fs_dialog.take() {
+            let mut cancel = false;
+            let mut confirm = false;
+            let title = dialog.title();
+            let pending = dialog.pending_request.is_some();
+            egui::Window::new(title)
+                .id(egui::Id::new("tp_real_fs_dialog"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(RichText::new(format!("主机：{}", dialog.host_label)).font(font_ui(12.2)));
+                    match &dialog.kind {
+                        FsDialogKind::Mkdir { parent } | FsDialogKind::CreateFile { parent } => {
+                            ui.label(RichText::new(format!("远端父目录：{parent}")).font(font_mono(11.2)));
+                            ui.label(RichText::new("新的远端完整路径（不覆盖已存在目标）：").font(font_ui(11.0)));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.path_input)
+                                    .hint_text("完整远端路径，例如 /home/dev/新目录")
+                                    .desired_width(520.0),
+                            );
+                        }
+                        FsDialogKind::Rename { from } => {
+                            ui.label(RichText::new(format!("远端源：{from}")).font(font_mono(11.2)));
+                            ui.label(RichText::new("新的远端完整路径（不覆盖已存在目标；目录不能移动到自身子目录）：").font(font_ui(11.0)));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.path_input)
+                                    .hint_text("新的远端完整路径")
+                                    .desired_width(520.0),
+                            );
+                        }
+                        FsDialogKind::Permissions { path } => {
+                            ui.label(RichText::new(format!("远端路径：{path}")).font(font_mono(11.2)));
+                            ui.label(RichText::new("八进制权限（不跟随符号链接；例如 644 或 755）：").font(font_ui(11.0)));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.mode_input)
+                                    .hint_text("八进制权限，例如 644")
+                                    .desired_width(220.0),
+                            );
+                        }
+                        FsDialogKind::Delete { paths, is_dir } => {
+                            for path in paths {
+                                ui.add(
+                                    egui::Label::new(RichText::new(format!("待删除：{path}")).font(font_mono(11.2)))
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                            }
+                            if *is_dir {
+                                ui.checkbox(
+                                    &mut dialog.recursive,
+                                    "递归删除目录内容（符号链接不跟随；链接本身仅解除链接）",
+                                );
+                            }
+                            ui.label(RichText::new("删除不可恢复；请确认主机与路径。失败/跳过项会在任务清单列出。").font(font_ui(10.9)).color(p.warn));
+                        }
+                    }
+                    if let Some(error) = dialog.error.clone() {
+                        ui.add(egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
+                    }
+                    if pending {
+                        ui.label(RichText::new("正在等待服务器结果…").font(font_ui(11.0)).color(p.warn));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!pending, egui::Button::new("取消")).clicked() {
+                            cancel = true;
+                        }
+                        let confirm_label = match &dialog.kind {
+                            FsDialogKind::Mkdir { .. } => "确认新建目录",
+                            FsDialogKind::CreateFile { .. } => "确认新建文件",
+                            FsDialogKind::Rename { .. } => "确认重命名",
+                            FsDialogKind::Permissions { .. } => "确认修改权限",
+                            FsDialogKind::Delete { .. } => {
+                                if dialog.recursive { "确认递归删除" } else { "确认删除" }
+                            }
+                        };
+                        if ui.add_enabled(!pending, egui::Button::new(confirm_label)).clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if cancel {
+                // modal closed; draft editor if any untouched
+                if dialog.pending_request.is_none() {}
+            } else if confirm {
+                let host_id = dialog.host_id.clone();
+                let generation = dialog.generation;
+                match dialog.kind.clone() {
+                    FsDialogKind::Mkdir { parent } => {
+                        let path = dialog.path_input.trim().to_string();
+                        if path.is_empty() {
+                            dialog.error = Some("请输入新的远端完整路径。".to_string());
+                        } else {
+                            let request_id = self.next_ssh_request_id();
+                            let action = SftpFsAction::Mkdir { path: path.clone() };
+                            if self.real_ops_send(&host_id, generation, request_id, action) {
+                                dialog.pending_request = Some(request_id);
+                                dialog.error = None;
+                                // keep pending dialog for outcome handling
+                                self.real_ssh.fs_dialog = Some(dialog);
+                                return;
+                            } else {
+                                dialog.error =
+                                    Some("无法发送请求：SSH worker 不可用。".to_string());
+                            }
+                            let _ = parent;
+                        }
+                    }
+                    FsDialogKind::CreateFile { parent } => {
+                        let path = dialog.path_input.trim().to_string();
+                        if path.is_empty() {
+                            dialog.error = Some("请输入新的远端完整路径。".to_string());
+                        } else {
+                            let request_id = self.next_ssh_request_id();
+                            let action = SftpFsAction::CreateFile { path };
+                            if self.real_ops_send(&host_id, generation, request_id, action) {
+                                dialog.pending_request = Some(request_id);
+                                dialog.error = None;
+                                self.real_ssh.fs_dialog = Some(dialog);
+                                return;
+                            } else {
+                                dialog.error =
+                                    Some("无法发送请求：SSH worker 不可用。".to_string());
+                            }
+                            let _ = parent;
+                        }
+                    }
+                    FsDialogKind::Rename { from } => {
+                        let to = dialog.path_input.trim().to_string();
+                        if to.is_empty() {
+                            dialog.error = Some("请输入新的远端完整路径。".to_string());
+                        } else if to == from {
+                            dialog.error = Some("源路径和目标路径相同。".to_string());
+                        } else {
+                            let request_id = self.next_ssh_request_id();
+                            let action = SftpFsAction::Rename { from, to };
+                            if self.real_ops_send(&host_id, generation, request_id, action) {
+                                dialog.pending_request = Some(request_id);
+                                dialog.error = None;
+                                self.real_ssh.fs_dialog = Some(dialog);
+                                return;
+                            } else {
+                                dialog.error =
+                                    Some("无法发送请求：SSH worker 不可用。".to_string());
+                            }
+                        }
+                    }
+                    FsDialogKind::Permissions { path } => {
+                        let raw = dialog.mode_input.trim();
+                        let mode = u32::from_str_radix(raw.trim_start_matches("0o"), 8);
+                        match mode {
+                            Ok(mode) if mode <= 0o7777 && !raw.is_empty() => {
+                                let request_id = self.next_ssh_request_id();
+                                let action = SftpFsAction::SetPermissions { path, mode };
+                                if self.real_ops_send(&host_id, generation, request_id, action) {
+                                    dialog.pending_request = Some(request_id);
+                                    dialog.error = None;
+                                    self.real_ssh.fs_dialog = Some(dialog);
+                                    return;
+                                } else {
+                                    dialog.error =
+                                        Some("无法发送请求：SSH worker 不可用。".to_string());
+                                }
+                            }
+                            _ => {
+                                dialog.error = Some(
+                                    "请输入八进制权限（0o7777 以内），例如 644 或 755。"
+                                        .to_string(),
+                                )
+                            }
+                        }
+                    }
+                    FsDialogKind::Delete { paths, .. } => {
+                        if !self.real_ops_connected(&host_id) {
+                            dialog.error = Some("SSH 当前未连接，无法删除。".to_string());
+                        } else {
+                            let task_id = self.next_ssh_request_id();
+                            if let Some(worker) = self.real_ssh.worker.as_ref() {
+                                let sent = worker.send(SshCommand::SftpDeleteStart {
+                                    host_id: host_id.clone(),
+                                    generation,
+                                    task_id,
+                                    paths: paths.clone(),
+                                    recursive: dialog.recursive,
+                                });
+                                if sent {
+                                    self.real_ssh.deletes.push(DeleteTaskUi {
+                                        task_id,
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        recursive: dialog.recursive,
+                                        done: 0,
+                                        total: 0,
+                                        current: String::new(),
+                                        summary: None,
+                                    });
+                                    // dialog intentionally closes, task panel shows progress.
+                                    return;
+                                } else {
+                                    dialog.error =
+                                        Some("无法发送删除请求：SSH worker 不可用。".to_string());
+                                }
+                            } else {
+                                dialog.error =
+                                    Some("无法发送删除请求：SSH worker 不可用。".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            self.real_ssh.fs_dialog = Some(dialog);
+        }
+    }
+}

@@ -213,6 +213,29 @@ pub enum MenuAction {
     RealPaste {
         host_id: String,
     },
+    RealEditOpen {
+        host_id: String,
+        path: String,
+    },
+    RealRenameOpen {
+        host_id: String,
+        path: String,
+    },
+    RealPermissionsOpen {
+        host_id: String,
+        path: String,
+    },
+    RealDeleteOpen {
+        host_id: String,
+        path: String,
+        is_dir: bool,
+    },
+    RealMkdirOpen {
+        host_id: String,
+    },
+    RealCreateFileOpen {
+        host_id: String,
+    },
     RefreshFiles {
         host_id: String,
     },
@@ -630,6 +653,28 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                                 path: path.clone(),
                             },
                         ),
+                        MenuEntry::item(
+                            "重命名 / 移动…（04c 接入）",
+                            MenuAction::RealRenameOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "权限 / 删除…（04c 接入）",
+                            MenuAction::RealPermissionsOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "递归删除…（04c 接入）",
+                            MenuAction::RealDeleteOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                                is_dir: true,
+                            },
+                        ),
                     ]);
                 }
                 SftpEntryKind::Symlink => {
@@ -661,10 +706,25 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                                 path: path.clone(),
                             },
                         ),
+                        MenuEntry::disabled(
+                            "重命名 / 移动…（04c 接入）",
+                            "04a 只读：符号链接不跟随，不对链接本身重命名/移动",
+                        ),
+                        MenuEntry::disabled(
+                            "权限 / 删除…（04c 接入）",
+                            "04a 只读：符号链接不跟随，不改链接目标权限；删除链接请在确认框操作",
+                        ),
                     ]);
                 }
                 _ => {
                     sections.push(vec![
+                        MenuEntry::item(
+                            "打开 / 预览文件（04c 接入）",
+                            MenuAction::RealEditOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
                         MenuEntry::item(
                             "下载…（04b 接入）",
                             MenuAction::RealDownload {
@@ -699,23 +759,35 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                                 path: path.clone(),
                             },
                         ),
+                        MenuEntry::item(
+                            "重命名 / 移动…（04c 接入）",
+                            MenuAction::RealRenameOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "权限 / 删除…（04c 接入）",
+                            MenuAction::RealPermissionsOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "删除…（04c 接入）",
+                            MenuAction::RealDeleteOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                                is_dir: false,
+                            },
+                        ),
                         MenuEntry::disabled(
-                            "打开 / 预览文件（04c 接入）",
-                            "04a 只读目录浏览：不读取、不编辑文件内容，文本查看与冲突处理将在 04c 接入",
+                            "版本比较 / 三方合并（第二阶段）",
+                            "04a 只读进入的文件面板；文本比较、三方合并与版本控制留第二阶段",
                         ),
                     ]);
                 }
             }
-            sections.push(vec![
-                MenuEntry::disabled(
-                    "重命名 / 移动…（04c 接入）",
-                    "独立重命名 UI 留 04c；文件移动请用「剪切（远端）」再「粘贴到此处」",
-                ),
-                MenuEntry::disabled(
-                    "权限 / 删除…（04c 接入）",
-                    "04b 不做改权限或独立删除；剪切跨卷回退只删除已校验完整的源文件",
-                ),
-            ]);
         }
         MenuTarget::RealFileBlank { host_id } => {
             sections.push(vec![
@@ -762,13 +834,17 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 },
             ]);
             sections.push(vec![
-                MenuEntry::disabled(
+                MenuEntry::item(
                     "新建目录…（04b 接入）",
-                    "目录会随上传目录自动创建；独立新建目录留后续批次",
+                    MenuAction::RealMkdirOpen {
+                        host_id: host_id.clone(),
+                    },
                 ),
-                MenuEntry::disabled(
+                MenuEntry::item(
                     "新建文件…（04b 接入）",
-                    "请用上传文件创建新文件；编辑/另存留 04c",
+                    MenuAction::RealCreateFileOpen {
+                        host_id: host_id.clone(),
+                    },
                 ),
             ]);
         }

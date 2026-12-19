@@ -2,6 +2,9 @@
 //! Network ownership stays in crate::ssh worker; this module keeps only
 //! projection state: parsers, statuses, open intents and small login prompts.
 
+use super::real_ops::{
+    DeleteTaskUi, EditConflictUi, EditorLoadingUi, EditorUi, FsDialogUi, SaveAsUi,
+};
 use super::real_sftp::SftpUiState;
 use super::real_transfer::{
     RemoteClipboardUi, TransferConflictUi, TransferDialogUi, TransferTaskUi,
@@ -150,6 +153,12 @@ pub(super) struct RealSshUi {
     pub transfer_dialog: Option<TransferDialogUi>,
     pub transfer_conflicts: Vec<TransferConflictUi>,
     pub transfers: Vec<TransferTaskUi>,
+    pub editor: Option<EditorUi>,
+    pub editor_loading: Option<EditorLoadingUi>,
+    pub edit_conflict: Option<EditConflictUi>,
+    pub edit_save_as: Option<SaveAsUi>,
+    pub fs_dialog: Option<FsDialogUi>,
+    pub deletes: Vec<DeleteTaskUi>,
 }
 
 impl Default for RealSshUi {
@@ -178,6 +187,12 @@ impl Default for RealSshUi {
             transfer_dialog: None,
             transfer_conflicts: Vec::new(),
             transfers: Vec::new(),
+            editor: None,
+            editor_loading: None,
+            edit_conflict: None,
+            edit_save_as: None,
+            fs_dialog: None,
+            deletes: Vec::new(),
         }
     }
 }
@@ -195,6 +210,11 @@ impl RealSshUi {
             || self.export_dialog.is_some()
             || self.transfer_dialog.is_some()
             || !self.transfer_conflicts.is_empty()
+            || self.editor.is_some()
+            || self.editor_loading.is_some()
+            || self.edit_conflict.is_some()
+            || self.edit_save_as.is_some()
+            || self.fs_dialog.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -1281,6 +1301,11 @@ impl TermPierApp {
             | SshEvent::SftpTransferFinished { .. }) => {
                 self.real_transfer_on_event(event);
             }
+            event @ (SshEvent::SftpFsOpFinished { .. }
+            | SshEvent::SftpDeleteProgress { .. }
+            | SshEvent::SftpDeleteFinished { .. }) => {
+                self.real_ops_on_event(event);
+            }
         }
     }
 
@@ -1500,6 +1525,9 @@ impl TermPierApp {
                 conflict.transfer_id,
                 crate::sftp_transfer::SftpConflictResolution::Skip,
             );
+            return true;
+        }
+        if self.real_ops_dismiss_modal() {
             return true;
         }
         false
@@ -2235,6 +2263,7 @@ impl TermPierApp {
             }
         }
         self.show_real_transfer_modals(ctx, p);
+        self.show_real_ops_modals(ctx, p);
     }
 
     // ------------------------------------------------------- real SSH panels
