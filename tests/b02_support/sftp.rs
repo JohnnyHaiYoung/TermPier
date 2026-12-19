@@ -96,6 +96,8 @@ pub struct SftpTestFs {
     dirs: BTreeMap<String, Vec<SftpFixture>>,
     denied: HashSet<String>,
     delays: Arc<Mutex<HashMap<String, Duration>>>,
+    paged: BTreeMap<String, u32>,
+    pub init_delay_ms: u64,
 }
 
 impl Default for SftpTestFs {
@@ -105,6 +107,8 @@ impl Default for SftpTestFs {
             dirs: BTreeMap::new(),
             denied: HashSet::new(),
             delays: Arc::new(Mutex::new(HashMap::new())),
+            paged: BTreeMap::new(),
+            init_delay_ms: 0,
         };
         fs.dir(
             "/home/dev",
@@ -135,6 +139,8 @@ impl SftpTestFs {
             dirs: BTreeMap::new(),
             denied: HashSet::new(),
             delays: Arc::new(Mutex::new(HashMap::new())),
+            paged: BTreeMap::new(),
+            init_delay_ms: 0,
         }
     }
     /// Replaces the entries returned for one existing directory.
@@ -144,6 +150,19 @@ impl SftpTestFs {
     }
     pub fn deny(&mut self, path: &str) -> &mut Self {
         self.denied.insert(normalize(path));
+        self
+    }
+    /// Synthetic directory served 128 entries per READDIR page; no host files
+    /// are materialised, so large-directory tests remain cheap and bounded.
+    pub fn paged_dir(&mut self, path: &str, total: u32) -> &mut Self {
+        let path = normalize(path);
+        self.dirs.entry(path.clone()).or_default();
+        self.paged.insert(path, total);
+        self
+    }
+    /// Artificial delay between subsystem acceptance and SFTP INIT handling.
+    pub fn init_delay(&mut self, delay: Duration) -> &mut Self {
+        self.init_delay_ms = delay.as_millis() as u64;
         self
     }
     /// Artificial READDIR delay for the old-request isolation tests.
@@ -250,6 +269,8 @@ pub(super) struct TestSftpHandler {
     state: Arc<Mutex<ServerState>>,
     open: HashMap<Vec<u8>, String>,
     finished: HashSet<Vec<u8>>,
+    paged_pages: HashMap<Vec<u8>, usize>,
+    next_handle: u64,
 }
 
 impl TestSftpHandler {
@@ -259,6 +280,8 @@ impl TestSftpHandler {
             state,
             open: HashMap::new(),
             finished: HashSet::new(),
+            paged_pages: HashMap::new(),
+            next_handle: 1,
         }
     }
 }
@@ -302,11 +325,12 @@ impl russh_sftp::server::Handler for TestSftpHandler {
             return Err(StatusCode::Failure);
         }
         self.state.lock().unwrap().sftp_opendirs += 1;
-        self.open
-            .insert(resolved.as_bytes().to_vec(), resolved.clone());
+        self.next_handle += 1;
+        let handle_key = format!("dir-{}", self.next_handle).into_bytes();
+        self.open.insert(handle_key.clone(), resolved);
         Ok(Handle {
             id,
-            handle: SftpHandle::from(resolved.as_bytes()),
+            handle: SftpHandle::from(handle_key.as_slice()),
         })
     }
 
@@ -315,6 +339,29 @@ impl russh_sftp::server::Handler for TestSftpHandler {
         let Some(path) = self.open.get(&key).cloned() else {
             return Err(StatusCode::Failure);
         };
+        if let Some(total) = self.fs.paged.get(&path).copied() {
+            let page = *self.paged_pages.get(&key).unwrap_or(&0);
+            let start = page.saturating_mul(128);
+            let total = total as usize;
+            if start >= total {
+                return Err(StatusCode::Eof);
+            }
+            let end = (start + 128).min(total);
+            let files = (start..end)
+                .map(|index| {
+                    let name = format!("sample-{index:05}.log");
+                    let item = SftpFixture::file(&name, 22, 0o644);
+                    File {
+                        filename: SftpString::from(name),
+                        longname: String::new(),
+                        attrs: item.attrs(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.paged_pages.insert(key, page + 1);
+            self.state.lock().unwrap().sftp_readdirs += 1;
+            return Ok(Name { id, files });
+        }
         // First READDIR returns all entries; the next one reports EOF as the
         // protocol expects. This mirrors a small OpenSSH directory response.
         if !self.finished.insert(key) {
@@ -342,6 +389,8 @@ impl russh_sftp::server::Handler for TestSftpHandler {
         let key = handle.as_bytes().to_vec();
         self.open.remove(&key);
         self.finished.remove(&key);
+        self.paged_pages.remove(&key);
+        self.state.lock().unwrap().sftp_closes += 1;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,

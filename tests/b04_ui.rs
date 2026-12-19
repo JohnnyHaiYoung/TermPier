@@ -653,3 +653,155 @@ fn sftp_max_sessions_error_is_shown_in_panel_and_original_terminal_survives() {
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
     }
 }
+
+#[test]
+fn sftp_hidden_filter_clears_invisible_selection_via_toolbar_menu_and_settings() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let server = TestSshServer::start(ServerConfig::default());
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "b04-hidden-sel");
+    login_host(&mut u, &server, "test-secret");
+    open_sftp_browser(&mut u);
+    u.pump(8, |ui| ui.has("/home/dev") && ui.visible("readme.txt"));
+
+    // 1) Toolbar toggle: select .hidden, hide it, then More must target the
+    // current directory blank instead of the invisible row.
+    u.left("显示隐藏文件");
+    u.pump(3, |ui| ui.visible(".hidden"));
+    u.left(".hidden");
+    u.settle();
+    u.left("隐藏点文件");
+    u.pump(3, |ui| !ui.visible(".hidden"));
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("刷新文件列表"));
+    assert!(
+        !u.has("打开 / 预览文件"),
+        "hidden selection survived toolbar filter"
+    );
+    assert!(!u.has("SFTP 条目 · .hidden"));
+    assert!(u.visible("新建目录…（04b 接入）"));
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    // 2) Menu toggle: select .hidden again, right-click the blank area and
+    // hide via the menu action; the selection must be cleared there too.
+    u.left("显示隐藏文件");
+    u.pump(3, |ui| ui.visible(".hidden"));
+    u.left(".hidden");
+    u.settle();
+    u.click(Pos2::new(90.0, u.h - 95.0), Btn::Secondary);
+    u.pump(3, |ui| {
+        ui.visible("隐藏点文件") && ui.visible("刷新文件列表")
+    });
+    u.left("隐藏点文件");
+    u.pump(3, |ui| !ui.visible(".hidden"));
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("刷新文件列表"));
+    assert!(
+        !u.has("打开 / 预览文件"),
+        "hidden selection survived menu filter"
+    );
+    assert!(!u.has("SFTP 条目 · .hidden"));
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    // 3) Global Settings checkbox: select .hidden, turn the setting off in
+    // the Settings modal, then More must again fall back to the directory.
+    u.left("显示隐藏文件");
+    u.pump(3, |ui| ui.visible(".hidden"));
+    u.left(".hidden");
+    u.settle();
+    u.left("设置");
+    u.pump(4, |ui| ui.has("显示隐藏文件（点文件）"));
+    u.left("显示隐藏文件（点文件）");
+    u.settle();
+    // The checkbox label stays visible after toggling; close/save the modal.
+    u.left("完成");
+    u.pump(4, |ui| !ui.has("显示隐藏文件（点文件）"));
+    assert!(!u.visible(".hidden"));
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("刷新文件列表"));
+    assert!(
+        !u.has("打开 / 预览文件"),
+        "hidden selection survived global settings filter"
+    );
+    assert!(!u.has("SFTP 条目 · .hidden"));
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn sftp_blank_right_click_covers_entire_panel_for_nonempty_and_empty_directories() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let mut fs = SftpTestFs::with_home("/home/dev");
+    fs.dir(
+        "/home/dev",
+        vec![
+            SftpFixture::dir("empty", 0o755),
+            SftpFixture::file("only.txt", 4, 0o644),
+        ],
+    );
+    fs.dir("/home/dev/empty", vec![]);
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "b04-blank");
+    login_host(&mut u, &server, "test-secret");
+    open_sftp_browser(&mut u);
+    u.pump(8, |ui| ui.has("/home/dev") && ui.visible("only.txt"));
+
+    // Right-click far below the last row (the old implementation stopped at
+    // a 70px blank tail and ignored this point).
+    let far = Pos2::new(90.0, u.h - 95.0);
+    assert!(far.y > u.find("only.txt").y + 100.0);
+    u.click(far, Btn::Secondary);
+    u.pump(3, |ui| {
+        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+    });
+    assert!(!u.has("打开 / 预览文件"));
+    assert!(!u.has("下载…（04b 接入）"));
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    // Near the last row (inside the old 70px tail) still opens directory blank.
+    let near = Pos2::new(90.0, u.find("only.txt").y + 55.0);
+    u.click(near, Btn::Secondary);
+    u.pump(3, |ui| {
+        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+    });
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    // Empty directory: the remaining visible panel is still right-clickable.
+    u.left("empty");
+    u.pump(8, |ui| ui.has("/home/dev/empty") && ui.has("空目录"));
+    u.click(far, Btn::Secondary);
+    u.pump(3, |ui| {
+        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+    });
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+    let empty_label = u.find("空目录");
+    u.click(Pos2::new(90.0, empty_label.y + 55.0), Btn::Secondary);
+    u.pump(3, |ui| {
+        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+    });
+    u.key(Key::Escape, Mods::default());
+    u.settle();
+
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}

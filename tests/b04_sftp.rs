@@ -577,3 +577,446 @@ fn fast_directory_request_wins_and_reconnect_rejects_old_generation() {
     }
     assert_eq!(server.snapshot().auth_successes, 2);
 }
+
+#[test]
+fn sftp_initialization_is_async_single_flight_and_keeps_terminal_responsive() {
+    let mut fs = SftpTestFs::default();
+    fs.init_delay(Duration::from_millis(800));
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-async");
+    sftp_list(&h, "sftp-async", 1, 800, None);
+    sftp_list(&h, "sftp-async", 1, 801, None);
+    // Wait until the server has accepted the subsystem and is delaying INIT.
+    let wait_start = Instant::now();
+    while server.snapshot().sftp_subsystem_requests == 0
+        && wait_start.elapsed() < Duration::from_secs(3)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.snapshot().sftp_subsystem_requests, 1);
+    let input_start = Instant::now();
+    assert!(h.worker.send(SshCommand::Input {
+        host_id: "sftp-async".into(),
+        generation: 1,
+        terminal_id: "t1".into(),
+        request_id: 900,
+        data: b"pwd\r".to_vec(),
+    }));
+    let got_input = || {
+        server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|data| data.windows(3).any(|w| w == b"pwd"))
+    };
+    while !got_input() && input_start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let input_elapsed = input_start.elapsed();
+    assert!(
+        got_input(),
+        "original terminal input did not reach the server during SFTP init"
+    );
+    assert!(
+        input_elapsed < Duration::from_millis(600),
+        "terminal input stalled for {input_elapsed:?} while SFTP init delay is 800ms"
+    );
+    // Both concurrent first requests are served after the single SFTP init,
+    // with no duplicate channel/authentication attempt.
+    let mut got_ids = Vec::new();
+    let dirs_start = Instant::now();
+    while got_ids.len() < 2 && dirs_start.elapsed() < Duration::from_secs(8) {
+        if let Some(SshEvent::SftpDirectory {
+            request_id, path, ..
+        }) = h.worker.try_recv()
+        {
+            if request_id == 800 || request_id == 801 {
+                assert_eq!(path, "/home/dev");
+                got_ids.push(request_id);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    got_ids.sort();
+    assert_eq!(
+        got_ids,
+        vec![800, 801],
+        "both queued first listings must complete"
+    );
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 1);
+    assert_eq!(snap.shell_requests, 1);
+    assert_eq!(snap.channel_opens, 2, "terminal + exactly one SFTP channel");
+    assert_eq!(
+        snap.sftp_subsystem_requests, 1,
+        "single-flight initialization"
+    );
+    assert!(
+        snap.sftp_closes >= 2,
+        "each listed directory handle is closed"
+    );
+    send_pwd_and_wait(&h.worker, "sftp-async", 1, "t1");
+    assert_eq!(server.snapshot().auth_successes, 1);
+}
+
+#[test]
+fn failed_sftp_init_answers_all_pending_requests_once_and_explicit_retry_is_allowed() {
+    let server = TestSshServer::start(ServerConfig {
+        sftp_supported: false,
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-init-fail");
+    sftp_list(&h, "sftp-init-fail", 1, 810, None);
+    sftp_list(&h, "sftp-init-fail", 1, 811, Some("/home/dev/src"));
+    let mut errors = Vec::new();
+    let started = Instant::now();
+    while errors.len() < 2 && started.elapsed() < Duration::from_secs(8) {
+        if let Some(SshEvent::SftpError {
+            request_id,
+            kind,
+            reason,
+            ..
+        }) = h.worker.try_recv()
+        {
+            if request_id == 810 || request_id == 811 {
+                assert_eq!(kind, SftpErrorKind::SubsystemRejected, "{reason}");
+                assert!(
+                    reason.contains("拒绝") && reason.contains("sftp"),
+                    "{reason}"
+                );
+                errors.push(request_id);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    errors.sort();
+    assert_eq!(
+        errors,
+        vec![810, 811],
+        "all coalesced pending requests get the init failure"
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let snap = server.snapshot();
+    assert_eq!(
+        snap.sftp_subsystem_requests, 1,
+        "one init attempt for concurrent requests"
+    );
+    assert_eq!(snap.sftp_subsystem_rejections, 1);
+    assert_eq!(snap.auth_successes, 1);
+    // Only an explicit later user request may retry; it is not automatic.
+    sftp_list(&h, "sftp-init-fail", 1, 812, None);
+    let (kind, reason) = wait_sftp_error(&h.worker, "sftp-init-fail", 1, 812);
+    assert_eq!(kind, SftpErrorKind::SubsystemRejected, "{reason}");
+    assert_eq!(server.snapshot().sftp_subsystem_requests, 2);
+    assert_eq!(server.snapshot().auth_successes, 1);
+    send_pwd_and_wait(&h.worker, "sftp-init-fail", 1, "t1");
+}
+
+#[test]
+fn disconnect_during_sftp_init_cancels_pending_requests_and_reconnect_gets_fresh_state() {
+    let mut fs = SftpTestFs::default();
+    fs.init_delay(Duration::from_millis(1100));
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-init-drop");
+    sftp_list(&h, "sftp-init-drop", 1, 820, None);
+    sftp_list(&h, "sftp-init-drop", 1, 821, Some("/home/dev/src"));
+    let started = Instant::now();
+    while server.snapshot().sftp_subsystem_requests == 0
+        && started.elapsed() < Duration::from_secs(3)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.snapshot().sftp_subsystem_requests, 1);
+    assert!(h.worker.send(SshCommand::Disconnect {
+        host_id: "sftp-init-drop".into(),
+        generation: 1,
+    }));
+    wait_event(
+        &h.worker,
+        5,
+        |event| matches!(event, SshEvent::Status { host_id, generation: 1, status: SshStatus::Closed, .. } if host_id == "sftp-init-drop"),
+    );
+    // Wait past the delayed INIT; the aborted init/pending requests must not
+    // deliver any old-generation directory/error event.
+    std::thread::sleep(Duration::from_millis(1250));
+    while let Some(event) = h.worker.try_recv() {
+        if let SshEvent::SftpDirectory {
+            generation,
+            request_id,
+            ..
+        }
+        | SshEvent::SftpError {
+            generation,
+            request_id,
+            ..
+        } = event
+        {
+            assert!(
+                generation != 1 || (request_id != 820 && request_id != 821),
+                "disconnected init delivered a stale SFTP event: {event:?}"
+            );
+        }
+    }
+    // Reconnect as generation 2: fresh init starts only on the new request.
+    connect(&h, "sftp-init-drop", server.port, 2, 2, "t1");
+    let e = wait_event(&h.worker, 8, |event| {
+        matches!(
+            event,
+            SshEvent::HostKeyPrompt { generation: 2, .. }
+                | SshEvent::TerminalOpened { generation: 2, .. }
+        )
+    });
+    if matches!(e, SshEvent::HostKeyPrompt { .. }) {
+        if let SshEvent::HostKeyPrompt { prompt_id, .. } = e {
+            h.worker.send(SshCommand::HostKeyDecision {
+                host_id: "sftp-init-drop".into(),
+                generation: 2,
+                prompt_id,
+                accept: true,
+            });
+        }
+        wait_event(
+            &h.worker,
+            8,
+            |event| matches!(event, SshEvent::TerminalOpened { host_id, generation: 2, .. } if host_id == "sftp-init-drop"),
+        );
+    }
+    assert_eq!(server.snapshot().auth_successes, 2);
+    sftp_list(&h, "sftp-init-drop", 2, 830, None);
+    let (path, entries, _) = wait_sftp_dir(&h.worker, "sftp-init-drop", 2, 830);
+    assert_eq!(path, "/home/dev");
+    assert!(entries.iter().any(|entry| entry.name == "readme.txt"));
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 2);
+    assert_eq!(snap.sftp_subsystem_requests, 2, "one init per generation");
+}
+
+#[test]
+fn sftp_directory_cap_is_enforced_during_readdir_with_lookahead_and_close() {
+    let mut fs = SftpTestFs::default();
+    for total in [4095u32, 4096, 4097, 8192] {
+        fs.paged_dir(&format!("/home/dev/p{total}"), total);
+    }
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-bound");
+    let cases = [
+        (4095u32, 4095usize, false, 32usize),
+        (4096, 4096, false, 32),
+        (4097, 4096, true, 33),
+        (8192, 4096, true, 33),
+    ];
+    for (index, (total, expected_len, expected_truncated, expected_pages)) in
+        cases.into_iter().enumerate()
+    {
+        let path = format!("/home/dev/p{total}");
+        let before = server.snapshot();
+        let request_id = 900 + index as u64;
+        sftp_list(&h, "sftp-bound", 1, request_id, Some(&path));
+        let (resolved, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-bound", 1, request_id);
+        assert_eq!(resolved, path);
+        assert_eq!(entries.len(), expected_len, "total {total}");
+        assert_eq!(truncated, expected_truncated, "total {total}");
+        let after = server.snapshot();
+        assert_eq!(
+            after.sftp_readdirs - before.sftp_readdirs,
+            expected_pages,
+            "wire READDIR pages for {total}: cap must stop reading at 4096 + one lookahead"
+        );
+        assert_eq!(
+            after.sftp_closes - before.sftp_closes,
+            1,
+            "directory handle must be closed for total {total}"
+        );
+        let names: std::collections::HashSet<&str> =
+            entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names.len(), entries.len(), "no duplicates at total {total}");
+        for entry in &entries {
+            assert!(entry.name.starts_with("sample-"), "{}", entry.name);
+            assert_eq!(entry.permissions, "-rw-r--r--");
+            assert_eq!(entry.kind, SftpEntryKind::File);
+        }
+    }
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 1);
+    assert_eq!(snap.shell_requests, 1);
+    assert_eq!(snap.channel_opens, 2);
+    assert_eq!(
+        snap.sftp_subsystem_requests, 1,
+        "same SFTP session reused across directories"
+    );
+}
+
+#[test]
+fn sftp_permissions_include_setuid_setgid_and_sticky_bits() {
+    let mut fs = SftpTestFs::default();
+    fs.dir(
+        "/home/dev",
+        vec![
+            SftpFixture::dir("drop", 0o1777),
+            SftpFixture::dir("team", 0o2755),
+            SftpFixture::dir("shared", 0o3775),
+            SftpFixture::file("sample", 3, 0o4644),
+            SftpFixture::file("group", 3, 0o2644),
+            SftpFixture::file("stickyfile", 3, 0o1644),
+        ],
+    );
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-mode");
+    sftp_list(&h, "sftp-mode", 1, 940, None);
+    let (_, entries, _) = wait_sftp_dir(&h.worker, "sftp-mode", 1, 940);
+    let actual = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {:04o} {}",
+                entry.name,
+                entry.mode & 0o7777,
+                entry.permissions
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            "drop 1777 drwxrwxrwt",
+            "shared 3775 drwxrwsr-t",
+            "team 2755 drwxr-sr-x",
+            "group 2644 -rw-r-Sr--",
+            "sample 4644 -rwSr--r--",
+            "stickyfile 1644 -rw-r--r-T",
+        ]
+    );
+}
+
+#[test]
+fn disconnect_during_slow_readdir_cancels_task_and_old_response_never_arrives() {
+    let mut fs = SftpTestFs::default();
+    fs.delay("/home/dev/src", Duration::from_millis(900));
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-read-drop");
+    sftp_list(&h, "sftp-read-drop", 1, 960, Some("/home/dev/src"));
+    let started = Instant::now();
+    while server.snapshot().sftp_opendirs == 0 && started.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        server.snapshot().sftp_opendirs > 0,
+        "slow readdir should be in flight"
+    );
+    assert!(h.worker.send(SshCommand::Disconnect {
+        host_id: "sftp-read-drop".into(),
+        generation: 1,
+    }));
+    wait_event(
+        &h.worker,
+        5,
+        |event| matches!(event, SshEvent::Status { host_id, generation: 1, status: SshStatus::Closed, .. } if host_id == "sftp-read-drop"),
+    );
+    std::thread::sleep(Duration::from_millis(1050));
+    while let Some(event) = h.worker.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                SshEvent::SftpDirectory {
+                    request_id: 960,
+                    ..
+                } | SshEvent::SftpError {
+                    request_id: 960,
+                    ..
+                }
+            ),
+            "cancelled slow readdir leaked a result: {event:?}"
+        );
+    }
+}
+
+#[test]
+fn sftp_readdir_timeout_is_reported_and_handle_is_closed_before_next_list() {
+    let mut fs = SftpTestFs::default();
+    fs.dir(
+        "/home/dev/slow",
+        vec![SftpFixture::file("late.txt", 1, 0o644)],
+    );
+    fs.delay("/home/dev/slow", Duration::from_secs(16));
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-timeout");
+    let closes_before = server.snapshot().sftp_closes;
+    let started = Instant::now();
+    sftp_list(&h, "sftp-timeout", 1, 970, Some("/home/dev/slow"));
+    let event = wait_event(&h.worker, 20, |event| {
+        matches!(
+            event,
+            SshEvent::SftpError {
+                request_id: 970,
+                ..
+            } | SshEvent::SftpDirectory {
+                request_id: 970,
+                ..
+            }
+        )
+    });
+    let elapsed = started.elapsed();
+    match event {
+        SshEvent::SftpError { kind, reason, .. } => {
+            assert_eq!(kind, SftpErrorKind::Timeout, "{reason}");
+            assert!(reason.contains("超时"), "{reason}");
+        }
+        other => panic!("slow readdir should time out instead of draining: {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_secs(14),
+        "timeout fired too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(19),
+        "timeout took too long: {elapsed:?}"
+    );
+    // The server's delayed READDIR returns at ~16s; the queued CLOSE is then
+    // processed. This observes that a CLOSE was sent on the timeout path.
+    let close_wait = Instant::now();
+    while server.snapshot().sftp_closes <= closes_before
+        && close_wait.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        server.snapshot().sftp_closes > closes_before,
+        "timeout path must close the directory handle"
+    );
+    // The SFTP session remains reusable for the next explicit request.
+    sftp_list(&h, "sftp-timeout", 1, 971, None);
+    let (path, entries, _) = wait_sftp_dir(&h.worker, "sftp-timeout", 1, 971);
+    assert_eq!(path, "/home/dev");
+    assert!(entries.iter().any(|entry| entry.name == "readme.txt"));
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 1);
+    assert_eq!(snap.shell_requests, 1);
+    assert_eq!(snap.sftp_subsystem_requests, 1);
+}

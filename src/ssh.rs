@@ -11,8 +11,9 @@ use crate::store::{KnownHostKey, Profile, Store};
 use russh::client;
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, ChannelOpenFailure, Disconnect};
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileType;
+use russh_sftp::client::error::Error as SftpClientError;
+use russh_sftp::client::rawsession::RawSftpSession;
+use russh_sftp::protocol::{FileType, SftpHandle, StatusCode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -441,6 +442,9 @@ enum ConnEvent {
         request_id: RequestId,
         kind: SftpErrorKind,
         reason: String,
+    },
+    SftpReady {
+        result: SftpResult<Arc<RawSftpSession>>,
     },
 }
 
@@ -1171,6 +1175,10 @@ async fn authenticate_keyboard_interactive(
 
 type SftpResult<T> = Result<T, (SftpErrorKind, String)>;
 
+const SFTP_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
+const SFTP_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// ls-style permission text including setuid/setgid/sticky special bits.
 fn format_sftp_permissions(kind: SftpEntryKind, mode: u32) -> String {
     let type_char = match kind {
         SftpEntryKind::Directory => 'd',
@@ -1180,12 +1188,36 @@ fn format_sftp_permissions(kind: SftpEntryKind, mode: u32) -> String {
     };
     let mut out = String::with_capacity(10);
     out.push(type_char);
-    for shift in [6, 3, 0] {
-        let bits = (mode >> shift) & 0o7;
-        out.push(if bits & 0b100 != 0 { 'r' } else { '-' });
-        out.push(if bits & 0b010 != 0 { 'w' } else { '-' });
-        out.push(if bits & 0b001 != 0 { 'x' } else { '-' });
-    }
+    let setuid = mode & 0o4000 != 0;
+    let setgid = mode & 0o2000 != 0;
+    let sticky = mode & 0o1000 != 0;
+    let owner = (mode >> 6) & 0o7;
+    let group = (mode >> 3) & 0o7;
+    let other = mode & 0o7;
+    out.push(if owner & 0b100 != 0 { 'r' } else { '-' });
+    out.push(if owner & 0b010 != 0 { 'w' } else { '-' });
+    out.push(match (owner & 0b001 != 0, setuid) {
+        (true, true) => 's',
+        (true, false) => 'x',
+        (false, true) => 'S',
+        (false, false) => '-',
+    });
+    out.push(if group & 0b100 != 0 { 'r' } else { '-' });
+    out.push(if group & 0b010 != 0 { 'w' } else { '-' });
+    out.push(match (group & 0b001 != 0, setgid) {
+        (true, true) => 's',
+        (true, false) => 'x',
+        (false, true) => 'S',
+        (false, false) => '-',
+    });
+    out.push(if other & 0b100 != 0 { 'r' } else { '-' });
+    out.push(if other & 0b010 != 0 { 'w' } else { '-' });
+    out.push(match (other & 0b001 != 0, sticky) {
+        (true, true) => 't',
+        (true, false) => 'x',
+        (false, true) => 'T',
+        (false, false) => '-',
+    });
     out
 }
 
@@ -1197,56 +1229,56 @@ fn sftp_channel_open_reason(reason: ChannelOpenFailure) -> String {
         ChannelOpenFailure::ResourceShortage => "resource shortage：服务器资源不足",
         ChannelOpenFailure::ConnectFailed => {
             "connect failed：服务器无法建立通道（OpenSSH 在达到 MaxSessions 等会话数上限时也会返回此原因）"
-        },
+        }
         ChannelOpenFailure::UnknownChannelType => "unknown channel type：服务器不支持会话通道",
         _ => "服务器拒绝了会话通道",
     };
     format!("服务器拒绝打开 SFTP 会话通道（{detail}）。原终端未受影响。")
 }
 
-fn map_sftp_client_error(error: &impl std::fmt::Display) -> (SftpErrorKind, String) {
-    let message = error.to_string();
-    let lower = message.to_lowercase();
-    if lower.contains("permission denied") {
-        (
-            SftpErrorKind::PermissionDenied,
-            format!("权限被拒绝：{message}"),
-        )
-    } else if lower.contains("no such file") {
-        (SftpErrorKind::NoSuchFile, format!("目录不存在：{message}"))
-    } else if lower.contains("no connection")
-        || lower.contains("connection lost")
-        || lower.contains("i/o:")
-        || lower.contains("unexpected eof")
-        || lower.contains("channel closed")
-    {
-        (
+fn map_sftp_client_error(error: &SftpClientError) -> (SftpErrorKind, String) {
+    match error {
+        SftpClientError::Status(status) => match status.status_code {
+            StatusCode::NoSuchFile => (
+                SftpErrorKind::NoSuchFile,
+                format!("目录不存在：{}", status.error_message),
+            ),
+            StatusCode::PermissionDenied => (
+                SftpErrorKind::PermissionDenied,
+                format!("权限被拒绝：{}", status.error_message),
+            ),
+            StatusCode::NoConnection | StatusCode::ConnectionLost => {
+                (SftpErrorKind::Disconnected, "SFTP 连接已断开。".to_string())
+            }
+            StatusCode::OpUnsupported => (
+                SftpErrorKind::Protocol,
+                "服务器不支持该 SFTP 操作。".to_string(),
+            ),
+            _ => (
+                SftpErrorKind::Failure,
+                format!("SFTP 服务器错误：{}", status.error_message),
+            ),
+        },
+        SftpClientError::Timeout => (SftpErrorKind::Timeout, "SFTP 请求超时。".to_string()),
+        SftpClientError::IO(message) => (
             SftpErrorKind::Disconnected,
-            format!("SFTP 连接已断开：{message}"),
-        )
-    } else if lower.contains("timeout") {
-        (SftpErrorKind::Timeout, "SFTP 请求超时。".to_string())
-    } else if lower.contains("not supported") || lower.contains("unsupported") {
-        (
-            SftpErrorKind::Protocol,
-            format!("服务器不支持该 SFTP 操作：{message}"),
-        )
-    } else if lower.contains("unexpected behavior")
-        || lower.contains("bad message")
-        || lower.contains("unexpected packet")
-    {
-        (SftpErrorKind::Protocol, format!("SFTP 协议错误：{message}"))
-    } else {
-        (
+            format!("SFTP 连接中断：{message}"),
+        ),
+        SftpClientError::Limited(message) => (
             SftpErrorKind::Failure,
-            format!("SFTP 服务器错误：{message}"),
-        )
+            format!("SFTP 请求超出服务器限制：{message}"),
+        ),
+        SftpClientError::UnexpectedPacket | SftpClientError::UnexpectedBehavior(_) => {
+            (SftpErrorKind::Protocol, "SFTP 协议错误。".to_string())
+        }
     }
 }
 
 /// Opens the SFTP subsystem on the SAME authenticated russh Handle as the
 /// terminals. It never authenticates again and never runs a shell command.
-async fn open_sftp_session(handle: &client::Handle<ClientHandler>) -> SftpResult<SftpSession> {
+async fn open_sftp_session(
+    handle: &client::Handle<ClientHandler>,
+) -> SftpResult<Arc<RawSftpSession>> {
     let mut channel =
         match tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session()).await {
             Err(_) => {
@@ -1315,54 +1347,71 @@ async fn open_sftp_session(handle: &client::Handle<ClientHandler>) -> SftpResult
         }
     }
     let stream = channel.into_stream();
-    match tokio::time::timeout(Duration::from_secs(15), SftpSession::new(stream)).await {
+    let session = RawSftpSession::new(stream);
+    session.set_timeout(SFTP_OPERATION_TIMEOUT.as_secs());
+    match tokio::time::timeout(SFTP_OPERATION_TIMEOUT, session.init()).await {
         Err(_) => Err((
             SftpErrorKind::Timeout,
             "SFTP 会话初始化超时。原终端未受影响。".to_string(),
         )),
         Ok(Err(err)) => Err(map_sftp_client_error(&err)),
-        Ok(Ok(session)) => Ok(session),
+        Ok(Ok(_version)) => Ok(Arc::new(session)),
     }
 }
 
-async fn sftp_list_directory(
-    session: Arc<SftpSession>,
-    path: Option<String>,
-) -> SftpResult<(String, Vec<SftpEntry>, bool)> {
-    let work = async move {
-        let target = path.unwrap_or_else(|| ".".to_string());
-        let resolved = session
-            .canonicalize(target)
-            .await
-            .map_err(|err| map_sftp_client_error(&err))?;
-        let resolved = resolved.to_string();
-        let metadata = session
-            .metadata(resolved.clone())
-            .await
-            .map_err(|err| map_sftp_client_error(&err))?;
-        if !metadata.is_dir() {
-            return Err((
-                SftpErrorKind::NotDirectory,
-                format!("目标不是目录：{resolved}"),
-            ));
-        }
-        let read_dir = session
-            .read_dir(resolved.clone())
-            .await
-            .map_err(|err| map_sftp_client_error(&err))?;
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        for entry in read_dir {
+async fn await_sftp_or_timeout<F, T>(deadline: tokio::time::Instant, future: F) -> SftpResult<T>
+where
+    F: std::future::Future<Output = Result<T, SftpClientError>>,
+{
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err((
+            SftpErrorKind::Timeout,
+            "SFTP 目录列表请求超时。".to_string(),
+        )),
+        result = future => result.map_err(|err| map_sftp_client_error(&err)),
+    }
+}
+
+/// Reads READDIR pages only until the cap plus at most one lookahead page is
+/// known. It never drains a large directory. The caller owns and closes the
+/// directory handle on every path (success, error, timeout).
+async fn sftp_read_entries_bounded(
+    session: &RawSftpSession,
+    handle: &SftpHandle,
+    deadline: tokio::time::Instant,
+) -> SftpResult<(Vec<SftpEntry>, bool)> {
+    let mut entries: Vec<SftpEntry> = Vec::new();
+    let mut truncated = false;
+    loop {
+        let page = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err((
+                    SftpErrorKind::Timeout,
+                    "SFTP 目录列表请求超时。".to_string(),
+                ));
+            }
+            result = session.readdir(handle.clone()) => result,
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(SftpClientError::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(err) => return Err(map_sftp_client_error(&err)),
+        };
+        let mut page_had_entry = false;
+        for file in page.files {
+            let name = file.filename.to_string();
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            page_had_entry = true;
             if entries.len() >= SFTP_MAX_ENTRIES {
                 truncated = true;
                 break;
             }
-            let name = entry.file_name().to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let metadata = entry.metadata();
-            let kind = match entry.file_type() {
+            let metadata = file.attrs;
+            let kind = match metadata.file_type() {
                 FileType::Dir => SftpEntryKind::Directory,
                 FileType::File => SftpEntryKind::File,
                 FileType::Symlink => SftpEntryKind::Symlink,
@@ -1378,27 +1427,102 @@ async fn sftp_list_directory(
                 modified: metadata.mtime,
             });
         }
-        let rank = |kind: SftpEntryKind| match kind {
-            SftpEntryKind::Directory => 0,
-            SftpEntryKind::File => 1,
-            SftpEntryKind::Symlink => 2,
-            SftpEntryKind::Other => 3,
-        };
-        entries.sort_by(|a, b| {
-            rank(a.kind)
-                .cmp(&rank(b.kind))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        Ok((resolved, entries, truncated))
-    };
-    match tokio::time::timeout(Duration::from_secs(15), work).await {
-        Err(_) => Err((
-            SftpErrorKind::Timeout,
-            "SFTP 目录列表请求超时。".to_string(),
-        )),
-        Ok(result) => result,
+        if truncated {
+            break;
+        }
+        if !page_had_entry {
+            // Empty or dot-only NAME page: treat as end to avoid spinning on
+            // a misbehaving server (normal servers report EOF instead).
+            break;
+        }
+        // If entries.len() == SFTP_MAX_ENTRIES we deliberately read once more:
+        // that single lookahead page tells us whether truncated is true.
     }
+    Ok((entries, truncated))
+}
+
+async fn sftp_list_directory(
+    session: Arc<RawSftpSession>,
+    path: Option<String>,
+) -> SftpResult<(String, Vec<SftpEntry>, bool)> {
+    let deadline = tokio::time::Instant::now() + SFTP_OPERATION_TIMEOUT;
+    let target = path.unwrap_or_else(|| ".".to_string());
+    let name = await_sftp_or_timeout(deadline, session.realpath(target)).await?;
+    let Some(first) = name.files.into_iter().next() else {
+        return Err((
+            SftpErrorKind::Protocol,
+            "SFTP realpath 未返回路径。".to_string(),
+        ));
+    };
+    let resolved = first.filename.to_string();
+    let attrs = await_sftp_or_timeout(deadline, session.stat(resolved.clone())).await?;
+    if !attrs.attrs.is_dir() {
+        return Err((
+            SftpErrorKind::NotDirectory,
+            format!("目标不是目录：{resolved}"),
+        ));
+    }
+    let dir = await_sftp_or_timeout(deadline, session.opendir(resolved.clone())).await?;
+    let outcome = sftp_read_entries_bounded(session.as_ref(), &dir.handle, deadline).await;
+    // Release the remote directory handle on success, error and timeout alike.
+    let _ = tokio::time::timeout(SFTP_CLOSE_TIMEOUT, session.close(dir.handle)).await;
+    let (mut entries, truncated) = outcome?;
+    let rank = |kind: SftpEntryKind| match kind {
+        SftpEntryKind::Directory => 0,
+        SftpEntryKind::File => 1,
+        SftpEntryKind::Symlink => 2,
+        SftpEntryKind::Other => 3,
+    };
+    entries.sort_by(|a, b| {
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok((resolved, entries, truncated))
+}
+
+struct PendingSftpRequest {
+    request_id: RequestId,
+    path: Option<String>,
+}
+
+enum SftpConnectionState {
+    Initializing,
+    Ready(Arc<RawSftpSession>),
+}
+
+fn spawn_sftp_list_task(
+    session: Arc<RawSftpSession>,
+    pending: PendingSftpRequest,
+    internal_tx: mpsc::Sender<ConnEvent>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    let PendingSftpRequest { request_id, path } = pending;
+    let task = tokio::spawn(async move {
+        match sftp_list_directory(session, path).await {
+            Ok((resolved, entries, truncated)) => {
+                let _ = internal_tx
+                    .send(ConnEvent::SftpListed {
+                        request_id,
+                        path: resolved,
+                        entries,
+                        truncated,
+                    })
+                    .await;
+            }
+            Err((kind, reason)) => {
+                let _ = internal_tx
+                    .send(ConnEvent::SftpFailed {
+                        request_id,
+                        kind,
+                        reason,
+                    })
+                    .await;
+            }
+        }
+    });
+    tasks.push(task);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1573,17 +1697,21 @@ async fn run_connection(
     drop(saved_secret);
     drop(password);
     send_status(SshStatus::Connected);
+    // Shared so background SFTP initialization/list tasks can open channels on
+    // the SAME authenticated Handle without blocking the terminal event loop.
+    let handle = Arc::new(handle);
 
     let (internal_tx, mut internal_rx) = mpsc::channel::<ConnEvent>(64);
     let mut terminals: HashMap<String, TerminalHandle> = HashMap::new();
     let mut exit_codes: HashMap<String, u32> = HashMap::new();
     // SFTP belongs to the authenticated Transport, not to any terminal tab.
     // It is opened lazily on the first listing and reused for later listings.
-    let mut sftp: Option<Arc<SftpSession>> = None;
+    let mut sftp_state: Option<SftpConnectionState> = None;
+    let mut pending_sftp: Vec<PendingSftpRequest> = Vec::new();
     let mut sftp_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     match open_terminal(
-        &handle,
+        handle.as_ref(),
         &initial_terminal_id,
         initial_request_id,
         initial_cols,
@@ -1622,7 +1750,7 @@ async fn run_connection(
             command = conn_rx.recv() => {
                 match command {
                     Some(ConnCommand::OpenTerminal { terminal_id, request_id, cols, rows }) => {
-                        match open_terminal(&handle, &terminal_id, request_id, cols, rows, &internal_tx).await {
+                        match open_terminal(handle.as_ref(), &terminal_id, request_id, cols, rows, &internal_tx).await {
                             Ok(terminal) => {
                                 terminals.insert(terminal_id.clone(), terminal);
                                 let _ = event_tx.send(SshEvent::TerminalOpened {
@@ -1661,7 +1789,7 @@ async fn run_connection(
                         // Keep the Transport while SFTP (or a future other
                         // channel user) still needs it. Closing one tab never
                         // closes SFTP; only the final user closes the connection.
-                        if terminals.is_empty() && sftp.is_none() {
+                        if terminals.is_empty() && sftp_state.is_none() {
                             intentional_close = true;
                             let _ = handle
                                 .disconnect(Disconnect::ByApplication, "all terminals closed", "")
@@ -1672,49 +1800,33 @@ async fn run_connection(
                     }
                     Some(ConnCommand::SftpList { request_id, path }) => {
                         sftp_tasks.retain(|task| !task.is_finished());
-                        if sftp.is_none() {
-                            match open_sftp_session(&handle).await {
-                                Ok(session) => sftp = Some(Arc::new(session)),
-                                Err((kind, reason)) => {
-                                    let _ = event_tx.send(SshEvent::SftpError {
-                                        host_id: host_id.clone(),
-                                        generation,
-                                        request_id,
-                                        kind,
-                                        reason,
-                                    });
-                                    continue;
-                                }
+                        let pending = PendingSftpRequest { request_id, path };
+                        match &sftp_state {
+                            Some(SftpConnectionState::Ready(session)) => {
+                                spawn_sftp_list_task(
+                                    session.clone(),
+                                    pending,
+                                    internal_tx.clone(),
+                                    &mut sftp_tasks,
+                                );
+                            }
+                            Some(SftpConnectionState::Initializing) => {
+                                // Concurrent first requests all wait for the one
+                                // in-flight initialization; no duplicate SFTP channel.
+                                pending_sftp.push(pending);
+                            }
+                            None => {
+                                sftp_state = Some(SftpConnectionState::Initializing);
+                                pending_sftp.push(pending);
+                                let init_handle = Arc::clone(&handle);
+                                let init_tx = internal_tx.clone();
+                                let init_task = tokio::spawn(async move {
+                                    let result = open_sftp_session(&init_handle).await;
+                                    let _ = init_tx.send(ConnEvent::SftpReady { result }).await;
+                                });
+                                sftp_tasks.push(init_task);
                             }
                         }
-                        let Some(session) = sftp.as_ref().cloned() else {
-                            continue;
-                        };
-                        let internal = internal_tx.clone();
-                        let task = tokio::spawn(async move {
-                            match sftp_list_directory(session, path).await {
-                                Ok((resolved, entries, truncated)) => {
-                                    let _ = internal
-                                        .send(ConnEvent::SftpListed {
-                                            request_id,
-                                            path: resolved,
-                                            entries,
-                                            truncated,
-                                        })
-                                        .await;
-                                }
-                                Err((kind, reason)) => {
-                                    let _ = internal
-                                        .send(ConnEvent::SftpFailed {
-                                            request_id,
-                                            kind,
-                                            reason,
-                                        })
-                                        .await;
-                                }
-                            }
-                        });
-                        sftp_tasks.push(task);
                     }
                     Some(ConnCommand::KeyboardInteractiveRespond { .. }) => {}
                     Some(ConnCommand::Shutdown) | None => {
@@ -1748,7 +1860,7 @@ async fn run_connection(
                                 host_id: host_id.clone(), generation, terminal_id: terminal_id.clone(),
                                 request_id, exit_code, reason,
                             });
-                            if terminals.is_empty() && sftp.is_none() {
+                            if terminals.is_empty() && sftp_state.is_none() {
                                 if handle.is_closed() {
                                     // The transport itself dropped; this is an involuntary
                                     // interruption, not a local channel close. Leave
@@ -1775,6 +1887,50 @@ async fn run_connection(
                             truncated,
                         });
                     }
+                    Some(ConnEvent::SftpReady { result }) => {
+                        match result {
+                            Ok(session) => {
+                                sftp_state = Some(SftpConnectionState::Ready(session.clone()));
+                                for pending in pending_sftp.drain(..) {
+                                    spawn_sftp_list_task(
+                                        session.clone(),
+                                        pending,
+                                        internal_tx.clone(),
+                                        &mut sftp_tasks,
+                                    );
+                                }
+                            }
+                            Err((kind, reason)) => {
+                                // Explicit later retry may initialize again; this
+                                // failure itself is never retried automatically.
+                                sftp_state = None;
+                                for pending in pending_sftp.drain(..) {
+                                    let _ = event_tx.send(SshEvent::SftpError {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        request_id: pending.request_id,
+                                        kind,
+                                        reason: reason.clone(),
+                                    });
+                                }
+                                if terminals.is_empty() {
+                                    if handle.is_closed() {
+                                        break;
+                                    }
+                                    let _ = handle
+                                        .disconnect(
+                                            Disconnect::ByApplication,
+                                            "SFTP initialization failed with no remaining channel users",
+                                            "",
+                                        )
+                                        .await;
+                                    send_status(SshStatus::Closed);
+                                    intentional_close = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     Some(ConnEvent::SftpFailed { request_id, kind, reason }) => {
                         let _ = event_tx.send(SshEvent::SftpError {
                             host_id: host_id.clone(),
@@ -1783,6 +1939,27 @@ async fn run_connection(
                             kind,
                             reason,
                         });
+                        // A lost/malformed subsystem session is dropped so the
+                        // next explicit user request can open a fresh one. Other
+                        // per-directory errors keep the healthy session reusable.
+                        if matches!(kind, SftpErrorKind::Disconnected | SftpErrorKind::Protocol) {
+                            sftp_state = None;
+                            if terminals.is_empty() {
+                                if handle.is_closed() {
+                                    break;
+                                }
+                                let _ = handle
+                                    .disconnect(
+                                        Disconnect::ByApplication,
+                                        "SFTP session ended with no remaining channel users",
+                                        "",
+                                    )
+                                    .await;
+                                send_status(SshStatus::Closed);
+                                intentional_close = true;
+                                break;
+                            }
+                        }
                     }
                     None => {}
                 }
@@ -1800,7 +1977,8 @@ async fn run_connection(
     for task in sftp_tasks.drain(..) {
         task.abort();
     }
-    drop(sftp);
+    drop(sftp_state);
+    pending_sftp.clear();
     if !intentional_close {
         for (_, _) in exit_codes.drain() {}
         let _ = event_tx.send(SshEvent::Disconnected {

@@ -69,6 +69,7 @@ pub struct ServerState {
     pub sftp_subsystem_rejections: usize,
     pub sftp_opendirs: usize,
     pub sftp_readdirs: usize,
+    pub sftp_closes: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     /// Full raw byte history received per tty (never drained).
     pub raw_inputs: HashMap<usize, Vec<u8>>,
@@ -98,6 +99,7 @@ pub struct Snapshot {
     pub sftp_subsystem_rejections: usize,
     pub sftp_opendirs: usize,
     pub sftp_readdirs: usize,
+    pub sftp_closes: usize,
     pub inputs: HashMap<usize, Vec<u8>>,
     pub raw_inputs: HashMap<usize, Vec<u8>>,
     pub sizes: HashMap<usize, (u32, u32)>,
@@ -275,7 +277,11 @@ impl russh::server::Handler for HandlerImpl {
                 let handler =
                     sftp::TestSftpHandler::new(self.config.sftp_fs.clone(), self.state.clone());
                 let stream = channel.into_stream();
+                let init_delay_ms = self.config.sftp_fs.init_delay_ms;
                 tokio::spawn(async move {
+                    if init_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(init_delay_ms)).await;
+                    }
                     let _ = tokio::time::timeout(
                         Duration::from_secs(60),
                         russh_sftp::server::run(stream, handler),
@@ -529,6 +535,7 @@ impl TestSshServer {
             sftp_subsystem_rejections: st.sftp_subsystem_rejections,
             sftp_opendirs: st.sftp_opendirs,
             sftp_readdirs: st.sftp_readdirs,
+            sftp_closes: st.sftp_closes,
             inputs: st.inputs.clone(),
             raw_inputs: st.raw_inputs.clone(),
             sizes: st.sizes.clone(),

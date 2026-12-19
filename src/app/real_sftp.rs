@@ -314,6 +314,22 @@ impl TermPierApp {
         self.set_notice(NoticeKind::Success, format!("已复制远程路径：{path}"));
     }
 
+    /// Drop a selected row that is no longer visible under the current
+    /// hidden-files filter (toolbar, menu or global settings change).
+    pub(super) fn real_sftp_reconcile_selection(&mut self) {
+        let show_hidden = self.settings.show_hidden_files;
+        for state in self.real_ssh.sftp.values_mut() {
+            if let Some(selected) = state.selected.as_ref() {
+                let still_visible = state.entries.iter().any(|entry| {
+                    &entry.name == selected && (show_hidden || !entry.name.starts_with('.'))
+                });
+                if !still_visible {
+                    state.selected = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn real_sftp_copy_current_path(&mut self, ctx: &egui::Context, host_id: &str) {
         if let Some(path) = self
             .real_ssh
@@ -372,6 +388,7 @@ impl TermPierApp {
         if initial_needed {
             self.real_sftp_request(host_id, None);
         }
+        self.real_sftp_reconcile_selection();
         let state = self
             .real_ssh
             .sftp
@@ -390,6 +407,7 @@ impl TermPierApp {
         let mut activate_clicked = false;
         let mut menu_request: Option<(MenuTarget, [f32; 2])> = None;
         let mut clear_selection = false;
+        let mut hidden_toggled = false;
         let visible_entries: Vec<SftpEntry> = state
             .entries
             .iter()
@@ -428,7 +446,7 @@ impl TermPierApp {
                                 .selected
                                 .as_ref()
                                 .and_then(|selected| {
-                                    state.entries.iter().find(|entry| &entry.name == selected)
+                                    visible_entries.iter().find(|entry| &entry.name == selected)
                                 })
                                 .map(|entry| {
                                     let path = state
@@ -516,6 +534,7 @@ impl TermPierApp {
                     if ui.button(hidden_label).clicked() {
                         self.settings.show_hidden_files = !self.settings.show_hidden_files;
                         self.save_settings();
+                        hidden_toggled = true;
                     }
                 });
                 ui.add_space(4.0);
@@ -608,6 +627,7 @@ impl TermPierApp {
                     .max_height(list_height)
                     .show(ui, |ui| {
                         ui.set_width((rect.width() - 4.0).max(80.0));
+                        let viewport_start = ui.cursor().top();
                         if visible_entries.is_empty()
                             && !state.loading
                             && state.error.is_none()
@@ -758,8 +778,13 @@ impl TermPierApp {
                             }
                         }
                         if connected {
+                            // Cover the whole remaining visible blank area below
+                            // the rows (including empty directories); keep at
+                            // least a 70px blank tail when the list scrolls.
+                            let used = (ui.cursor().top() - viewport_start).max(0.0);
+                            let blank_height = (list_height - used).max(70.0);
                             let (_, blank) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 70.0),
+                                Vec2::new(ui.available_width(), blank_height),
                                 Sense::click(),
                             );
                             if blank.clicked() {
@@ -782,6 +807,9 @@ impl TermPierApp {
                     });
             },
         );
+        if hidden_toggled {
+            self.real_sftp_reconcile_selection();
+        }
         if activate_clicked {
             self.real_sftp_request(host_id, None);
         }

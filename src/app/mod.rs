@@ -983,6 +983,7 @@ impl TermPierApp {
             MenuAction::ToggleHiddenFiles => {
                 self.settings.show_hidden_files = !self.settings.show_hidden_files;
                 self.save_settings();
+                self.real_sftp_reconcile_selection();
                 self.set_notice(
                     NoticeKind::Info,
                     if self.settings.show_hidden_files {
