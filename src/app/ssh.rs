@@ -153,6 +153,8 @@ impl TermPierApp {
 
         let (left_rect, term_rect, right_rect, left_div, right_div) =
             layout::inline_rects(area, &plan);
+        let monitor_panel_visible = right_rect.is_some() || self.open_drawer == Some(Side::Right);
+        self.real_monitor_sync_visibility(Some(host_id), monitor_panel_visible, self.system_tab);
 
         if let Some(rect) = left_rect {
             ui.scope_builder(

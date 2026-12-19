@@ -2,6 +2,7 @@
 //! Network ownership stays in crate::ssh worker; this module keeps only
 //! projection state: parsers, statuses, open intents and small login prompts.
 
+use super::real_monitor::{HostMonitorUi, MonitorUiConfig, ProcessSignalDialogUi};
 use super::real_ops::{
     DeleteTaskUi, EditConflictUi, EditorLoadingUi, EditorUi, FsDialogUi, SaveAsUi,
 };
@@ -9,7 +10,7 @@ use super::real_sftp::SftpUiState;
 use super::real_transfer::{
     RemoteClipboardUi, TransferConflictUi, TransferDialogUi, TransferTaskUi,
 };
-use super::widgets::{chip, ink_on_accent};
+use super::widgets::ink_on_accent;
 use super::*;
 use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
 use crate::host_tools::{self, ImportPreview};
@@ -159,6 +160,9 @@ pub(super) struct RealSshUi {
     pub edit_save_as: Option<SaveAsUi>,
     pub fs_dialog: Option<FsDialogUi>,
     pub deletes: Vec<DeleteTaskUi>,
+    pub monitor_hosts: HashMap<String, HostMonitorUi>,
+    pub monitor_configs: HashMap<String, MonitorUiConfig>,
+    pub monitor_signal_dialog: Option<ProcessSignalDialogUi>,
 }
 
 impl Default for RealSshUi {
@@ -193,6 +197,9 @@ impl Default for RealSshUi {
             edit_save_as: None,
             fs_dialog: None,
             deletes: Vec::new(),
+            monitor_hosts: HashMap::new(),
+            monitor_configs: HashMap::new(),
+            monitor_signal_dialog: None,
         }
     }
 }
@@ -215,6 +222,7 @@ impl RealSshUi {
             || self.edit_conflict.is_some()
             || self.edit_save_as.is_some()
             || self.fs_dialog.is_some()
+            || self.monitor_signal_dialog.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -943,7 +951,7 @@ impl TermPierApp {
         }
     }
 
-    fn real_workspace_generation_matches(&self, host_id: &str, generation: u64) -> bool {
+    pub(super) fn real_workspace_generation_matches(&self, host_id: &str, generation: u64) -> bool {
         self.real_ssh
             .workspaces
             .get(host_id)
@@ -1012,6 +1020,7 @@ impl TermPierApp {
                             self.real_sftp_on_unavailable(&host_id, reason.clone());
                             self.real_transfer_on_unavailable(&host_id, &reason);
                             self.real_ops_on_unavailable(&host_id, &reason);
+                            self.real_monitor_on_unavailable(&host_id, &reason);
                         }
                     }
                 }
@@ -1192,6 +1201,7 @@ impl TermPierApp {
                 self.real_sftp_on_disconnected(&host_id, &reason);
                 self.real_transfer_on_unavailable(&host_id, &reason);
                 self.real_ops_on_unavailable(&host_id, &reason);
+                self.real_monitor_on_unavailable(&host_id, &reason);
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
             SshEvent::KeyboardInteractivePrompt {
@@ -1309,6 +1319,16 @@ impl TermPierApp {
             | SshEvent::SftpDeleteProgress { .. }
             | SshEvent::SftpDeleteFinished { .. }) => {
                 self.real_ops_on_event(event);
+            }
+            event @ (SshEvent::MonitorFast { .. }
+            | SshEvent::MonitorProcesses { .. }
+            | SshEvent::MonitorSystem { .. }
+            | SshEvent::MonitorContainers { .. }
+            | SshEvent::MonitorDockerStats { .. }
+            | SshEvent::MonitorSignalResult { .. }
+            | SshEvent::MonitorLogData { .. }
+            | SshEvent::MonitorLogFinished { .. }) => {
+                self.real_monitor_on_event(event);
             }
         }
     }
@@ -1529,6 +1549,9 @@ impl TermPierApp {
                 conflict.transfer_id,
                 crate::sftp_transfer::SftpConflictResolution::Skip,
             );
+            return true;
+        }
+        if self.real_monitor_dismiss_signal_dialog() {
             return true;
         }
         if self.real_ops_dismiss_modal() {
@@ -2268,6 +2291,7 @@ impl TermPierApp {
         }
         self.show_real_transfer_modals(ctx, p);
         self.show_real_ops_modals(ctx, p);
+        self.show_real_monitor_modals(ctx, p);
     }
 
     // ------------------------------------------------------- real SSH panels
@@ -2283,32 +2307,7 @@ impl TermPierApp {
         host_id: &str,
         rect: Rect,
     ) {
-        let _ = host_id;
-        ui.painter().rect_filled(rect, 0.0, p.panel);
-        ui.painter().vline(
-            rect.left() + 0.5,
-            rect.y_range(),
-            Stroke::new(1.0, p.border),
-        );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("系统信息")
-                    .font(font_bold(14.0))
-                    .color(p.text),
-            );
-            let _ = chip(ui, p, "B05 接入", p.accent_text, p.accent_soft);
-        });
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("真实系统采集、进程、Docker 与服务视图将在 B05 批次接入。")
-                    .font(font_ui(12.2))
-                    .color(p.text_muted),
-            );
-        });
+        self.real_monitor_panel(ui, p, host_id, rect);
     }
 
     /// Minimal, functional real-terminal panel. It deliberately reuses the

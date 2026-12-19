@@ -7,6 +7,7 @@
 //! terminal is involved — terminal id and request id.
 
 use crate::model::AuthMethod;
+use crate::monitor;
 use crate::sftp_ops::{
     execute_action, execute_delete, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
     SftpPathExpectation,
@@ -241,6 +242,63 @@ pub enum SshEvent {
         task_id: u64,
         result: SftpDeleteSummary,
     },
+    MonitorFast {
+        host_id: String,
+        generation: u64,
+        state: monitor::MonitorUpdateState,
+        data: Option<monitor::MonitorFastData>,
+    },
+    MonitorProcesses {
+        host_id: String,
+        generation: u64,
+        state: monitor::MonitorUpdateState,
+        data: Option<monitor::MonitorProcessesData>,
+    },
+    MonitorSystem {
+        host_id: String,
+        generation: u64,
+        state: monitor::MonitorUpdateState,
+        data: Option<monitor::MonitorSystemData>,
+    },
+    MonitorContainers {
+        host_id: String,
+        generation: u64,
+        state: monitor::MonitorUpdateState,
+        data: Option<monitor::MonitorContainersData>,
+    },
+    MonitorDockerStats {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        captured_at_ms: i64,
+        ok: bool,
+        error: Option<String>,
+        data: Vec<monitor::DockerStat>,
+    },
+    MonitorSignalResult {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        pid: u32,
+        action: monitor::ProcessSignalAction,
+        outcome: monitor::ProcessSignalOutcome,
+        message: String,
+    },
+    MonitorLogData {
+        host_id: String,
+        generation: u64,
+        log_id: u64,
+        stderr: bool,
+        text: String,
+    },
+    MonitorLogFinished {
+        host_id: String,
+        generation: u64,
+        log_id: u64,
+        stopped: bool,
+        truncated: bool,
+        error: Option<String>,
+    },
     /// Keyboard-interactive round from the server. Responses are requested via
     /// SshCommand::KeyboardInteractiveRespond and never persisted.
     KeyboardInteractivePrompt {
@@ -348,6 +406,40 @@ pub enum SshCommand {
         request_id: RequestId,
         path: Option<String>,
     },
+    MonitorConfigure {
+        host_id: String,
+        generation: u64,
+        visible: bool,
+        processes_expanded: bool,
+        containers_expanded: bool,
+    },
+    MonitorRefresh {
+        host_id: String,
+        generation: u64,
+    },
+    MonitorDockerStats {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+    },
+    MonitorSignal {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        action: monitor::ProcessSignalAction,
+        identity: monitor::ProcessIdentity,
+    },
+    MonitorLogStart {
+        host_id: String,
+        generation: u64,
+        log_id: u64,
+        source: monitor::MonitorLogSource,
+    },
+    MonitorLogStop {
+        host_id: String,
+        generation: u64,
+        log_id: u64,
+    },
     /// Reply to a keyboard-interactive prompt. None cancels the login.
     /// Each answer is zeroized when dropped and never saved.
     KeyboardInteractiveRespond {
@@ -439,6 +531,36 @@ impl SshCommand {
                 ..
             }
             | SshCommand::SftpDeleteCancel {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorConfigure {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorRefresh {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorDockerStats {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorSignal {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorLogStart {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::MonitorLogStop {
                 host_id,
                 generation,
                 ..
@@ -588,6 +710,27 @@ enum ConnCommand {
     SftpDeleteCancel {
         task_id: u64,
     },
+    MonitorConfigure {
+        visible: bool,
+        processes_expanded: bool,
+        containers_expanded: bool,
+    },
+    MonitorRefresh,
+    MonitorDockerStats {
+        request_id: RequestId,
+    },
+    MonitorSignal {
+        request_id: RequestId,
+        action: monitor::ProcessSignalAction,
+        identity: monitor::ProcessIdentity,
+    },
+    MonitorLogStart {
+        log_id: u64,
+        source: monitor::MonitorLogSource,
+    },
+    MonitorLogStop {
+        log_id: u64,
+    },
     Shutdown,
 }
 
@@ -623,6 +766,10 @@ enum ConnEvent {
     SftpOpDone {
         request_id: RequestId,
         outcome: SftpFsOutcome,
+    },
+    MonitorDone {
+        kind: monitor::MonitorKind,
+        result: Result<monitor::ExecOutput, String>,
     },
 }
 
@@ -797,6 +944,36 @@ async fn worker_main(
                             }),
                             SshCommand::SftpDeleteCancel { task_id, .. } => {
                                 Some(ConnCommand::SftpDeleteCancel { task_id })
+                            }
+                            SshCommand::MonitorConfigure {
+                                visible,
+                                processes_expanded,
+                                containers_expanded,
+                                ..
+                            } => Some(ConnCommand::MonitorConfigure {
+                                visible,
+                                processes_expanded,
+                                containers_expanded,
+                            }),
+                            SshCommand::MonitorRefresh { .. } => Some(ConnCommand::MonitorRefresh),
+                            SshCommand::MonitorDockerStats { request_id, .. } => {
+                                Some(ConnCommand::MonitorDockerStats { request_id })
+                            }
+                            SshCommand::MonitorSignal {
+                                request_id,
+                                action,
+                                identity,
+                                ..
+                            } => Some(ConnCommand::MonitorSignal {
+                                request_id,
+                                action,
+                                identity,
+                            }),
+                            SshCommand::MonitorLogStart { log_id, source, .. } => {
+                                Some(ConnCommand::MonitorLogStart { log_id, source })
+                            }
+                            SshCommand::MonitorLogStop { log_id, .. } => {
+                                Some(ConnCommand::MonitorLogStop { log_id })
                             }
                             SshCommand::Disconnect { .. } => Some(ConnCommand::Shutdown),
                             _ => None,
@@ -1505,6 +1682,304 @@ pub(crate) fn map_sftp_client_error(error: &SftpClientError) -> (SftpErrorKind, 
     }
 }
 
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Executes one fixed monitoring command on a NEW independent SSH exec channel
+/// opened on the already-authenticated Transport. It never writes to an
+/// interactive terminal channel and never authenticates again.
+async fn exec_monitor_capture(
+    handle: &client::Handle<ClientHandler>,
+    command: &str,
+    timeout_ms: u64,
+    max_output: usize,
+    max_stderr: usize,
+) -> Result<monitor::ExecOutput, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut channel = match tokio::time::timeout_at(deadline, handle.channel_open_session()).await {
+        Err(_) => return Err("等待打开监控 exec 会话通道超时（终端未受影响）".to_string()),
+        Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
+            return Err(format!(
+            "服务器拒绝打开监控 exec 会话通道（connect failed：{}）；终端与其他 SFTP 功能不受影响",
+            sftp_channel_open_reason(reason)
+        ))
+        }
+        Ok(Err(err)) => return Err(format!("打开监控 exec 会话通道失败：{err}")),
+        Ok(Ok(channel)) => channel,
+    };
+    if let Err(err) = channel.exec(true, command.as_bytes().to_vec()).await {
+        let _ = channel.close().await;
+        return Err(format!("发送固定监控 exec 请求失败：{err}"));
+    }
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr: Vec<u8> = Vec::new();
+    let mut exit_status: Option<u32> = None;
+    let mut truncated = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = channel.close().await;
+            return Err(format!(
+                "监控采集超时（{} ms），本次结果丢弃并进入退避；终端未受影响",
+                timeout_ms
+            ));
+        }
+        let message = match tokio::time::timeout(remaining, channel.wait()).await {
+            Err(_) => {
+                let _ = channel.close().await;
+                return Err(format!(
+                    "监控采集超时（{} ms），本次结果丢弃并进入退避；终端未受影响",
+                    timeout_ms
+                ));
+            }
+            Ok(message) => message,
+        };
+        match message {
+            Some(ChannelMsg::Success) => {}
+            Some(ChannelMsg::Failure) => {
+                let _ = channel.close().await;
+                return Err("服务器拒绝监控 exec 请求（命令未执行，可能被策略限制）".to_string());
+            }
+            Some(ChannelMsg::Data { data }) => {
+                let remaining = max_output.saturating_sub(stdout.len());
+                if remaining == 0 {
+                    truncated = true;
+                    let _ = channel.close().await;
+                    break;
+                }
+                let take = remaining.min(data.len());
+                stdout.extend_from_slice(&data[..take]);
+                if take < data.len() {
+                    truncated = true;
+                    let _ = channel.close().await;
+                    break;
+                }
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                let remaining = max_stderr.saturating_sub(stderr.len());
+                let take = remaining.min(data.len());
+                stderr.extend_from_slice(&data[..take]);
+            }
+            Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                exit_status = Some(code);
+            }
+            Some(ChannelMsg::Eof) => {}
+            Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    let _ = channel.close().await;
+    let output = monitor::ExecOutput {
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        exit_status,
+        truncated,
+    };
+    if !truncated && exit_status.is_none() {
+        return Err("监控 exec 通道在返回退出码前关闭，结果不可信".to_string());
+    }
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_monitor_log(
+    handle: Arc<client::Handle<ClientHandler>>,
+    command: String,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    events: mpsc::Sender<SshEvent>,
+    host_id: String,
+    generation: u64,
+    log_id: u64,
+) {
+    let mut stopped = false;
+    let mut truncated = false;
+    let mut error: Option<String> = None;
+    let mut channel =
+        match tokio::time::timeout(Duration::from_secs(5), handle.channel_open_session()).await {
+            Err(_) => {
+                let _ = events
+                    .send(SshEvent::MonitorLogFinished {
+                        host_id,
+                        generation,
+                        log_id,
+                        stopped: false,
+                        truncated: false,
+                        error: Some("等待打开日志 exec 通道超时".to_string()),
+                    })
+                    .await;
+                return;
+            }
+            Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
+                let _ = events
+                    .send(SshEvent::MonitorLogFinished {
+                        host_id,
+                        generation,
+                        log_id,
+                        stopped: false,
+                        truncated: false,
+                        error: Some(format!(
+                            "服务器拒绝打开日志 exec 通道（connect failed：{}）",
+                            sftp_channel_open_reason(reason)
+                        )),
+                    })
+                    .await;
+                return;
+            }
+            Ok(Err(err)) => {
+                let _ = events
+                    .send(SshEvent::MonitorLogFinished {
+                        host_id,
+                        generation,
+                        log_id,
+                        stopped: false,
+                        truncated: false,
+                        error: Some(format!("打开日志 exec 通道失败：{err}")),
+                    })
+                    .await;
+                return;
+            }
+            Ok(Ok(channel)) => channel,
+        };
+    if let Err(err) = channel.exec(true, command.into_bytes()).await {
+        let _ = channel.close().await;
+        let _ = events
+            .send(SshEvent::MonitorLogFinished {
+                host_id,
+                generation,
+                log_id,
+                stopped: false,
+                truncated: false,
+                error: Some(format!("发送日志 exec 请求失败：{err}")),
+            })
+            .await;
+        return;
+    }
+    let mut lines = 0usize;
+    let mut bytes = 0usize;
+    let mut exit_status: Option<u32> = None;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            stopped = true;
+            let _ = channel.close().await;
+            break;
+        }
+        let message = match tokio::time::timeout(Duration::from_millis(80), channel.wait()).await {
+            Err(_) => continue,
+            Ok(message) => message,
+        };
+        match message {
+            Some(ChannelMsg::Success) => {}
+            Some(ChannelMsg::Failure) => {
+                error = Some("服务器拒绝日志 exec 请求".to_string());
+                let _ = channel.close().await;
+                break;
+            }
+            Some(ChannelMsg::Data { data }) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                let newlines = text.matches('\n').count();
+                let mut piece = text.as_str();
+                let mut cut = false;
+                if lines >= monitor::LOG_MAX_LINES {
+                    truncated = true;
+                    break;
+                }
+                if lines + newlines > monitor::LOG_MAX_LINES {
+                    let allow = monitor::LOG_MAX_LINES - lines;
+                    let mut seen = 0usize;
+                    let mut pos = 0usize;
+                    for (idx, ch) in text.char_indices() {
+                        if ch == '\n' {
+                            seen += 1;
+                            if seen >= allow {
+                                pos = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                    piece = &text[..pos];
+                    truncated = true;
+                    cut = true;
+                }
+                if bytes + piece.len() > monitor::LOG_MAX_BYTES {
+                    let remain = monitor::LOG_MAX_BYTES.saturating_sub(bytes);
+                    let mut pos = remain;
+                    while pos > 0 && !piece.is_char_boundary(pos) {
+                        pos -= 1;
+                    }
+                    piece = &piece[..pos];
+                    truncated = true;
+                    cut = true;
+                }
+                if !piece.is_empty() {
+                    lines += piece.matches('\n').count();
+                    bytes += piece.len();
+                    let _ = events
+                        .send(SshEvent::MonitorLogData {
+                            host_id: host_id.clone(),
+                            generation,
+                            log_id,
+                            stderr: false,
+                            text: piece.to_string(),
+                        })
+                        .await;
+                }
+                if cut {
+                    let _ = channel.close().await;
+                    break;
+                }
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                let text = String::from_utf8_lossy(&data).to_string();
+                if bytes + text.len() > monitor::LOG_MAX_BYTES {
+                    truncated = true;
+                    let _ = channel.close().await;
+                    break;
+                }
+                bytes += text.len();
+                lines += text.matches('\n').count();
+                if lines > monitor::LOG_MAX_LINES {
+                    truncated = true;
+                    let _ = channel.close().await;
+                    break;
+                }
+                let _ = events
+                    .send(SshEvent::MonitorLogData {
+                        host_id: host_id.clone(),
+                        generation,
+                        log_id,
+                        stderr: true,
+                        text,
+                    })
+                    .await;
+            }
+            Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                exit_status = Some(code);
+            }
+            Some(ChannelMsg::Eof) => {}
+            Some(ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    let _ = channel.close().await;
+    if error.is_none() && exit_status.is_some_and(|code| code != 0) && !truncated && !stopped {
+        error = Some(format!("日志命令退出码 {:?}", exit_status));
+    }
+    let _ = events
+        .send(SshEvent::MonitorLogFinished {
+            host_id,
+            generation,
+            log_id,
+            stopped,
+            truncated,
+            error,
+        })
+        .await;
+}
+
 /// Opens the SFTP subsystem on the SAME authenticated russh Handle as the
 /// terminals. It never authenticates again and never runs a shell command.
 async fn open_sftp_session(
@@ -1934,6 +2409,11 @@ fn spawn_sftp_list_task(
     tasks.push(task);
 }
 
+struct ActiveLogTask {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_connection(
     host_id: String,
@@ -2124,6 +2604,9 @@ async fn run_connection(
     let mut pending_ops: VecDeque<PendingSftpOp> = VecDeque::new();
     let mut pending_deletes: VecDeque<PendingSftpDelete> = VecDeque::new();
     let mut active_deletes: HashMap<u64, Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
+    let mut monitor_runtime = monitor::MonitorRuntime::new();
+    let mut monitor_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_logs: HashMap<u64, ActiveLogTask> = HashMap::new();
     let mut pending_transfers: VecDeque<TransferJob> = VecDeque::new();
     let mut active_transfers: HashMap<u64, ActiveTransfer> = HashMap::new();
     let (transfer_event_tx, mut transfer_event_rx) = mpsc::channel::<SshEvent>(64);
@@ -2403,6 +2886,166 @@ async fn run_connection(
                             cancel.store(true, Ordering::SeqCst);
                         }
                     }
+                    Some(ConnCommand::MonitorConfigure {
+                        visible,
+                        processes_expanded,
+                        containers_expanded,
+                    }) => {
+                        monitor_runtime.configure(
+                            visible,
+                            processes_expanded,
+                            containers_expanded,
+                            std::time::Instant::now(),
+                        );
+                        if !visible {
+                            if let Some(task) = monitor_task.take() {
+                                task.abort();
+                            }
+                            monitor_runtime.in_flight = None;
+                        }
+                    }
+                    Some(ConnCommand::MonitorRefresh) => {
+                        monitor_runtime.refresh_now(std::time::Instant::now());
+                    }
+                    Some(ConnCommand::MonitorDockerStats { request_id }) => {
+                        let h = Arc::clone(&handle);
+                        let events = transfer_event_tx.clone();
+                        let hi = host_id.clone();
+                        tokio::spawn(async move {
+                            let result = exec_monitor_capture(
+                                h.as_ref(),
+                                monitor::CMD_DOCKER_STATS,
+                                monitor::STATS_TIMEOUT_MS,
+                                monitor::MONITOR_MAX_OUTPUT,
+                                monitor::MONITOR_MAX_STDERR,
+                            )
+                            .await
+                            .and_then(|out| monitor::parse_docker_stats(&out));
+                            match result {
+                                Ok(data) => {
+                                    let _ = events
+                                        .send(SshEvent::MonitorDockerStats {
+                                            host_id: hi,
+                                            generation,
+                                            request_id,
+                                            captured_at_ms: now_unix_ms(),
+                                            ok: true,
+                                            error: None,
+                                            data,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = events
+                                        .send(SshEvent::MonitorDockerStats {
+                                            host_id: hi,
+                                            generation,
+                                            request_id,
+                                            captured_at_ms: now_unix_ms(),
+                                            ok: false,
+                                            error: Some(err),
+                                            data: Vec::new(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    Some(ConnCommand::MonitorSignal {
+                        request_id,
+                        action,
+                        identity,
+                    }) => match monitor::build_signal_command(&identity, action) {
+                        Err(message) => {
+                            let _ = event_tx.send(SshEvent::MonitorSignalResult {
+                                host_id: host_id.clone(),
+                                generation,
+                                request_id,
+                                pid: identity.pid,
+                                action,
+                                outcome: monitor::ProcessSignalOutcome::Error,
+                                message: format!("拒绝结束请求（只读）：{message}"),
+                            });
+                        }
+                        Ok(command) => {
+                            let h = Arc::clone(&handle);
+                            let events = transfer_event_tx.clone();
+                            let hi = host_id.clone();
+                            let pid = identity.pid;
+                            tokio::spawn(async move {
+                                let result = exec_monitor_capture(
+                                    h.as_ref(),
+                                    &command,
+                                    monitor::SIGNAL_TIMEOUT_MS,
+                                    16 * 1024,
+                                    16 * 1024,
+                                )
+                                .await;
+                                let (outcome, message) = match result {
+                                    Ok(out) => monitor::parse_signal_output(&out),
+                                    Err(err) => (
+                                        monitor::ProcessSignalOutcome::Error,
+                                        format!("信号请求失败：{err}"),
+                                    ),
+                                };
+                                let _ = events
+                                    .send(SshEvent::MonitorSignalResult {
+                                        host_id: hi,
+                                        generation,
+                                        request_id,
+                                        pid,
+                                        action,
+                                        outcome,
+                                        message,
+                                    })
+                                    .await;
+                            });
+                        }
+                    },
+                    Some(ConnCommand::MonitorLogStart { log_id, source }) => {
+                        let command = monitor::build_log_command(&source);
+                        if active_logs.len() >= monitor::MAX_ACTIVE_LOGS
+                            || active_logs.contains_key(&log_id)
+                        {
+                            let _ = event_tx.send(SshEvent::MonitorLogFinished {
+                                host_id: host_id.clone(),
+                                generation,
+                                log_id,
+                                stopped: false,
+                                truncated: false,
+                                error: Some(format!(
+                                    "日志并发上限 {}；请先停止已有日志",
+                                    monitor::MAX_ACTIVE_LOGS
+                                )),
+                            });
+                        } else if let Err(err) = command {
+                            let _ = event_tx.send(SshEvent::MonitorLogFinished {
+                                host_id: host_id.clone(),
+                                generation,
+                                log_id,
+                                stopped: false,
+                                truncated: false,
+                                error: Some(err),
+                            });
+                        } else {
+                            let command = command.unwrap();
+                            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let events = transfer_event_tx.clone();
+                            let h = Arc::clone(&handle);
+                            let hi = host_id.clone();
+                            let c2 = Arc::clone(&cancel);
+                            let task = tokio::spawn(async move {
+                                run_monitor_log(h, command, c2, events, hi, generation, log_id)
+                                    .await;
+                            });
+                            active_logs.insert(log_id, ActiveLogTask { cancel, task });
+                        }
+                    }
+                    Some(ConnCommand::MonitorLogStop { log_id }) => {
+                        if let Some(log) = active_logs.get(&log_id) {
+                            log.cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
                     Some(ConnCommand::KeyboardInteractiveRespond { .. }) => {}
                     Some(ConnCommand::Shutdown) | None => {
                         intentional_close = true;
@@ -2424,9 +3067,16 @@ async fn run_connection(
                         SshEvent::SftpDeleteFinished { task_id, .. } => Some(*task_id),
                         _ => None,
                     };
+                    let log_finished_id = match &event {
+                        SshEvent::MonitorLogFinished { log_id, .. } => Some(*log_id),
+                        _ => None,
+                    };
                     let _ = event_tx.send(event);
                     if let Some(task_id) = delete_finished_id {
                         active_deletes.remove(&task_id);
+                    }
+                    if let Some(log_id) = log_finished_id {
+                        active_logs.remove(&log_id);
                     }
                     if let Some(id) = finished_id {
                         if let Some(active) = active_transfers.remove(&id) {
@@ -2499,6 +3149,60 @@ async fn run_connection(
                             entries,
                             truncated,
                         });
+                    }
+                    Some(ConnEvent::MonitorDone { kind, result }) => {
+                        let now = std::time::Instant::now();
+                        let now_ms = now_unix_ms();
+                        let visible = monitor_runtime.visible;
+                        match kind {
+                            monitor::MonitorKind::Fast => {
+                                let (state, data) = monitor_runtime.finish_fast(now, now_ms, result);
+                                if visible {
+                                    let _ = event_tx.send(SshEvent::MonitorFast {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        state,
+                                        data,
+                                    });
+                                }
+                            }
+                            monitor::MonitorKind::Processes => {
+                                let (state, data) =
+                                    monitor_runtime.finish_processes(now, now_ms, result);
+                                if visible {
+                                    let _ = event_tx.send(SshEvent::MonitorProcesses {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        state,
+                                        data,
+                                    });
+                                }
+                            }
+                            monitor::MonitorKind::System => {
+                                let (state, data) =
+                                    monitor_runtime.finish_system(now, now_ms, result);
+                                if visible {
+                                    let _ = event_tx.send(SshEvent::MonitorSystem {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        state,
+                                        data,
+                                    });
+                                }
+                            }
+                            monitor::MonitorKind::Containers => {
+                                let (state, data) =
+                                    monitor_runtime.finish_containers(now, now_ms, result);
+                                if visible {
+                                    let _ = event_tx.send(SshEvent::MonitorContainers {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        state,
+                                        data,
+                                    });
+                                }
+                            }
+                        }
                     }
                     Some(ConnEvent::SftpOpDone { request_id, outcome }) => {
                         let _ = event_tx.send(SshEvent::SftpFsOpFinished {
@@ -2659,6 +3363,24 @@ async fn run_connection(
                 if handle.is_closed() {
                     break;
                 }
+                if let Some(kind) = monitor_runtime.next_job(std::time::Instant::now()) {
+                    let h = Arc::clone(&handle);
+                    let tx = internal_tx.clone();
+                    let task = tokio::spawn(async move {
+                        let result = exec_monitor_capture(
+                            h.as_ref(),
+                            kind.command(),
+                            monitor::MONITOR_TIMEOUT_MS,
+                            monitor::MONITOR_MAX_OUTPUT,
+                            monitor::MONITOR_MAX_STDERR,
+                        )
+                        .await;
+                        let _ = tx.send(ConnEvent::MonitorDone { kind, result }).await;
+                    });
+                    if let Some(old) = monitor_task.replace(task) {
+                        old.abort();
+                    }
+                }
             }
         }
     }
@@ -2684,6 +3406,13 @@ async fn run_connection(
     }
     for (_, cancel) in active_deletes.drain() {
         cancel.store(true, Ordering::SeqCst);
+    }
+    if let Some(task) = monitor_task.take() {
+        task.abort();
+    }
+    for (_, log) in active_logs.drain() {
+        log.cancel.store(true, Ordering::SeqCst);
+        log.task.abort();
     }
     pending_ops.clear();
     pending_deletes.clear();

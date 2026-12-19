@@ -7,6 +7,7 @@ mod files;
 mod overlays;
 #[cfg(test)]
 mod r2_tests;
+mod real_monitor;
 mod real_ops;
 mod real_sftp;
 mod real_ssh;
@@ -481,11 +482,15 @@ impl TermPierApp {
             self.pending_focus_terminal = self.active_host.is_some();
         }
         self.system_tab = SystemTab::Overview;
+        if mode != Mode::Ssh {
+            self.real_monitor_sync_visibility(None, false, self.system_tab);
+        }
     }
 
     /// Opens a host row: demo hosts restore their existing workspace state;
     /// any other host shows its saved configuration only (never connects).
     pub(super) fn open_ssh_host(&mut self, id: &str) {
+        self.real_monitor_sync_visibility(None, false, self.system_tab);
         self.real_ops_on_active_host_changed(Some(id));
         let demo_workspace = self.demo && self.runtime.workspace(id).is_some();
         let real_workspace =

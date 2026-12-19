@@ -6,7 +6,7 @@ use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, CryptoVec, Pty};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -35,6 +35,50 @@ pub struct ServerConfig {
     pub sftp_supported: bool,
     pub sftp_fs: Arc<SftpTestFs>,
     pub write_fs: Option<Arc<Mutex<WriteSftpFs>>>,
+    pub exec_supported: bool,
+    pub exec_responder: Option<ExecResponder>,
+}
+
+/// Scripted output for one fake SSH exec request (never runs a command).
+#[derive(Clone, Debug, Default)]
+pub struct ExecResponseSpec {
+    pub chunks: Vec<String>,
+    pub stderr: String,
+    pub exit_status: Option<u32>,
+    pub initial_delay_ms: u64,
+    pub chunk_delay_ms: u64,
+    pub request_failure: bool,
+    pub linger_ms: u64,
+}
+
+impl ExecResponseSpec {
+    pub fn stdout(text: impl Into<String>) -> Self {
+        Self {
+            chunks: vec![text.into()],
+            exit_status: Some(0),
+            ..Self::default()
+        }
+    }
+    pub fn exit(code: u32, text: impl Into<String>) -> Self {
+        Self {
+            chunks: vec![text.into()],
+            exit_status: Some(code),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ExecResponder(pub Arc<dyn Fn(&str) -> ExecResponseSpec + Send + Sync>);
+impl std::fmt::Debug for ExecResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExecResponder")
+    }
+}
+impl ExecResponder {
+    pub fn new(f: impl Fn(&str) -> ExecResponseSpec + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
 }
 
 impl Default for ServerConfig {
@@ -53,6 +97,8 @@ impl Default for ServerConfig {
             sftp_supported: true,
             sftp_fs: Arc::new(SftpTestFs::default()),
             write_fs: None,
+            exec_supported: true,
+            exec_responder: None,
         }
     }
 }
@@ -75,6 +121,9 @@ pub struct ServerState {
     pub sftp_opendirs: usize,
     pub sftp_readdirs: usize,
     pub sftp_closes: usize,
+    pub exec_requests: usize,
+    pub exec_rejections: usize,
+    pub exec_commands: Vec<String>,
     pub inputs: HashMap<usize, Vec<u8>>,
     /// Full raw byte history received per tty (never drained).
     pub raw_inputs: HashMap<usize, Vec<u8>>,
@@ -105,6 +154,9 @@ pub struct Snapshot {
     pub sftp_opendirs: usize,
     pub sftp_readdirs: usize,
     pub sftp_closes: usize,
+    pub exec_requests: usize,
+    pub exec_rejections: usize,
+    pub exec_commands: Vec<String>,
     pub inputs: HashMap<usize, Vec<u8>>,
     pub raw_inputs: HashMap<usize, Vec<u8>>,
     pub sizes: HashMap<usize, (u32, u32)>,
@@ -134,6 +186,7 @@ struct HandlerImpl {
     local_channels: HashMap<ChannelId, usize>,
     ki_round: u8,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    all_channels: HashSet<ChannelId>,
 }
 
 impl russh::server::Server for ServerImpl {
@@ -147,6 +200,7 @@ impl russh::server::Server for ServerImpl {
             local_channels: HashMap::new(),
             ki_round: 0,
             channels: HashMap::new(),
+            all_channels: HashSet::new(),
         }
     }
 }
@@ -260,8 +314,8 @@ impl russh::server::Handler for HandlerImpl {
             return Ok(false);
         }
         self.active_sessions += 1;
-        st.channel_opens += 1;
         drop(st);
+        self.all_channels.insert(channel.id());
         self.channels.insert(channel.id(), channel);
         Ok(true)
     }
@@ -275,6 +329,7 @@ impl russh::server::Handler for HandlerImpl {
         {
             let mut st = self.state.lock().unwrap();
             st.sftp_subsystem_requests += 1;
+            st.channel_opens += 1;
         }
         if name == "sftp" && self.config.sftp_supported {
             if let Some(channel) = self.channels.remove(&channel_id) {
@@ -315,6 +370,70 @@ impl russh::server::Handler for HandlerImpl {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).to_string();
+        let spec = if self.config.exec_supported {
+            self.config.exec_responder.as_ref().map(|r| (r.0)(&command))
+        } else {
+            None
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.exec_requests += 1;
+            st.exec_commands.push(command.clone());
+            if spec.is_some() {
+                st.channel_opens += 1;
+            } else {
+                st.exec_rejections += 1;
+            }
+        }
+        let Some(spec) = spec else {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        };
+        if spec.request_failure {
+            let _ = session.channel_failure(channel);
+            return Ok(());
+        }
+        let _ = session.channel_success(channel);
+        let handle = session.handle();
+        tokio::spawn(async move {
+            if spec.initial_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(spec.initial_delay_ms)).await;
+            }
+            for chunk in spec.chunks {
+                if !chunk.is_empty() {
+                    let bytes = CryptoVec::from(chunk.into_bytes());
+                    if handle.data(channel, bytes).await.is_err() {
+                        return;
+                    }
+                }
+                if spec.chunk_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(spec.chunk_delay_ms)).await;
+                }
+            }
+            if !spec.stderr.is_empty() {
+                let _ = handle
+                    .extended_data(channel, 1, CryptoVec::from(spec.stderr.into_bytes()))
+                    .await;
+            }
+            if let Some(code) = spec.exit_status {
+                let _ = handle.exit_status_request(channel, code).await;
+            }
+            if spec.linger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(spec.linger_ms)).await;
+            }
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+        Ok(())
+    }
+
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -351,6 +470,10 @@ impl russh::server::Handler for HandlerImpl {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.channel_opens += 1;
+        }
         if !self.config.accept_shell {
             let _ = session.channel_failure(channel);
             return Ok(());
@@ -459,12 +582,16 @@ impl russh::server::Handler for HandlerImpl {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.local_channels.remove(&channel).is_some() {
+        let was_local = self.local_channels.remove(&channel).is_some();
+        let was_tracked = self.all_channels.remove(&channel);
+        if was_local || was_tracked {
             self.active_sessions = self.active_sessions.saturating_sub(1);
-            let mut st = self.state.lock().unwrap();
-            st.channel_closes += 1;
-            if let Some(tty) = st.channel_to_tty.get(&channel).copied() {
-                st.handles.remove(&tty);
+            if was_local {
+                let mut st = self.state.lock().unwrap();
+                st.channel_closes += 1;
+                if let Some(tty) = st.channel_to_tty.get(&channel).copied() {
+                    st.handles.remove(&tty);
+                }
             }
         }
         Ok(())
@@ -552,6 +679,9 @@ impl TestSshServer {
             sftp_opendirs: st.sftp_opendirs,
             sftp_readdirs: st.sftp_readdirs,
             sftp_closes: st.sftp_closes,
+            exec_requests: st.exec_requests,
+            exec_rejections: st.exec_rejections,
+            exec_commands: st.exec_commands.clone(),
             inputs: st.inputs.clone(),
             raw_inputs: st.raw_inputs.clone(),
             sizes: st.sizes.clone(),
