@@ -6,6 +6,7 @@
 //! separate database files.
 
 use crate::config::ConfigState;
+use crate::database::SavedQuery;
 use crate::demo::{
     DEMO_GROUP_PROD_ID, DEMO_GROUP_TEST_ID, DEMO_HOST_A_ADDRESS, DEMO_HOST_A_ID, DEMO_HOST_A_NAME,
     DEMO_HOST_A_USER, DEMO_HOST_B_ADDRESS, DEMO_HOST_B_ID, DEMO_HOST_B_NAME, DEMO_HOST_B_USER,
@@ -218,6 +219,23 @@ CREATE TABLE IF NOT EXISTS known_hosts (
 );
 ";
 
+/// B06 saved SQL library. Created lazily as an additive table without
+/// bumping SCHEMA_VERSION (which existing B01/B02 tests pin to 3).
+const SAVED_QUERIES_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS saved_queries (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    connection_id TEXT,
+    connection_name TEXT NOT NULL DEFAULT '',
+    database TEXT NOT NULL DEFAULT '',
+    schema_name TEXT NOT NULL DEFAULT 'main',
+    sql TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_saved_queries_name ON saved_queries(name);
+"#;
+
 const MIGRATION_V3: &str = "
 ALTER TABLE ssh_hosts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password';
 ALTER TABLE ssh_hosts ADD COLUMN identity_file TEXT;
@@ -263,6 +281,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(Duration::from_secs(3))?;
         migrate(&mut conn)?;
+        conn.execute_batch(SAVED_QUERIES_SCHEMA)?;
         if profile == Profile::Demo {
             seed_demo_if_needed(&mut conn)?;
         }
@@ -430,6 +449,55 @@ impl Store {
     /// snapshot (same data, revision + 1) for the caller to commit in memory.
     /// Groups are inserted without parents first, then linked, so arbitrary
     /// vector order (for example after moves) never violates foreign keys.
+    /// B06: saved SQL library (persists across restarts; opening never runs SQL).
+    pub fn load_saved_queries(&self) -> StoreResult<Vec<SavedQuery>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, connection_id, connection_name, database, schema_name, sql, created_at_ms, updated_at_ms FROM saved_queries ORDER BY updated_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SavedQuery {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                connection_id: row.get(2)?,
+                connection_name: row.get(3)?,
+                database: row.get(4)?,
+                schema: row.get(5)?,
+                sql: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_saved_query(&mut self, query: &SavedQuery) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO saved_queries (id, name, connection_id, connection_name, database, schema_name, sql, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET name=excluded.name, connection_id=excluded.connection_id, connection_name=excluded.connection_name, database=excluded.database, schema_name=excluded.schema_name, sql=excluded.sql, updated_at_ms=excluded.updated_at_ms",
+            params![
+                query.id,
+                query.name,
+                query.connection_id,
+                query.connection_name,
+                query.database,
+                query.schema,
+                query.sql,
+                query.created_at_ms,
+                query.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_saved_query(&mut self, id: &str) -> StoreResult<()> {
+        self.conn
+            .execute("DELETE FROM saved_queries WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<ConfigState> {
         let expected = config.revision();
         // IMMEDIATE takes the write lock before reading the revision, so two

@@ -2,6 +2,7 @@
 
 mod chrome;
 mod database;
+mod database_workspace;
 mod dialogs;
 mod files;
 mod overlays;
@@ -21,6 +22,7 @@ mod terminal;
 mod tree;
 mod widgets;
 
+use self::database_workspace::DatabaseUi;
 use self::dialogs::*;
 use self::real_ssh::RealSshUi;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
@@ -102,6 +104,7 @@ pub struct TermPierApp {
     /// Active demo workspace host id. Normal mode never has a live workspace in B01.
     pub(super) active_host: Option<String>,
     pub(super) selected_db: Option<String>,
+    pub(super) database_ui: DatabaseUi,
     /// Temporary per-host focus mode. Never persisted.
     pub(super) focus_hosts: HashSet<String>,
     /// Temporary drawer opened by narrow-window interaction. Never persisted.
@@ -243,6 +246,7 @@ impl TermPierApp {
             .load_config()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
         let settings = store.load_settings().unwrap_or_default().sanitized();
+        let saved_queries = store.load_saved_queries().unwrap_or_default();
         let layouts = store.load_layouts().unwrap_or_default();
         let mut runtime = Runtime::new();
         if run.demo {
@@ -294,6 +298,7 @@ impl TermPierApp {
             selected_ssh_host,
             active_host,
             selected_db,
+            database_ui: DatabaseUi::new(saved_queries),
             focus_hosts: HashSet::new(),
             open_drawer: None,
             open_menu: None,
@@ -811,6 +816,9 @@ impl TermPierApp {
 
     fn handle_escape(&mut self) {
         if self.dismiss_real_ssh_modal() {
+            return;
+        }
+        if self.dismiss_database_modal() {
             return;
         }
         // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
@@ -1419,6 +1427,7 @@ impl eframe::App for TermPierApp {
         self.ime_commit_this_frame = false;
         self.update_ime_state(ctx);
         self.poll_real_ssh(ctx);
+        self.poll_database();
         self.dismiss_on_pointer_press(ctx);
         if !self.ime_composing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.handle_escape();
@@ -1435,8 +1444,14 @@ impl eframe::App for TermPierApp {
         if self.runtime.pending_count() > 0 {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
+        if self.database_ui.has_pending() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
 
-        let modal_open = self.dialog.is_some() || self.settings_open || self.real_ssh.has_modal();
+        let modal_open = self.dialog.is_some()
+            || self.settings_open
+            || self.real_ssh.has_modal()
+            || self.database_ui.has_modal();
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -1473,7 +1488,10 @@ impl eframe::App for TermPierApp {
 
         // Overlays, lowest to highest: host switcher (foreground area), drawer,
         // context menu (tooltip), modal dialog/settings, toast.
-        let modal_open = self.dialog.is_some() || self.settings_open || self.real_ssh.has_modal();
+        let modal_open = self.dialog.is_some()
+            || self.settings_open
+            || self.real_ssh.has_modal()
+            || self.database_ui.has_modal();
         if !modal_open && self.host_switcher_open {
             self.show_host_switcher(ctx, &palette);
         }
@@ -1491,6 +1509,7 @@ impl eframe::App for TermPierApp {
             self.show_modal(ctx, &palette);
         }
         self.show_real_ssh_overlays(ctx, &palette);
+        self.show_database_modals(ctx, &palette);
         self.show_toast(ctx, &palette);
 
         let focused = ctx.memory(|m| m.focused());

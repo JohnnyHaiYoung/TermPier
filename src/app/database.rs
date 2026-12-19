@@ -151,6 +151,9 @@ impl TermPierApp {
             .and_then(|id| self.config.db_config(&id).cloned());
         match config {
             None => self.database_empty_state(ui, p, area),
+            Some(cfg) if cfg.engine == DbEngine::Sqlite => {
+                self.database_sqlite_workspace(ui, p, area, &cfg)
+            }
             Some(cfg) => self.database_config_card(ui, p, area, &cfg),
         }
     }
@@ -174,7 +177,7 @@ impl TermPierApp {
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("数据库工作区独立于 SSH 主机。B01 从空列表开始：不预置数据源、不自动扫描主机、不启动任何驱动，也不会显示虚构的库表或查询结果。")
+                        RichText::new("数据库工作区独立于 SSH 主机。从空列表开始：不预置数据源、不自动扫描主机、不自动连接；B06 仅手动连接已存在的本地 SQLite 文件，不显示虚构的库表或查询结果。")
                             .font(font_ui(13.6))
                             .color(p.text_muted),
                     )
@@ -195,7 +198,7 @@ impl TermPierApp {
                         section_heading(ui, p, "手动添加的流程");
                         flow_step(ui, p, "1", "选择数据库类型与分组", "七个引擎只出现在添加表单中；已有配置不会被虚构补全。");
                         flow_step(ui, p, "2", "填写地址或本地文件与必要元数据", "B01 只保存非敏感配置，不收集密码、令牌或私钥。");
-                        flow_step(ui, p, "3", "保存为「未连接」配置", "保存不会连接、不会自动测试，取消不会留下任何数据；真实驱动将在 B06/B07 接入。");
+                        flow_step(ui, p, "3", "保存为「未连接」配置", "保存不会连接、不会自动测试，取消不会留下任何数据；B06 接通本地 SQLite，其余引擎将在 B07/B08 接入。");
                     });
                 ui.add_space(16.0);
                 ui.add(
@@ -297,7 +300,7 @@ impl TermPierApp {
                                 ui.set_width(ui.available_width());
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("此页面只表示本机已保存的连接配置，未进行连接测试，也没有任何驱动被启动。真实数据库连接、对象浏览与查询执行将在 B06/B07 批次接入；当前不会显示虚构的测试成功或库表对象。")
+                                        RichText::new("此页面只表示本机已保存的连接配置，未进行连接测试，也没有任何驱动被启动。其他数据库引擎（B07 MySQL/PostgreSQL/SQL Server、B08 Oracle/MongoDB/Redis）尚未接入；SQLite 请在配置中选择并手动连接本地文件。")
                                             .font(font_ui(12.0))
                                             .color(p.text_muted),
                                     )

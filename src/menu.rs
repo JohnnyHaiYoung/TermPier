@@ -509,7 +509,7 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             ]);
             sections.push(vec![MenuEntry::disabled(
                 "连接（后续批次接入）",
-                "数据库驱动与真实连接将在 B06/B07 批次接入；当前保存的配置均未连接",
+                "B06 仅接通本地 SQLite：请在数据库详情页手动连接 SQLite 文件；其他引擎在 B07/B08 接入",
             )]);
         }
         MenuTarget::FileRow { host_id, path } => {

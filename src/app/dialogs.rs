@@ -658,7 +658,7 @@ impl TermPierApp {
                 if d.engine.is_file_based() {
                     form_label(ui, p, "数据库文件路径（仅保存路径，不会打开文件）");
                     form_input(ui, p, &mut d.database, "例如：/data/sample.sqlite", needs_focus);
-                    note_box(ui, p, "SQLite 为本地文件型数据库，不需要主机、端口或用户名。B01 不会读取或创建该文件，它也不会与应用配置库混用。");
+                    note_box(ui, p, "SQLite 为本地文件型数据库，不需要主机、端口或用户名。保存只写入本机配置，不读取也不创建该文件；B06 连接时仅打开已存在的本地文件，绝不会自动连接或自动扫描。");
                 } else {
                     form_label(ui, p, "主机地址");
                     form_input(ui, p, &mut d.host, "例如：db.internal 或 192.0.2.30", needs_focus);
@@ -691,7 +691,7 @@ impl TermPierApp {
                     .collect();
                 group_combo(ui, p, "tp_db_dialog_group", &options, &mut d.group_id);
                 ui.add_space(6.0);
-                note_box(ui, p, "保存后的状态固定为「未连接」。B01 没有驱动、不会扫描网络、不会自动连接，也不显示任何虚构的测试成功或库表对象。");
+                note_box(ui, p, "保存后的状态固定为「未连接」。B06 仅接通本地 SQLite：保存不会扫描、不会自动连接、也不会占用 SSH 会话；其他引擎留待 B07/B08。");
             });
         if let Some(err) = &d.error {
             ui.add_space(4.0);
