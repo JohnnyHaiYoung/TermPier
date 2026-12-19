@@ -9,7 +9,7 @@
 use crate::ssh::{map_sftp_client_error, sftp_list_directory, SftpEntryKind, SshEvent};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::rawsession::RawSftpSession;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -400,6 +400,97 @@ fn is_remote_root_or_empty(path: &str) -> bool {
     trimmed.is_empty() || !trimmed.starts_with('/')
 }
 
+async fn create_remote_temp_exclusive(
+    session: &RawSftpSession,
+    target: &str,
+    transfer_id: u64,
+) -> TxResult<(String, SftpHandle)> {
+    let base = format!("{target}.termpier-part-{transfer_id}");
+    let mut last_reason = String::new();
+    for attempt in 1..=1000u32 {
+        let candidate = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        match session
+            .open(
+                candidate.clone(),
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                FileAttributes::default(),
+            )
+            .await
+        {
+            Ok(result) => return Ok((candidate, result.handle)),
+            Err(err) if matches!(&err, SftpClientError::Status(status) if status.status_code == StatusCode::Failure) =>
+            {
+                last_reason = map_sftp_client_error(&err).1;
+                continue;
+            }
+            Err(err) => return Err(sftp_failed(err)),
+        }
+    }
+    Err(failed(format!(
+        "无法为 {target} 创建独占临时文件（重名候选耗尽或失败）：{last_reason}"
+    )))
+}
+
+async fn create_local_temp_exclusive(
+    parent: &Path,
+    transfer_id: u64,
+    counter: u64,
+) -> TxResult<(PathBuf, tokio::fs::File)> {
+    for attempt in 1..=1000u32 {
+        let candidate = if attempt == 1 {
+            parent.join(format!(".termpier-part-{transfer_id}-{counter}"))
+        } else {
+            parent.join(format!(".termpier-part-{transfer_id}-{counter}-{attempt}"))
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(failed(format!(
+                    "创建本地临时文件失败 {}：{err}",
+                    candidate.display()
+                )))
+            }
+        }
+    }
+    Err(failed(format!(
+        "无法在 {} 创建独占本地临时文件（重名候选耗尽）",
+        parent.display()
+    )))
+}
+
+async fn cleanup_owned_remote_temp(
+    session: &RawSftpSession,
+    temp: &str,
+    expected_size: u64,
+    expected_sha: &str,
+) {
+    // Never delete a path unless its current regular-file content still matches
+    // exactly what this task wrote. A replaced/altered temp is left untouched.
+    if let Ok((size, sha)) = remote_hash_and_size(session, temp).await {
+        if size == expected_size && sha == expected_sha {
+            let _ = session.remove(temp).await;
+        }
+    }
+}
+
+async fn cleanup_owned_local_temp(temp: &Path, expected_size: u64, expected_sha: &str) {
+    if let Ok((size, sha)) = local_hash_and_size(temp).await {
+        if size == expected_size && sha == expected_sha {
+            let _ = tokio::fs::remove_file(temp).await;
+        }
+    }
+}
+
 async fn remote_lstat(session: &RawSftpSession, path: &str) -> TxResult<Option<FileAttributes>> {
     match session.lstat(path.to_string()).await {
         Ok(attrs) => Ok(Some(attrs.attrs)),
@@ -460,6 +551,27 @@ async fn ensure_remote_dir(session: &RawSftpSession, path: &str) -> TxResult<()>
     }
 }
 
+async fn remote_unique_backup_name(
+    session: &RawSftpSession,
+    target: &str,
+    transfer_id: u64,
+) -> TxResult<String> {
+    let base = format!("{target}.termpier-old-{transfer_id}");
+    for attempt in 1..=1000u32 {
+        let candidate = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        if remote_lstat(session, &candidate).await?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(failed(format!(
+        "无法为被覆盖目标 {target} 生成独占备份名（多个候选已存在）"
+    )))
+}
+
 async fn remote_replace_finalize(
     session: &RawSftpSession,
     temp: &str,
@@ -477,32 +589,38 @@ async fn remote_replace_finalize(
         {
             return Ok(());
         }
-        let backup = format!("{target}.termpier-old-{transfer_id}");
-        let backed_up = remote_lstat(session, target).await?.is_some();
-        if backed_up {
-            session
-                .rename(target.to_string(), backup.clone())
-                .await
-                .map_err(|err| {
-                    failed(format!(
-                        "备份被覆盖目标失败：{}",
-                        map_sftp_client_error(&err).1
-                    ))
-                })?;
+        let backup = remote_unique_backup_name(session, target, transfer_id).await?;
+        let mut owned_backup: Option<String> = None;
+        if remote_lstat(session, target).await?.is_some() {
+            if let Err(err) = session.rename(target.to_string(), backup.clone()).await {
+                return Err(failed(format!(
+                    "备份被覆盖目标失败：{}",
+                    map_sftp_client_error(&err).1
+                )));
+            }
+            owned_backup = Some(backup);
         }
         match session.rename(temp.to_string(), target.to_string()).await {
             Ok(_) => {
-                if backed_up {
+                if let Some(backup) = owned_backup {
                     let _ = session.remove(backup).await;
                 }
                 Ok(())
             }
             Err(err) => {
-                if backed_up {
-                    let _ = session.rename(backup, target.to_string()).await;
+                if let Some(backup) = owned_backup {
+                    if let Err(restore_err) =
+                        session.rename(backup.clone(), target.to_string()).await
+                    {
+                        return Err(failed(format!(
+                            "重命名临时文件到目标失败，且恢复原目标失败：{}；原目标备份保留在 {backup}（{}）",
+                            map_sftp_client_error(&err).1,
+                            map_sftp_client_error(&restore_err).1
+                        )));
+                    }
                 }
                 Err(failed(format!(
-                    "重命名临时文件到目标失败（已尽量恢复原目标）：{}",
+                    "重命名临时文件到目标失败（已恢复原目标）：{}",
                     map_sftp_client_error(&err).1
                 )))
             }
@@ -567,6 +685,25 @@ async fn local_unique_path(target: &Path, is_dir: bool) -> TxResult<PathBuf> {
     )))
 }
 
+async fn local_unique_backup_path(target: &Path, transfer_id: u64) -> TxResult<PathBuf> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = temp_counter_name(target);
+    for attempt in 1..=1000u32 {
+        let candidate = if attempt == 1 {
+            parent.join(format!(".termpier-old-{transfer_id}-{name}"))
+        } else {
+            parent.join(format!(".termpier-old-{transfer_id}-{name}-{attempt}"))
+        };
+        if local_lstat(&candidate).await?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(failed(format!(
+        "无法为本地被覆盖目标 {} 生成独占备份名（多个候选已存在）",
+        target.display()
+    )))
+}
+
 async fn local_replace_finalize(
     temp: &Path,
     target: &Path,
@@ -575,23 +712,25 @@ async fn local_replace_finalize(
 ) -> TxResult<()> {
     let target_exists = tokio::fs::symlink_metadata(target).await.is_ok();
     if overwrite && target_exists {
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let backup = parent.join(format!(
-            ".termpier-old-{transfer_id}-{}",
-            temp_counter_name(target)
-        ));
+        let backup = local_unique_backup_path(target, transfer_id).await?;
         tokio::fs::rename(target, &backup)
             .await
             .map_err(|err| failed(format!("备份本地被覆盖目标失败：{err}")))?;
+        // Only this successful rename makes the uniquely named backup ours.
         match tokio::fs::rename(temp, target).await {
             Ok(()) => {
                 let _ = tokio::fs::remove_file(&backup).await;
                 Ok(())
             }
             Err(err) => {
-                let _ = tokio::fs::rename(&backup, target).await;
+                if let Err(restore_err) = tokio::fs::rename(&backup, target).await {
+                    return Err(failed(format!(
+                        "本地临时文件落盘失败，且恢复原目标失败：{err}；原目标备份保留在 {}（{restore_err}）",
+                        backup.display()
+                    )));
+                }
                 Err(failed(format!(
-                    "本地临时文件落盘失败（已尽量恢复原目标）：{err}"
+                    "本地临时文件落盘失败（已恢复原目标）：{err}"
                 )))
             }
         }
@@ -802,31 +941,26 @@ async fn upload_file(
 ) -> TxResult<()> {
     ctx.checkpoint().await?;
     let session = Arc::clone(&ctx.session);
-    let temp = format!("{target}.termpier-part-{}", ctx.transfer_id);
-    let handle = match session
-        .open(
-            temp.clone(),
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-            FileAttributes::default(),
-        )
-        .await
-    {
-        Ok(h) => h.handle,
-        Err(err) => return Err(sftp_failed(err)),
-    };
+    let (temp, handle) = create_remote_temp_exclusive(&session, target, ctx.transfer_id).await?;
+    let mut sha = Sha256::new();
+    let mut offset = 0u64;
     let mut file = match tokio::fs::File::open(local).await {
         Ok(f) => f,
         Err(err) => {
             let _ = session.close(handle.clone()).await;
-            let _ = session.remove(temp).await;
+            cleanup_owned_remote_temp(
+                &session,
+                &temp,
+                offset,
+                &hex_digest(&sha.clone().finalize()),
+            )
+            .await;
             return Err(failed(format!(
                 "打开本地文件失败 {}：{err}",
                 local.display()
             )));
         }
     };
-    let mut sha = Sha256::new();
-    let mut offset = 0u64;
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut abort: Option<TxErr> = None;
     loop {
@@ -857,16 +991,17 @@ async fn upload_file(
         ctx.emit_progress(false).await;
     }
     let close_result = session.close(handle).await;
+    let partial_sha = hex_digest(&sha.clone().finalize());
     if let Some(err) = abort {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(err);
     }
     if let Err(err) = close_result {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(sftp_failed(err));
     }
     if offset != size {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(failed(format!(
             "本地文件大小在传输期间变化（期望 {size} 字节，实际读取 {offset} 字节）；目标未替换"
         )));
@@ -876,12 +1011,12 @@ async fn upload_file(
     let (remote_size, remote_hex) = match remote_hash_and_size(&session, &temp).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = session.remove(temp).await;
+            cleanup_owned_remote_temp(&session, &temp, offset, &local_hex).await;
             return Err(err);
         }
     };
     if remote_size != offset || remote_hex != local_hex {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &local_hex).await;
         return Err(failed(format!(
             "上传校验失败：本地 {offset} 字节 SHA-256 {local_hex}，远端临时文件 {remote_size} 字节 SHA-256 {remote_hex}；目标未替换"
         )));
@@ -889,7 +1024,7 @@ async fn upload_file(
     if let Err(err) =
         remote_replace_finalize(&session, &temp, target, overwrite, ctx.transfer_id).await
     {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &local_hex).await;
         return Err(err);
     }
     ctx.set_phase(SftpTransferPhase::Running).await;
@@ -909,7 +1044,6 @@ async fn download_file(
     let session = Arc::clone(&ctx.session);
     let counter = ctx.next_temp();
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let temp = parent.join(format!(".termpier-part-{}-{counter}", ctx.transfer_id));
     let handle = match session
         .open(
             source.to_string(),
@@ -921,14 +1055,12 @@ async fn download_file(
         Ok(h) => h.handle,
         Err(err) => return Err(sftp_failed(err)),
     };
-    let mut file = match tokio::fs::File::create(&temp).await {
-        Ok(f) => f,
+    let (temp, mut file) = match create_local_temp_exclusive(parent, ctx.transfer_id, counter).await
+    {
+        Ok(v) => v,
         Err(err) => {
             let _ = session.close(handle.clone()).await;
-            return Err(failed(format!(
-                "创建本地临时文件失败 {}：{err}",
-                temp.display()
-            )));
+            return Err(err);
         }
     };
     let mut sha = Sha256::new();
@@ -976,16 +1108,17 @@ async fn download_file(
     }
     let _ = file.sync_all().await;
     drop(file);
+    let partial_sha = hex_digest(&sha.clone().finalize());
     if let Some(err) = abort {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &partial_sha).await;
         return Err(err);
     }
     if let Err(err) = close_result {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &partial_sha).await;
         return Err(sftp_failed(err));
     }
     if offset != size {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &partial_sha).await;
         return Err(failed(format!(
             "远端文件提前结束（期望 {size} 字节，实际读取 {offset} 字节）；目标未创建"
         )));
@@ -995,12 +1128,11 @@ async fn download_file(
     let (local_size, local_hex) = match local_hash_and_size(&temp).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = tokio::fs::remove_file(&temp).await;
             return Err(err);
         }
     };
     if local_size != offset || local_hex != source_hex {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, local_size, &local_hex).await;
         return Err(failed(format!(
             "下载校验失败：远端 {offset} 字节 SHA-256 {source_hex}，本地临时文件 {local_size} 字节 SHA-256 {local_hex}；目标未替换"
         )));
@@ -1010,18 +1142,18 @@ async fn download_file(
         .as_ref()
         .is_none_or(|attrs| attrs.is_symlink() || attrs.size.unwrap_or(0) != size)
     {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &source_hex).await;
         return Err(failed("远端源文件在传输期间变化或变为符号链接；目标未替换"));
     }
     if local_lstat(target).await?.is_some() && !overwrite {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &source_hex).await;
         return Err(failed(format!(
             "本地目标在传输期间出现，拒绝静默覆盖：{}；临时文件已清理，请重试",
             target.display()
         )));
     }
     if let Err(err) = local_replace_finalize(&temp, target, overwrite, ctx.transfer_id).await {
-        let _ = tokio::fs::remove_file(&temp).await;
+        cleanup_owned_local_temp(&temp, offset, &source_hex).await;
         return Err(err);
     }
     ctx.set_phase(SftpTransferPhase::Running).await;
@@ -1039,7 +1171,6 @@ async fn copy_remote_file(
 ) -> TxResult<()> {
     ctx.checkpoint().await?;
     let session = Arc::clone(&ctx.session);
-    let temp = format!("{target}.termpier-part-{}", ctx.transfer_id);
     let source_handle = match session
         .open(
             source.to_string(),
@@ -1051,20 +1182,14 @@ async fn copy_remote_file(
         Ok(h) => h.handle,
         Err(err) => return Err(sftp_failed(err)),
     };
-    let dest_handle = match session
-        .open(
-            temp.clone(),
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-            FileAttributes::default(),
-        )
-        .await
-    {
-        Ok(h) => h.handle,
-        Err(err) => {
-            let _ = session.close(source_handle).await;
-            return Err(sftp_failed(err));
-        }
-    };
+    let (temp, dest_handle) =
+        match create_remote_temp_exclusive(&session, target, ctx.transfer_id).await {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = session.close(source_handle).await;
+                return Err(err);
+            }
+        };
     let mut sha = Sha256::new();
     let mut offset = 0u64;
     let mut abort: Option<TxErr> = None;
@@ -1101,16 +1226,17 @@ async fn copy_remote_file(
     }
     let src_close = session.close(source_handle).await;
     let dst_close = session.close(dest_handle).await;
+    let partial_sha = hex_digest(&sha.clone().finalize());
     if let Some(err) = abort {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(err);
     }
     if let Err(err) = src_close.or(dst_close) {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(sftp_failed(err));
     }
     if offset != size {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &partial_sha).await;
         return Err(failed(format!(
             "远端源文件大小在复制期间变化（期望 {size}，实际 {offset}）；目标未替换"
         )));
@@ -1120,12 +1246,12 @@ async fn copy_remote_file(
     let (temp_size, temp_hex) = match remote_hash_and_size(&session, &temp).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = session.remove(temp).await;
+            cleanup_owned_remote_temp(&session, &temp, offset, &source_hex).await;
             return Err(err);
         }
     };
     if temp_size != offset || temp_hex != source_hex {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &source_hex).await;
         return Err(failed(format!(
             "远端复制校验失败：源 {offset} 字节 SHA-256 {source_hex}，目标临时文件 {temp_size} 字节 SHA-256 {temp_hex}；源文件保留，目标未替换"
         )));
@@ -1133,7 +1259,7 @@ async fn copy_remote_file(
     if let Err(err) =
         remote_replace_finalize(&session, &temp, target, overwrite, ctx.transfer_id).await
     {
-        let _ = session.remove(temp).await;
+        cleanup_owned_remote_temp(&session, &temp, offset, &source_hex).await;
         return Err(err);
     }
     ctx.set_phase(SftpTransferPhase::Running).await;
@@ -1670,53 +1796,249 @@ async fn execute_remote_copy_ops(ctx: &mut TransferCtx, ops: &[RemoteCopyOp]) ->
     Ok(all_ok)
 }
 
-async fn remote_delete_tree(session: Arc<RawSftpSession>, root: &str) -> TxResult<()> {
-    let mut dirs: Vec<String> = Vec::new();
-    let mut files: Vec<String> = Vec::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceTreeKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceTreeEntry {
+    path: String,
+    kind: SourceTreeKind,
+    size: u64,
+    modified: Option<u32>,
+    permissions: Option<u32>,
+    sha256: Option<String>,
+}
+
+fn source_tree_kind(attrs: &FileAttributes) -> SourceTreeKind {
+    if attrs.is_symlink() {
+        SourceTreeKind::Symlink
+    } else if attrs.is_dir() {
+        SourceTreeKind::Dir
+    } else if attrs.is_regular() {
+        SourceTreeKind::File
+    } else {
+        SourceTreeKind::Other
+    }
+}
+
+/// Snapshot the source tree/version BEFORE the copy starts. Only this planned
+/// set may ever be considered for source deletion; later rescans are used
+/// solely to detect change and abort, never to expand the delete set.
+async fn snapshot_source_tree(
+    session: Arc<RawSftpSession>,
+    root: &str,
+) -> TxResult<Vec<SourceTreeEntry>> {
+    let mut entries: Vec<SourceTreeEntry> = Vec::new();
     let mut stack = vec![(root.to_string(), 0usize)];
     while let Some((path, depth)) = stack.pop() {
         if depth > MAX_RECURSION_DEPTH {
-            return Err(failed(format!("远端源目录过深，放弃删除源：{root}")));
+            return Err(failed(format!("远端源目录过深，未删除源：{root}")));
         }
         let Some(attrs) = remote_lstat(session.as_ref(), &path).await? else {
-            continue;
+            return Err(failed(format!("记录源版本时源已不存在：{path}")));
         };
-        if attrs.is_symlink() {
-            files.push(path);
-        } else if attrs.is_dir() {
-            dirs.push(path.clone());
-            let (_, entries, truncated) =
+        let kind = source_tree_kind(&attrs);
+        if kind == SourceTreeKind::Symlink || kind == SourceTreeKind::Other {
+            entries.push(SourceTreeEntry {
+                path,
+                kind,
+                size: attrs.size.unwrap_or(0),
+                modified: attrs.mtime,
+                permissions: attrs.permissions,
+                sha256: None,
+            });
+            continue;
+        }
+        if kind == SourceTreeKind::Dir {
+            entries.push(SourceTreeEntry {
+                path: path.clone(),
+                kind,
+                size: attrs.size.unwrap_or(0),
+                modified: attrs.mtime,
+                permissions: attrs.permissions,
+                sha256: None,
+            });
+            let (resolved, entries_in_dir, truncated) =
                 sftp_list_directory(Arc::clone(&session), Some(path.clone()))
                     .await
                     .map_err(|(_, message)| failed(message))?;
-            if truncated {
+            if resolved != path {
                 return Err(failed(format!(
-                    "远端源目录条目超过上限，放弃删除源：{path}"
+                    "源目录解析路径与确认路径不一致（可能为别名/链接）：{path} -> {resolved}；未删除源"
                 )));
             }
-            for entry in entries {
-                stack.push((remote_join(&path, &entry.name), depth + 1));
+            if truncated {
+                return Err(failed(format!("远端源目录条目超过上限，未删除源：{path}")));
+            }
+            for entry in entries_in_dir {
+                if entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.contains('/')
+                    || entry.name.contains('\0')
+                {
+                    return Err(failed(format!(
+                        "源目录返回了非法条目名（可能越出确认子树）：{path} / {:?}；未删除源",
+                        entry.name
+                    )));
+                }
+                stack.push((remote_join(&resolved, &entry.name), depth + 1));
             }
         } else {
-            files.push(path);
+            let (size, sha) = remote_hash_and_size(&session, &path).await?;
+            let Some(after) = remote_lstat(session.as_ref(), &path).await? else {
+                return Err(failed(format!("读取源哈希期间源消失：{path}")));
+            };
+            if source_tree_kind(&after) != SourceTreeKind::File
+                || after.size.unwrap_or(0) != size
+                || after.mtime != attrs.mtime
+                || after.permissions != attrs.permissions
+            {
+                return Err(failed(format!(
+                    "记录源版本期间源发生变化：{path}；未删除源"
+                )));
+            }
+            entries.push(SourceTreeEntry {
+                path,
+                kind,
+                size,
+                modified: after.mtime,
+                permissions: after.permissions,
+                sha256: Some(sha),
+            });
         }
     }
-    for file in files {
-        session.remove(file.clone()).await.map_err(|err| {
-            failed(format!(
-                "删除已校验复制的源文件失败 {file}：{}",
-                map_sftp_client_error(&err).1
-            ))
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+async fn verify_source_tree(
+    session: Arc<RawSftpSession>,
+    root: &str,
+    expected: &[SourceTreeEntry],
+) -> Result<(), String> {
+    let now = snapshot_source_tree(session, root)
+        .await
+        .map_err(|err| match err {
+            TxErr::Failed(message) => message,
+            TxErr::Cancelled => "取消".to_string(),
         })?;
+    if now == expected {
+        Ok(())
+    } else {
+        Err("源路径/类型/大小/内容哈希/权限/修改时间与复制开始时快照不一致（出现新增、删除、替换或元数据变化）".to_string())
     }
-    dirs.reverse();
-    for dir in dirs {
-        session.rmdir(dir.clone()).await.map_err(|err| {
+}
+
+async fn delete_verified_source_tree(
+    session: Arc<RawSftpSession>,
+    root: &str,
+    expected: &[SourceTreeEntry],
+) -> TxResult<()> {
+    let prefix = if root.ends_with('/') {
+        root.to_string()
+    } else {
+        format!("{root}/")
+    };
+    if !expected.iter().any(|entry| entry.path == root) {
+        return Err(failed(format!("源版本快照不含根对象，放弃删除源：{root}")));
+    }
+    if expected
+        .iter()
+        .any(|entry| entry.kind == SourceTreeKind::Symlink)
+    {
+        return Err(failed(format!("源树含符号链接，未删除任何源条目：{root}")));
+    }
+    if expected.iter().any(|entry| {
+        entry.path != root && !entry.path.starts_with(&prefix) || entry.path.contains("\0")
+    }) {
+        return Err(failed(format!(
+            "源版本快照含确认子树之外的路径，放弃删除源：{root}"
+        )));
+    }
+    let mut files: Vec<&SourceTreeEntry> = expected
+        .iter()
+        .filter(|entry| entry.kind == SourceTreeKind::File)
+        .collect();
+    let mut dirs: Vec<&SourceTreeEntry> = expected
+        .iter()
+        .filter(|entry| entry.kind == SourceTreeKind::Dir)
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    dirs.sort_by(|a, b| {
+        b.path
+            .matches('/')
+            .count()
+            .cmp(&a.path.matches('/').count())
+            .then_with(|| b.path.cmp(&a.path))
+    });
+    let mut removed = 0usize;
+    for entry in files {
+        let Some(attrs) = remote_lstat(session.as_ref(), &entry.path).await? else {
+            return Err(failed(format!(
+                "删除源前复核发现源文件已消失：{}；停止删除源（已删除 {removed} 项，其余保留）",
+                entry.path
+            )));
+        };
+        if source_tree_kind(&attrs) != SourceTreeKind::File
+            || attrs.size.unwrap_or(0) != entry.size
+            || attrs.mtime != entry.modified
+            || attrs.permissions != entry.permissions
+        {
+            return Err(failed(format!(
+                "删除源前复核发现源文件属性已变化：{}；停止删除源（已删除 {removed} 项，其余保留）",
+                entry.path
+            )));
+        }
+        let (current_size, current_sha) = remote_hash_and_size(&session, &entry.path)
+            .await
+            .map_err(|err| match err {
+                TxErr::Failed(message) => failed(format!(
+                    "删除源前复核内容失败：{}：{message}；停止删除源（已删除 {removed} 项）",
+                    entry.path
+                )),
+                TxErr::Cancelled => TxErr::Cancelled,
+            })?;
+        if current_size != entry.size || entry.sha256.as_deref() != Some(current_sha.as_str()) {
+            return Err(failed(format!(
+                "删除源前复核发现源文件内容已变化：{}；停止删除源（已删除 {removed} 项，其余保留）",
+                entry.path
+            )));
+        }
+        session.remove(entry.path.clone()).await.map_err(|err| {
             failed(format!(
-                "删除已清空的源目录失败 {dir}：{}",
+                "删除已校验复制的源文件失败 {}：{}；停止删除源（已删除 {removed} 项，其余保留）",
+                entry.path,
                 map_sftp_client_error(&err).1
             ))
         })?;
+        removed += 1;
+    }
+    for entry in dirs {
+        let Some(attrs) = remote_lstat(session.as_ref(), &entry.path).await? else {
+            return Err(failed(format!(
+                "删除源目录前复核发现目录已消失：{}；停止删除源（已删除 {removed} 项）",
+                entry.path
+            )));
+        };
+        if source_tree_kind(&attrs) != SourceTreeKind::Dir {
+            return Err(failed(format!(
+                "删除源目录前复核发现对象已换型：{}；停止删除源（已删除 {removed} 项）",
+                entry.path
+            )));
+        }
+        session.rmdir(entry.path.clone()).await.map_err(|err| {
+            failed(format!(
+                "删除源目录失败（可能新增条目/非空，已保留剩余源）：{}：{}；已删除 {removed} 项",
+                entry.path,
+                map_sftp_client_error(&err).1
+            ))
+        })?;
+        removed += 1;
     }
     Ok(())
 }
@@ -1898,25 +2220,60 @@ async fn run_transfer_kind(ctx: &mut TransferCtx, kind: SftpTransferKind) -> TxR
                     &mut complete,
                 )
                 .await?;
+                // R04-H: record the exact planned source version before the
+                // copy begins. This snapshot (never a later rescan) is the
+                // only possible delete set, and only after a full re-check.
+                let source_guard = if cut && complete {
+                    match snapshot_source_tree(Arc::clone(&ctx.session), &source).await {
+                        Ok(guard) => Some(guard),
+                        Err(TxErr::Failed(message)) => {
+                            ctx.fail(format!(
+                                "无法记录源版本，未删除源（原件保留，可核对）：{source}：{message}"
+                            ));
+                            None
+                        }
+                        Err(TxErr::Cancelled) => return Err(TxErr::Cancelled),
+                    }
+                } else {
+                    None
+                };
                 let all_ok = execute_remote_copy_ops(ctx, &ops).await?;
                 if cut {
                     if complete && all_ok {
-                        let delete_result = if attrs.is_dir() {
-                            remote_delete_tree(Arc::clone(&ctx.session), &source).await
-                        } else {
-                            ctx.session
-                                .remove(source.clone())
+                        if let Some(guard) = source_guard {
+                            match verify_source_tree(Arc::clone(&ctx.session), &source, &guard)
                                 .await
-                                .map(|_| ())
-                                .map_err(|err| {
-                                    failed(format!(
-                                        "复制已校验完成，但删除源文件失败 {source}：{}",
-                                        map_sftp_client_error(&err).1
-                                    ))
-                                })
-                        };
-                        if let Err(TxErr::Failed(message)) = delete_result {
-                            ctx.fail(format!("{message}；源保留以便核对"));
+                            {
+                                Ok(()) => {
+                                    if let Err(err) = delete_verified_source_tree(
+                                        Arc::clone(&ctx.session),
+                                        &source,
+                                        &guard,
+                                    )
+                                    .await
+                                    {
+                                        match err {
+                                            TxErr::Failed(message) => {
+                                                ctx.fail(format!(
+                                                    "{message}；未确认删除的源条目均保留以便核对"
+                                                ));
+                                            }
+                                            TxErr::Cancelled => {
+                                                return Err(TxErr::Cancelled);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(reason) => {
+                                    ctx.fail(format!(
+                                        "复制后复核发现源已变化：{reason}；已停止删除源，全部源条目保留，已复制目标可核对：{source}"
+                                    ));
+                                }
+                            }
+                        } else {
+                            ctx.fail(format!(
+                                "未取得源版本快照，未删除源（原件保留以便核对）：{source}"
+                            ));
                         }
                     } else {
                         ctx.warn(format!(

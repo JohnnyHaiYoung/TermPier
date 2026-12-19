@@ -21,6 +21,18 @@ const MAX_DELETE_DEPTH: usize = 32;
 const MAX_DELETE_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpPathExpectation {
+    pub path: String,
+    pub kind: SftpEntryKind,
+    pub size: u64,
+    pub mode: Option<u32>,
+    pub modified: Option<u32>,
+    /// Hash over the selected subtree's paths/kinds/sizes/modes/mtimes and
+    /// file contents captured when the delete confirmation is prepared.
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTextSnapshot {
     pub path: String,
     pub size: u64,
@@ -34,6 +46,36 @@ pub struct RemoteTextSnapshot {
 impl RemoteTextSnapshot {
     pub fn same_content(&self, other: &RemoteTextSnapshot) -> bool {
         self.size == other.size && self.sha256 == other.sha256
+    }
+}
+
+/// Full identity binding for a confirmed edit/save target: path, content hash,
+/// size, permissions and every available version/identity field must match.
+fn same_snapshot_identity(
+    expected: &RemoteTextSnapshot,
+    current: &RemoteTextSnapshot,
+    target_path: &str,
+) -> bool {
+    expected.path == target_path
+        && current.path == target_path
+        && current.size == expected.size
+        && current.sha256 == expected.sha256
+        && current.modified == expected.modified
+        && current.permissions == expected.permissions
+        && current.uid == expected.uid
+        && current.gid == expected.gid
+}
+
+async fn cleanup_owned_edit_temp(
+    session: &RawSftpSession,
+    temp_path: &str,
+    expected_len: usize,
+    expected_sha: &str,
+) {
+    if let Ok((size, sha)) = hash_remote_file(session, temp_path, MAX_EDIT_BYTES).await {
+        if size == expected_len as u64 && sha == expected_sha {
+            let _ = session.remove(temp_path).await;
+        }
     }
 }
 
@@ -67,6 +109,7 @@ pub enum SftpSaveConflictKind {
     SourceNotRegular,
     TargetExists,
     TargetChanged,
+    TargetMissing,
     TargetSymlink,
     TargetNotRegular,
     AtomicUnsupported,
@@ -81,6 +124,7 @@ pub enum SftpFsAction {
     SetPermissions { path: String, mode: u32 },
     OpenText { path: String },
     SaveText { request: SftpTextSaveRequest },
+    PrepareDelete { path: String },
 }
 
 impl SftpFsAction {
@@ -92,6 +136,7 @@ impl SftpFsAction {
             SftpFsAction::SetPermissions { .. } => "修改权限",
             SftpFsAction::OpenText { .. } => "加载文本",
             SftpFsAction::SaveText { .. } => "保存文本",
+            SftpFsAction::PrepareDelete { .. } => "记录删除对象快照",
         }
     }
 }
@@ -115,6 +160,9 @@ pub enum SftpFsOutcome {
     },
     TextLoaded {
         document: RemoteTextDocument,
+    },
+    DeletePrepared {
+        expectation: SftpPathExpectation,
     },
     TextSaved {
         document: RemoteTextDocument,
@@ -172,6 +220,147 @@ fn reject_remote_subject(path: &str, recursive: bool) -> Result<(), String> {
         return Err("文件路径不能以 / 结尾".to_string());
     }
     Ok(())
+}
+
+/// Delete/rename target paths must be canonical absolute paths from a listing.
+/// Empty/relative/root/alias/trailing-slash/ambiguous paths are rejected BEFORE
+/// any SFTP request is made; no server-side ".", ".." or "./" resolution is trusted.
+fn canonical_delete_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("删除路径为空".to_string());
+    }
+    if !path.starts_with('/') {
+        return Err(format!("只接受绝对远端路径（拒绝相对路径）：{path}"));
+    }
+    if path == "/" {
+        return Err("拒绝删除根目录 /".to_string());
+    }
+    if path.contains('\0') {
+        return Err("路径包含 NUL 字符".to_string());
+    }
+    if path.ends_with('/') || path.contains("//") {
+        return Err(format!("路径含尾随斜杠或连续斜杠，存在歧义：{path}"));
+    }
+    for part in path.strip_prefix('/').unwrap_or(path).split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("路径含空、. 或 .. 分量，拒绝歧义/危险路径：{path}"));
+        }
+    }
+    Ok(path.to_string())
+}
+
+fn entry_kind_from_attrs(attrs: &FileAttributes) -> SftpEntryKind {
+    if is_symlink(attrs) {
+        SftpEntryKind::Symlink
+    } else if is_directory(attrs) {
+        SftpEntryKind::Directory
+    } else if is_regular(attrs) {
+        SftpEntryKind::File
+    } else {
+        SftpEntryKind::Other
+    }
+}
+
+fn expectation_matches_attrs(expectation: &SftpPathExpectation, attrs: &FileAttributes) -> bool {
+    expectation.kind == entry_kind_from_attrs(attrs)
+        && expectation.size == attrs.size.unwrap_or(0)
+        && expectation.mode == mode_bits(attrs)
+        && expectation.modified == attrs.mtime
+}
+
+/// Read-only preparation for a delete confirmation: captures root metadata and
+/// a deterministic subtree fingerprint (paths, kinds, attrs, file content hashes).
+/// No link is followed while fingerprinting; a root path is never modified.
+pub(crate) async fn prepare_delete_expectation(
+    session: Arc<RawSftpSession>,
+    path: &str,
+) -> Result<SftpPathExpectation, String> {
+    let canonical = canonical_delete_path(path)?;
+    let root_attrs = lstat_attrs(session.as_ref(), &canonical)
+        .await
+        .map_err(map_err)?;
+    let root_kind = entry_kind_from_attrs(&root_attrs);
+    let mut records: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, usize)> = vec![(canonical.clone(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_DELETE_DEPTH || records.len() > MAX_DELETE_ENTRIES {
+            return Err("目标目录层级/条目超过删除确认上限".to_string());
+        }
+        let attrs = lstat_attrs(session.as_ref(), &current)
+            .await
+            .map_err(map_err)?;
+        let kind = entry_kind_from_attrs(&attrs);
+        let mut digest = String::new();
+        if kind == SftpEntryKind::File {
+            let (size, sha) = hash_remote_file(session.as_ref(), &current, usize::MAX)
+                .await
+                .map_err(|err| format!("记录文件快照失败：{err}"))?;
+            if size != attrs.size.unwrap_or(0) {
+                return Err(format!("记录对象快照期间文件大小发生变化：{current}"));
+            }
+            digest = sha;
+        }
+        records.push(format!(
+            "{}|{:?}|{}|{:?}|{:?}|{}",
+            current,
+            kind,
+            attrs.size.unwrap_or(0),
+            mode_bits(&attrs),
+            attrs.mtime,
+            digest
+        ));
+        if kind == SftpEntryKind::Directory {
+            let (resolved, entries, truncated) =
+                sftp_list_directory(Arc::clone(&session), Some(current.clone()))
+                    .await
+                    .map_err(|(_, message)| message)?;
+            if resolved != current {
+                return Err(format!(
+                    "目录解析路径与确认路径不一致（可能为别名/链接）：{current} -> {resolved}"
+                ));
+            }
+            if truncated {
+                return Err(format!(
+                    "目标目录条目超过 {} 上限，无法完整记录删除确认快照：{current}",
+                    crate::ssh::SFTP_MAX_ENTRIES
+                ));
+            }
+            for entry in entries {
+                if entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.is_empty()
+                    || entry.name.contains('/')
+                    || entry.name.contains('\0')
+                {
+                    return Err(format!(
+                        "目录返回非法条目名，拒绝准备删除确认：{current} / {:?}",
+                        entry.name
+                    ));
+                }
+                stack.push((join_remote(&resolved, &entry.name), depth + 1));
+            }
+        }
+    }
+    records.sort();
+    let after_root = lstat_attrs(session.as_ref(), &canonical)
+        .await
+        .map_err(map_err)?;
+    if entry_kind_from_attrs(&after_root) != root_kind
+        || after_root.size != root_attrs.size
+        || after_root.mtime != root_attrs.mtime
+        || after_root.permissions != root_attrs.permissions
+    {
+        return Err("记录删除确认快照期间对象已发生变化；请刷新后重试".to_string());
+    }
+    let fingerprint = hex(&Sha256::digest(records.join("\0").as_bytes()));
+    Ok(SftpPathExpectation {
+        path: canonical,
+        kind: root_kind,
+        size: root_attrs.size.unwrap_or(0),
+        mode: mode_bits(&root_attrs),
+        modified: root_attrs.mtime,
+        fingerprint: Some(fingerprint),
+    })
 }
 
 fn is_regular(attrs: &FileAttributes) -> bool {
@@ -554,6 +743,14 @@ async fn save_text(
         }
         mode = current.permissions.map(|p| p & 0o7777).or(mode);
         replaced_existing = true;
+    } else if current_target.is_none() && req.overwrite_target {
+        return SftpFsOutcome::SaveConflict {
+            target_path: target_path.to_string(),
+            kind: SftpSaveConflictKind::TargetMissing,
+            reason: "确认覆盖的另存目标已消失；未重新创建目标，草稿已保留，请重新另存或取消"
+                .to_string(),
+            current: None,
+        };
     } else {
         // Save As: never silently overwrite an existing target.
         if let Some(attrs) = &current_target {
@@ -596,12 +793,12 @@ async fn save_text(
             let expected_matches = req
                 .expected_target
                 .as_ref()
-                .is_some_and(|expected| expected.same_content(&existing));
+                .is_some_and(|expected| same_snapshot_identity(expected, &existing, target_path));
             if !expected_matches {
                 return SftpFsOutcome::SaveConflict {
                     target_path: target_path.to_string(),
                     kind: SftpSaveConflictKind::TargetChanged,
-                    reason: "确认覆盖后目标又发生变化；未写入，请重新确认或换名".to_string(),
+                    reason: "确认快照与当前目标路径/内容/权限或可用版本字段不一致；未写入，请重新确认或换名".to_string(),
                     current: Some(existing),
                 };
             }
@@ -641,32 +838,151 @@ async fn save_text(
         .unwrap_or(0);
     let temp = edit_temp_path(target_path, request_id, nonce);
     if let Err(err) = write_temp_verified(session, &temp, content_bytes, mode).await {
-        let _ = session.remove(&temp).await;
+        // write_temp_verified only cleans up a temp it successfully created and
+        // still verifies as its own; never remove an unowned pre-existing file.
         return op_error(operation, err);
+    }
+    // R04-I/L: the baseline/confirmation was checked before the (possibly slow)
+    // temp upload. Check it once more immediately before commit. If another
+    // writer changed content, permissions, path or version while we wrote the
+    // temp, discard our temp and keep the draft; never overwrite the newer data.
+    let expected_target_snapshot: Option<&RemoteTextSnapshot> = if same_path {
+        Some(&req.baseline)
+    } else if replaced_existing {
+        req.expected_target.as_ref()
+    } else {
+        None
+    };
+    if let Some(expected) = expected_target_snapshot {
+        let now_attrs = match lstat_attrs(session, target_path).await {
+            Ok(attrs) => Some(attrs),
+            Err(err) if matches!(&err, SftpClientError::Status(s) if s.status_code == StatusCode::NoSuchFile) => {
+                None
+            }
+            Err(err) => {
+                cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+                return op_error(
+                    operation,
+                    format!("提交前复核目标属性失败：{}", map_err(err)),
+                );
+            }
+        };
+        let Some(now_attrs) = now_attrs else {
+            cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+            return SftpFsOutcome::SaveConflict {
+                target_path: target_path.to_string(),
+                kind: if same_path {
+                    SftpSaveConflictKind::SourceMissing
+                } else {
+                    SftpSaveConflictKind::TargetMissing
+                },
+                reason: "临时文件写入后复核发现目标已消失；未重新创建或覆盖，草稿已保留"
+                    .to_string(),
+                current: None,
+            };
+        };
+        if is_symlink(&now_attrs) || !is_regular(&now_attrs) {
+            cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+            return SftpFsOutcome::SaveConflict {
+                target_path: target_path.to_string(),
+                kind: if same_path {
+                    if is_symlink(&now_attrs) {
+                        SftpSaveConflictKind::SourceSymlink
+                    } else {
+                        SftpSaveConflictKind::SourceNotRegular
+                    }
+                } else {
+                    SftpSaveConflictKind::TargetChanged
+                },
+                reason: "临时文件写入后复核发现目标类型已变化；未替换，草稿已保留".to_string(),
+                current: None,
+            };
+        }
+        if now_attrs.size.unwrap_or(0) > MAX_EDIT_BYTES as u64 {
+            cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+            return SftpFsOutcome::SaveConflict {
+                target_path: target_path.to_string(),
+                kind: SftpSaveConflictKind::SourceChanged,
+                reason: "临时文件写入后复核发现目标内容大小已超出上限；未替换，草稿已保留"
+                    .to_string(),
+                current: None,
+            };
+        }
+        let now_snapshot = match snapshot_from_lstat(session, target_path, &now_attrs).await {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+                return op_error(operation, format!("提交前复核目标内容失败：{err}"));
+            }
+        };
+        if !same_snapshot_identity(expected, &now_snapshot, target_path) {
+            cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+            return SftpFsOutcome::SaveConflict {
+                target_path: target_path.to_string(),
+                kind: if same_path {
+                    SftpSaveConflictKind::SourceChanged
+                } else {
+                    SftpSaveConflictKind::TargetChanged
+                },
+                reason: "临时文件写入完成后复核发现目标路径/内容/权限/版本已变化；已取消替换，草稿已保留".to_string(),
+                current: Some(now_snapshot),
+            };
+        }
+    } else {
+        // Fresh Save As: target must still be absent after the temp upload.
+        match lstat_attrs(session, target_path).await {
+            Err(err) if matches!(&err, SftpClientError::Status(s) if s.status_code == StatusCode::NoSuchFile) =>
+                {}
+            Ok(_) => {
+                cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+                return SftpFsOutcome::SaveConflict {
+                    target_path: target_path.to_string(),
+                    kind: SftpSaveConflictKind::TargetExists,
+                    reason: "另存目标在临时文件写入期间出现；未覆盖，草稿已保留，请重新确认或换名"
+                        .to_string(),
+                    current: None,
+                };
+            }
+            Err(err) => {
+                cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
+                return op_error(
+                    operation,
+                    format!("提交前复核另存目标失败：{}", map_err(err)),
+                );
+            }
+        }
+    }
+    // Re-check our temp content immediately before commit. If it was replaced
+    // by another writer, do not rename it over the target and do not delete it.
+    match hash_remote_file(session, &temp, MAX_EDIT_BYTES).await {
+        Ok((size, sha)) if size == content_bytes.len() as u64 && sha == new_sha => {}
+        Ok(_) => {
+            return op_error(
+                operation,
+                "临时文件在写入后发生变化或被替换；未替换目标，草稿已保留".to_string(),
+            )
+        }
+        Err(err) => {
+            return op_error(operation, format!("提交前复核临时文件失败：{err}"));
+        }
     }
     let finalize = if replaced_existing {
         session.posix_rename(&temp, target_path).await
     } else {
-        // Another writer may have created the Save As target while we wrote
-        // the temp. Never use overwrite-capable rename if it now exists.
-        match lstat_attrs(session, target_path).await {
-            Ok(_) => Err(SftpClientError::UnexpectedBehavior(
-                "target appeared before save-as rename".to_string(),
-            )),
-            Err(err) if matches!(&err, SftpClientError::Status(status) if status.status_code == StatusCode::NoSuchFile) => {
-                session.rename(&temp, target_path).await
-            }
-            Err(err) => Err(err),
-        }
+        // Target was re-checked immediately above as absent; the standard
+        // rename-on-absent path is used only for a fresh Save As. SFTP v3 has
+        // no compare-and-swap rename, so the tiny check->rename window remains
+        // (documented residual for servers without POSIX replace semantics).
+        session.rename(&temp, target_path).await
     };
     if let Err(err) = finalize {
-        let _ = session.remove(&temp).await;
+        cleanup_owned_edit_temp(session, &temp, content_bytes.len(), &new_sha).await;
         if !replaced_existing {
             return SftpFsOutcome::SaveConflict {
                 target_path: target_path.to_string(),
                 kind: SftpSaveConflictKind::TargetChanged,
                 reason:
-                    "另存目标在写入期间被其他写入者创建/改变；未覆盖，草稿已保留，请重新确认或换名"
+                    "另存目标在提交时被其他写入者创建/改变；未覆盖，草稿已保留，请重新确认或换名"
                         .to_string(),
                 current: None,
             };
@@ -674,7 +990,7 @@ async fn save_text(
         return op_error(
             operation,
             format!(
-                "原子替换失败；原目标未被删除（临时文件已清理）：{}",
+                "原子替换失败；原目标未被删除（临时文件仅在归属确认后清理）：{}",
                 map_err(err)
             ),
         );
@@ -910,6 +1226,12 @@ pub(crate) async fn execute_action(
         SftpFsAction::SaveText { request } => {
             save_text(session.as_ref(), posix_rename, request_id, request).await
         }
+        SftpFsAction::PrepareDelete { path } => {
+            match prepare_delete_expectation(session, &path).await {
+                Ok(expectation) => SftpFsOutcome::DeletePrepared { expectation },
+                Err(message) => op_error("记录删除对象快照", message),
+            }
+        }
     }
 }
 
@@ -921,105 +1243,187 @@ fn join_remote(parent: &str, name: &str) -> String {
     }
 }
 
+fn is_same_or_descendant(root: &str, path: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+}
+
+#[derive(Clone, Debug)]
+struct DeletePlanNode {
+    path: String,
+    kind: SftpEntryKind,
+    size: u64,
+    mode: Option<u32>,
+    modified: Option<u32>,
+}
+
+async fn verify_delete_expectation(
+    session: Arc<RawSftpSession>,
+    expected: &SftpPathExpectation,
+) -> Result<(), String> {
+    let canonical = canonical_delete_path(&expected.path)?;
+    if canonical != expected.path {
+        return Err("确认路径不是规范绝对路径".to_string());
+    }
+    let attrs = lstat_attrs(session.as_ref(), &canonical)
+        .await
+        .map_err(|err| match &err {
+            SftpClientError::Status(status) if status.status_code == StatusCode::NoSuchFile => {
+                "对象已消失".to_string()
+            }
+            _ => map_err(err),
+        })?;
+    if !expectation_matches_attrs(expected, &attrs) {
+        return Err("对象已变化（类型/大小/权限/修改时间与确认时不一致）".to_string());
+    }
+    if expected.fingerprint.is_some() {
+        let current = prepare_delete_expectation(Arc::clone(&session), &canonical).await?;
+        if &current != expected {
+            return Err(
+                "对象路径/类型/子树内容或元数据已变化（可能被同路径重建或替换）".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Collect the exact delete plan. Every path is checked against the selected
+/// root subtree BEFORE any listing/lstat is trusted, and a directory listing's
+/// resolved path must equal the requested canonical path. Returns false on a
+/// scope/boundary violation so the caller aborts the whole deletion.
 #[allow(clippy::too_many_arguments)]
 async fn collect_delete_plan(
     session: &Arc<RawSftpSession>,
+    root: &str,
     path: &str,
     recursive: bool,
     depth: usize,
     cancel: &AtomicBool,
-    plan: &mut Vec<(String, bool)>,
+    plan: &mut Vec<DeletePlanNode>,
     skipped: &mut Vec<String>,
     failures: &mut Vec<String>,
-) {
+) -> bool {
     if cancel.load(Ordering::SeqCst) {
-        return;
+        return true;
+    }
+    if !is_same_or_descendant(root, path) {
+        failures.push(format!(
+            "路径越出确认子树 {root}：{path}；立即停止删除，未执行任何删除"
+        ));
+        return false;
     }
     if depth > MAX_DELETE_DEPTH || plan.len() > MAX_DELETE_ENTRIES {
         failures.push(format!("{path}：目录层级/条目超过删除上限，未递归删除"));
-        return;
+        return true;
     }
-    let attrs = match lstat_attrs(session, path).await {
+    let attrs = match lstat_attrs(session.as_ref(), path).await {
         Ok(attrs) => attrs,
         Err(err) => {
             failures.push(format!("{path}：{}", map_err(err)));
-            return;
+            return true;
         }
     };
-    if is_symlink(&attrs) {
-        // Unlink the link node itself; never follow it or touch its target.
-        plan.push((path.to_string(), false));
-        return;
+    let kind = entry_kind_from_attrs(&attrs);
+    let node = DeletePlanNode {
+        path: path.to_string(),
+        kind,
+        size: attrs.size.unwrap_or(0),
+        mode: mode_bits(&attrs),
+        modified: attrs.mtime,
+    };
+    match kind {
+        SftpEntryKind::Symlink => {
+            // Unlink the link node itself; never follow it or touch its target.
+            plan.push(node);
+        }
+        SftpEntryKind::File => plan.push(node),
+        SftpEntryKind::Directory => {
+            if !recursive {
+                plan.push(node);
+                return true;
+            }
+            let (resolved, entries, truncated) =
+                match sftp_list_directory(Arc::clone(session), Some(path.to_string())).await {
+                    Ok(result) => result,
+                    Err((_, reason)) => {
+                        failures.push(format!("{path}：读取目录失败：{reason}"));
+                        return true;
+                    }
+                };
+            if resolved != path {
+                failures.push(format!(
+                    "目录解析路径与确认路径不一致（别名/链接变化）：{path} -> {resolved}；未删除"
+                ));
+                return false;
+            }
+            if truncated {
+                failures.push(format!(
+                    "{resolved}：目录条目超过 {}，拒绝不完整递归删除（未删除该目录）",
+                    crate::ssh::SFTP_MAX_ENTRIES
+                ));
+                return true;
+            }
+            for entry in entries {
+                if entry.name.is_empty()
+                    || entry.name == "."
+                    || entry.name == ".."
+                    || entry.name.contains('/')
+                    || entry.name.contains('\0')
+                {
+                    failures.push(format!(
+                        "目录返回非法条目名（疑似越出确认子树）：{path} / {:?}；停止删除",
+                        entry.name
+                    ));
+                    return false;
+                }
+                let child = join_remote(&resolved, &entry.name);
+                if !is_same_or_descendant(root, &child) {
+                    failures.push(format!("目录条目越出确认子树 {root}：{child}；停止删除"));
+                    return false;
+                }
+                if !Box::pin(collect_delete_plan(
+                    session,
+                    root,
+                    &child,
+                    true,
+                    depth + 1,
+                    cancel,
+                    plan,
+                    skipped,
+                    failures,
+                ))
+                .await
+                {
+                    return false;
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return true;
+                }
+            }
+            // Append directory after its children for bottom-up removal.
+            plan.push(node);
+        }
+        SftpEntryKind::Other => {
+            skipped.push(format!("{path}：特殊文件类型不删除"));
+        }
     }
-    if is_directory(&attrs) {
-        if !recursive {
-            plan.push((path.to_string(), true));
-            return;
-        }
-        let (resolved, entries, truncated) =
-            match sftp_list_directory(session.clone(), Some(path.to_string())).await {
-                Ok(result) => result,
-                Err((_, reason)) => {
-                    failures.push(format!("{path}：读取目录失败：{reason}"));
-                    return;
-                }
-            };
-        if truncated {
-            failures.push(format!(
-                "{resolved}：目录条目超过 {}，拒绝不完整递归删除（未删除该目录）",
-                crate::ssh::SFTP_MAX_ENTRIES
-            ));
-            return;
-        }
-        for entry in entries {
-            if entry.name == "." || entry.name == ".." {
-                continue;
-            }
-            let child = join_remote(&resolved, &entry.name);
-            match entry.kind {
-                SftpEntryKind::Symlink => {
-                    // Unlink the link entry itself, never follow its target.
-                    plan.push((child, false));
-                }
-                _ => {
-                    Box::pin(collect_delete_plan(
-                        session,
-                        &child,
-                        true,
-                        depth + 1,
-                        cancel,
-                        plan,
-                        skipped,
-                        failures,
-                    ))
-                    .await
-                }
-            }
-            if cancel.load(Ordering::SeqCst) {
-                return;
-            }
-        }
-        // Only append the directory after its children so reverse-safe
-        // bottom-up removal is possible; if children failed, rmdir will fail
-        // and be included in the failure list.
-        plan.push((resolved, true));
-    } else if is_regular(&attrs) {
-        plan.push((path.to_string(), false));
-    } else {
-        skipped.push(format!("{path}：特殊文件类型不删除"));
-    }
+    true
 }
 
-/// Recursive/single delete worker. Does not follow symlinks: links encountered
-/// as entries are skipped and listed; a link selected directly is also skipped.
-/// Cancellation is checked between entries and returns partial success/failure
-/// lists; already-deleted entries stay reported truthfully.
+/// Recursive/single delete worker bound to a confirmation expectation.
+/// Dangerous/invalid paths are rejected before any SFTP request; every plan
+/// path is within the selected root; execution re-checks each object before
+/// remove/rmdir and stops on type/attribute changes. Cancellation leaves a
+/// truthful partial result list.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_delete(
     session: Arc<RawSftpSession>,
     paths: Vec<String>,
     recursive: bool,
     cancel: Arc<AtomicBool>,
+    expected: Option<SftpPathExpectation>,
     host_id: &str,
     generation: u64,
     task_id: u64,
@@ -1031,26 +1435,82 @@ pub(crate) async fn execute_delete(
         summary.failures.push("未选择要删除的条目".to_string());
         return summary;
     }
-    let mut plan: Vec<(String, bool)> = Vec::new();
-    let mut skipped = Vec::new();
-    let mut failures = Vec::new();
-    for path in &paths {
-        if let Err(message) = reject_remote_subject(path, recursive) {
-            failures.push(message);
-            continue;
+    let mut failures: Vec<String> = Vec::new();
+    if let Some(expectation) = &expected {
+        if paths.len() != 1 || paths[0] != expectation.path {
+            failures.push("删除确认对象与请求路径不一致，确认已作废".to_string());
+            summary.failures = failures;
+            summary.message = "删除确认已作废：未删除任何对象".to_string();
+            return summary;
         }
-        collect_delete_plan(
+    }
+    if let Some(expectation) = &expected {
+        if let Err(message) = verify_delete_expectation(Arc::clone(&session), expectation).await {
+            failures.push(format!("删除确认已作废，未删除任何对象：{message}"));
+            summary.failures = failures;
+            summary.message = "删除确认已作废：对象已变化或消失，请刷新后重新确认".to_string();
+            return summary;
+        }
+    }
+    let mut roots: Vec<String> = Vec::new();
+    for path in &paths {
+        match canonical_delete_path(path) {
+            Ok(canonical) => {
+                if let Some(expectation) = &expected {
+                    if canonical != expectation.path {
+                        failures.push(format!("删除路径与确认路径不一致：{canonical}；确认已作废"));
+                        continue;
+                    }
+                }
+                roots.push(canonical);
+            }
+            Err(message) => failures.push(message),
+        }
+    }
+    let mut plan: Vec<DeletePlanNode> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut scope_ok = true;
+    for root in &roots {
+        if let Some(expectation) = &expected {
+            // Only the exact singular confirmed target may be processed.
+            if root != &expectation.path {
+                failures.push("删除目标与确认对象不一致，确认已作废".to_string());
+                scope_ok = false;
+                break;
+            }
+        }
+        if !Box::pin(collect_delete_plan(
             &session,
-            path,
+            root,
+            root,
             recursive,
             0,
             &cancel,
             &mut plan,
             &mut skipped,
             &mut failures,
-        )
-        .await;
+        ))
+        .await
+        {
+            scope_ok = false;
+            break;
+        }
     }
+    if !scope_ok {
+        // A scope/alias violation aborts the entire operation before any delete.
+        plan.clear();
+    }
+    let mut after_plan_invalid = false;
+    if let Some(expectation) = &expected {
+        if let Err(message) = verify_delete_expectation(Arc::clone(&session), expectation).await {
+            failures.push(format!(
+                "删除执行前复核发现确认对象已变化，未执行删除：{message}"
+            ));
+            plan.clear();
+            after_plan_invalid = true;
+        }
+    }
+    let _ = after_plan_invalid;
     let total = plan.len() as u64;
     let mut done = 0u64;
     let _ = event_tx
@@ -1063,19 +1523,62 @@ pub(crate) async fn execute_delete(
             current: String::new(),
         })
         .await;
-    for (path, is_dir) in &plan {
+    for node in &plan {
         if cancel.load(Ordering::SeqCst) {
             summary.cancelled = true;
             break;
         }
-        let result = if *is_dir {
-            session.rmdir(path.as_str()).await.map(|_| ())
+        if canonical_delete_path(&node.path).is_err() {
+            failures.push(format!("计划含非规范路径，停止删除：{}", node.path));
+            break;
+        }
+        let attrs = match lstat_attrs(session.as_ref(), &node.path).await {
+            Ok(attrs) => attrs,
+            Err(err) => {
+                failures.push(format!(
+                    "执行前复核失败（对象消失/不可读），停止删除：{}：{}",
+                    node.path,
+                    map_err(err)
+                ));
+                break;
+            }
+        };
+        let current_kind = entry_kind_from_attrs(&attrs);
+        if current_kind != node.kind {
+            failures.push(format!(
+                "执行前发现对象类型已变化，停止删除：{}（计划 {:?}，当前 {:?}）",
+                node.path, node.kind, current_kind
+            ));
+            break;
+        }
+        match node.kind {
+            SftpEntryKind::File => {
+                if attrs.size.unwrap_or(0) != node.size
+                    || mode_bits(&attrs) != node.mode
+                    || attrs.mtime != node.modified
+                {
+                    failures.push(format!(
+                        "执行前发现文件大小/权限/修改时间已变化，停止删除：{}",
+                        node.path
+                    ));
+                    break;
+                }
+            }
+            SftpEntryKind::Symlink => {}
+            SftpEntryKind::Directory => {}
+            SftpEntryKind::Other => {
+                failures.push(format!("计划含特殊文件类型，停止删除：{}", node.path));
+                break;
+            }
+        }
+        let result = if node.kind == SftpEntryKind::Directory {
+            session.rmdir(node.path.as_str()).await.map(|_| ())
         } else {
-            session.remove(path.as_str()).await.map(|_| ())
+            session.remove(node.path.as_str()).await.map(|_| ())
         };
         match result {
-            Ok(()) => summary.deleted.push(path.clone()),
-            Err(err) => failures.push(format!("{path}：{}", map_err(err))),
+            Ok(()) => summary.deleted.push(node.path.clone()),
+            Err(err) => failures.push(format!("{}：{}", node.path, map_err(err))),
         }
         done += 1;
         let _ = event_tx
@@ -1085,7 +1588,7 @@ pub(crate) async fn execute_delete(
                 task_id,
                 done,
                 total,
-                current: path.clone(),
+                current: node.path.clone(),
             })
             .await;
     }

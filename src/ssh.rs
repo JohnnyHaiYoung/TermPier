@@ -9,6 +9,7 @@
 use crate::model::AuthMethod;
 use crate::sftp_ops::{
     execute_action, execute_delete, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
+    SftpPathExpectation,
 };
 pub use crate::sftp_ops::{
     RemoteTextDocument as SftpTextDocument, RemoteTextSnapshot as SftpTextSnapshot,
@@ -332,6 +333,7 @@ pub enum SshCommand {
         task_id: u64,
         paths: Vec<String>,
         recursive: bool,
+        expected: Option<SftpPathExpectation>,
     },
     SftpDeleteCancel {
         host_id: String,
@@ -581,6 +583,7 @@ enum ConnCommand {
         task_id: u64,
         paths: Vec<String>,
         recursive: bool,
+        expected: Option<SftpPathExpectation>,
     },
     SftpDeleteCancel {
         task_id: u64,
@@ -784,11 +787,13 @@ async fn worker_main(
                                 task_id,
                                 paths,
                                 recursive,
+                                expected,
                                 ..
                             } => Some(ConnCommand::SftpDeleteStart {
                                 task_id,
                                 paths,
                                 recursive,
+                                expected,
                             }),
                             SshCommand::SftpDeleteCancel { task_id, .. } => {
                                 Some(ConnCommand::SftpDeleteCancel { task_id })
@@ -1826,6 +1831,7 @@ struct PendingSftpDelete {
     task_id: u64,
     paths: Vec<String>,
     recursive: bool,
+    expected: Option<SftpPathExpectation>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,6 +1848,7 @@ fn spawn_sftp_delete_task(
         task_id,
         paths,
         recursive,
+        expected,
     } = pending;
     let hi = host_id.to_string();
     let task = tokio::spawn(async move {
@@ -1850,6 +1857,7 @@ fn spawn_sftp_delete_task(
             paths,
             recursive,
             cancel,
+            expected,
             &hi,
             generation,
             task_id,
@@ -2351,6 +2359,7 @@ async fn run_connection(
                         task_id,
                         paths,
                         recursive,
+                        expected,
                     }) => {
                         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         active_deletes.insert(task_id, Arc::clone(&cancel));
@@ -2358,6 +2367,7 @@ async fn run_connection(
                             task_id,
                             paths,
                             recursive,
+                            expected,
                         };
                         sftp_tasks.retain(|task| !task.is_finished());
                         match &sftp_state {

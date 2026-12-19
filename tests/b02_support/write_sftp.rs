@@ -730,7 +730,13 @@ impl russh_sftp::server::Handler for TestWriteSftpHandler {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
-        if request != "posix-rename@openssh.com" {
+        if request != "posix-rename@openssh.com"
+            || !self
+                .fs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .advertise_posix_rename
+        {
             return Err(StatusCode::OpUnsupported);
         }
         let mut rest = data.as_slice();

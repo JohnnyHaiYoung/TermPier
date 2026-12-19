@@ -4,8 +4,9 @@
 use super::*;
 use crate::sftp_ops::{
     RemoteTextDocument, RemoteTextSnapshot, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
-    SftpSaveConflictKind, SftpTextSaveRequest,
+    SftpPathExpectation, SftpSaveConflictKind, SftpTextSaveRequest,
 };
+use crate::ssh::SftpEntryKind;
 use crate::ssh::{SshCommand, SshEvent, SshStatus};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{Align2, RichText, Ui};
@@ -20,6 +21,8 @@ pub(super) struct EditorUi {
     pub original_content: String,
     pub baseline: RemoteTextSnapshot,
     pub saving: bool,
+    pub saving_request_id: Option<u64>,
+    pub sent_content: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
 }
@@ -59,11 +62,26 @@ pub(super) struct SaveAsUi {
 
 #[derive(Clone)]
 pub(super) enum FsDialogKind {
-    Mkdir { parent: String },
-    CreateFile { parent: String },
-    Rename { from: String },
-    Permissions { path: String },
-    Delete { paths: Vec<String>, is_dir: bool },
+    Mkdir {
+        parent: String,
+    },
+    CreateFile {
+        parent: String,
+    },
+    Rename {
+        from: String,
+    },
+    Permissions {
+        path: String,
+    },
+    DeletePreparing {
+        path: String,
+    },
+    Delete {
+        paths: Vec<String>,
+        is_dir: bool,
+        expectations: Vec<SftpPathExpectation>,
+    },
 }
 
 #[derive(Clone)]
@@ -86,6 +104,7 @@ impl FsDialogUi {
             FsDialogKind::CreateFile { .. } => "新建文件",
             FsDialogKind::Rename { .. } => "重命名 / 移动",
             FsDialogKind::Permissions { .. } => "修改权限",
+            FsDialogKind::DeletePreparing { .. } => "准备删除确认",
             FsDialogKind::Delete { .. } => "删除确认",
         }
     }
@@ -241,24 +260,38 @@ impl TermPierApp {
         });
     }
 
-    pub(super) fn real_ops_open_delete(&mut self, host_id: &str, path: &str, is_dir: bool) {
+    pub(super) fn real_ops_open_delete(&mut self, host_id: &str, path: &str, _is_dir: bool) {
         let Some((generation, host_label)) = self.real_ops_workspace(host_id) else {
             return;
         };
-        self.real_ssh.fs_dialog = Some(FsDialogUi {
-            host_id: host_id.to_string(),
-            host_label,
-            generation,
-            kind: FsDialogKind::Delete {
-                paths: vec![path.to_string()],
-                is_dir,
-            },
-            path_input: String::new(),
-            mode_input: String::new(),
-            recursive: false,
-            error: None,
-            pending_request: None,
-        });
+        if !self.real_ops_connected(host_id) {
+            self.set_notice(NoticeKind::Warn, "SSH 当前未连接，无法删除。");
+            return;
+        }
+        let request_id = self.next_ssh_request_id();
+        let action = SftpFsAction::PrepareDelete {
+            path: path.to_string(),
+        };
+        if self.real_ops_send(host_id, generation, request_id, action) {
+            self.real_ssh.fs_dialog = Some(FsDialogUi {
+                host_id: host_id.to_string(),
+                host_label,
+                generation,
+                kind: FsDialogKind::DeletePreparing {
+                    path: path.to_string(),
+                },
+                path_input: String::new(),
+                mode_input: String::new(),
+                recursive: false,
+                error: None,
+                pending_request: Some(request_id),
+            });
+        } else {
+            self.set_notice(
+                NoticeKind::Warn,
+                "无法发送删除确认准备请求：SSH worker 不可用。",
+            );
+        }
     }
 
     pub(super) fn real_ops_open_mkdir(&mut self, host_id: &str) {
@@ -305,6 +338,117 @@ impl TermPierApp {
 
     fn real_ops_refresh(&mut self, host_id: &str) {
         self.real_sftp_refresh(host_id);
+    }
+
+    pub(super) fn real_ops_on_active_host_changed(&mut self, new_host: Option<&str>) {
+        let stale_dialog = self
+            .real_ssh
+            .fs_dialog
+            .as_ref()
+            .is_some_and(|dialog| Some(dialog.host_id.as_str()) != new_host);
+        if stale_dialog {
+            self.real_ssh.fs_dialog = None;
+            self.set_notice(
+                NoticeKind::Warn,
+                "主机已切换：未提交的操作确认已作废，未发送任何请求。".to_string(),
+            );
+        }
+        let stale_save_as = self
+            .real_ssh
+            .edit_save_as
+            .as_ref()
+            .is_some_and(|save_as| Some(save_as.host_id.as_str()) != new_host);
+        if stale_save_as {
+            self.real_ssh.edit_save_as = None;
+        }
+        let stale_conflict = self
+            .real_ssh
+            .edit_conflict
+            .as_ref()
+            .is_some_and(|conflict| Some(conflict.host_id.as_str()) != new_host);
+        if stale_conflict {
+            self.real_ssh.edit_conflict = None;
+        }
+        let stale_loading = self
+            .real_ssh
+            .editor_loading
+            .as_ref()
+            .is_some_and(|loading| Some(loading.host_id.as_str()) != new_host);
+        if stale_loading {
+            self.real_ssh.editor_loading = None;
+        }
+    }
+
+    pub(super) fn real_ops_on_unavailable(&mut self, host_id: &str, reason: &str) {
+        let mut invalidated = false;
+        if self
+            .real_ssh
+            .fs_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.host_id == host_id)
+        {
+            self.real_ssh.fs_dialog = None;
+            invalidated = true;
+        }
+        if self
+            .real_ssh
+            .editor_loading
+            .as_ref()
+            .is_some_and(|loading| loading.host_id == host_id)
+        {
+            self.real_ssh.editor_loading = None;
+            invalidated = true;
+        }
+        if self
+            .real_ssh
+            .edit_conflict
+            .as_ref()
+            .is_some_and(|conflict| conflict.host_id == host_id)
+        {
+            self.real_ssh.edit_conflict = None;
+            invalidated = true;
+        }
+        if self
+            .real_ssh
+            .edit_save_as
+            .as_ref()
+            .is_some_and(|save_as| save_as.host_id == host_id)
+        {
+            self.real_ssh.edit_save_as = None;
+            invalidated = true;
+        }
+        if let Some(editor) = self.real_ssh.editor.as_mut() {
+            if editor.host_id == host_id {
+                if editor.saving {
+                    editor.error = Some(format!(
+                        "连接已断开（{reason}）：保存结果未知，草稿仍保留；请重连后重新加载远端核对"
+                    ));
+                }
+                editor.saving = false;
+                editor.saving_request_id = None;
+                editor.sent_content = None;
+            }
+        }
+        for task in self
+            .real_ssh
+            .deletes
+            .iter_mut()
+            .filter(|task| task.host_id == host_id && task.summary.is_none())
+        {
+            task.summary = Some(SftpDeleteSummary {
+                cancelled: true,
+                message: format!(
+                    "连接已断开（{reason}）；删除任务结果未知，请重连后核对远端，未把取消当作成功"
+                ),
+                ..Default::default()
+            });
+        }
+        if invalidated {
+            self.set_notice(
+                NoticeKind::Warn,
+                format!("连接已断开（{reason}）：未提交的操作确认已作废，草稿保留。"),
+            );
+        }
     }
 
     pub(super) fn real_ops_on_event(&mut self, event: SshEvent) {
@@ -432,6 +576,8 @@ impl TermPierApp {
                         content: document.content,
                         baseline: document.snapshot,
                         saving: false,
+                        saving_request_id: None,
+                        sent_content: None,
                         error: None,
                         notice: Some("已加载远端文本；保存前会复核基线，不静默覆盖。".to_string()),
                     };
@@ -458,10 +604,21 @@ impl TermPierApp {
 
         // 2. A text save request from the editor.
         if self.real_ssh.editor.as_ref().is_some_and(|editor| {
-            editor.saving && editor.host_id == host_id && editor.generation == generation
+            editor.saving
+                && editor.host_id == host_id
+                && editor.generation == generation
+                && editor.saving_request_id == Some(request_id)
         }) {
+            let sent_content = self
+                .real_ssh
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.sent_content.clone())
+                .unwrap_or_default();
             if let Some(editor) = self.real_ssh.editor.as_mut() {
                 editor.saving = false;
+                editor.saving_request_id = None;
+                editor.sent_content = None;
             }
             match outcome {
                 SftpFsOutcome::TextSaved {
@@ -471,12 +628,23 @@ impl TermPierApp {
                     notice,
                 } => {
                     if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        // R04-M: bind the callback to
+                        // the draft version that was sent. If the user kept
+                        // typing during the slow save, keep that newer draft;
+                        // only advance the saved baseline/path.
+                        let newer_draft = editor.content != sent_content;
                         editor.path = document.path.clone();
                         editor.original_content = document.content.clone();
-                        editor.content = document.content;
+                        if !newer_draft {
+                            editor.content = document.content.clone();
+                        }
                         editor.baseline = document.snapshot;
                         editor.error = None;
-                        editor.notice = Some(notice.clone());
+                        editor.notice = Some(if newer_draft {
+                            "已保存发送时的版本；保存期间继续输入的内容仍保留为未保存草稿（远端尚未包含这些新输入）".to_string()
+                        } else {
+                            notice.clone()
+                        });
                     }
                     self.real_ssh.edit_conflict = None;
                     self.real_ssh.edit_save_as = None;
@@ -559,6 +727,24 @@ impl TermPierApp {
                     );
                     self.real_ops_refresh(host_id);
                 }
+                SftpFsOutcome::DeletePrepared { expectation } => {
+                    let mut dialog = dialog;
+                    if matches!(&dialog.kind, FsDialogKind::DeletePreparing { .. }) {
+                        dialog.kind = FsDialogKind::Delete {
+                            paths: vec![expectation.path.clone()],
+                            is_dir: matches!(expectation.kind, SftpEntryKind::Directory),
+                            expectations: vec![expectation],
+                        };
+                        dialog.pending_request = None;
+                        dialog.error = None;
+                        dialog.recursive = false;
+                    } else {
+                        dialog.error =
+                            Some("删除确认准备返回了意外顺序的结果；未执行删除".to_string());
+                        dialog.pending_request = None;
+                    }
+                    self.real_ssh.fs_dialog = Some(dialog);
+                }
                 SftpFsOutcome::Error { message, .. } => {
                     let mut dialog = dialog;
                     dialog.error = Some(message);
@@ -599,6 +785,7 @@ impl TermPierApp {
         if generation != current_generation || saving {
             return false;
         }
+        let sent_content = request.content.clone();
         let request_id = self.next_ssh_request_id();
         if self.real_ops_send(
             &host_id,
@@ -608,6 +795,8 @@ impl TermPierApp {
         ) {
             if let Some(editor) = self.real_ssh.editor.as_mut() {
                 editor.saving = true;
+                editor.saving_request_id = Some(request_id);
+                editor.sent_content = Some(sent_content);
                 editor.error = None;
             }
             true
@@ -641,6 +830,7 @@ impl TermPierApp {
         if generation != current_generation || saving {
             return false;
         }
+        let sent_content = request.content.clone();
         let request_id = self.next_ssh_request_id();
         if self.real_ops_send(
             &host_id,
@@ -650,6 +840,8 @@ impl TermPierApp {
         ) {
             if let Some(editor) = self.real_ssh.editor.as_mut() {
                 editor.saving = true;
+                editor.saving_request_id = Some(request_id);
+                editor.sent_content = Some(sent_content);
                 editor.error = None;
             }
             true
@@ -1083,6 +1275,19 @@ impl TermPierApp {
         }
 
         if let Some(mut dialog) = self.real_ssh.fs_dialog.take() {
+            let host_current = self.active_workspace_host() == Some(dialog.host_id.as_str());
+            let generation_current = self
+                .real_ssh
+                .workspaces
+                .get(&dialog.host_id)
+                .is_some_and(|ws| ws.generation == dialog.generation);
+            if !host_current || !generation_current {
+                self.set_notice(
+                    NoticeKind::Warn,
+                    "主机或连接代际已切换；原操作确认已作废，未发送任何请求。".to_string(),
+                );
+                return;
+            }
             let mut cancel = false;
             let mut confirm = false;
             let title = dialog.title();
@@ -1124,7 +1329,22 @@ impl TermPierApp {
                                     .desired_width(220.0),
                             );
                         }
-                        FsDialogKind::Delete { paths, is_dir } => {
+                        FsDialogKind::DeletePreparing { path } => {
+                            ui.label(
+                                RichText::new(format!("待准备删除快照：{path}"))
+                                    .font(font_mono(11.2)),
+                            );
+                            ui.label(
+                                RichText::new("正在记录对象类型、属性与子树内容指纹；尚未发送删除请求…")
+                                    .font(font_ui(11.0))
+                                    .color(p.text_muted),
+                            );
+                        }
+                        FsDialogKind::Delete {
+                            paths,
+                            is_dir,
+                            expectations: _,
+                        } => {
                             for path in paths {
                                 ui.add(
                                     egui::Label::new(RichText::new(format!("待删除：{path}")).font(font_mono(11.2)))
@@ -1150,17 +1370,22 @@ impl TermPierApp {
                         if ui.add_enabled(!pending, egui::Button::new("取消")).clicked() {
                             cancel = true;
                         }
-                        let confirm_label = match &dialog.kind {
-                            FsDialogKind::Mkdir { .. } => "确认新建目录",
-                            FsDialogKind::CreateFile { .. } => "确认新建文件",
-                            FsDialogKind::Rename { .. } => "确认重命名",
-                            FsDialogKind::Permissions { .. } => "确认修改权限",
-                            FsDialogKind::Delete { .. } => {
-                                if dialog.recursive { "确认递归删除" } else { "确认删除" }
-                            }
+                        let confirm_label: Option<&str> = match &dialog.kind {
+                            FsDialogKind::Mkdir { .. } => Some("确认新建目录"),
+                            FsDialogKind::CreateFile { .. } => Some("确认新建文件"),
+                            FsDialogKind::Rename { .. } => Some("确认重命名"),
+                            FsDialogKind::Permissions { .. } => Some("确认修改权限"),
+                            FsDialogKind::DeletePreparing { .. } => None,
+                            FsDialogKind::Delete { .. } => Some(if dialog.recursive {
+                                "确认递归删除"
+                            } else {
+                                "确认删除"
+                            }),
                         };
-                        if ui.add_enabled(!pending, egui::Button::new(confirm_label)).clicked() {
-                            confirm = true;
+                        if let Some(confirm_label) = confirm_label {
+                            if ui.add_enabled(!pending, egui::Button::new(confirm_label)).clicked() {
+                                confirm = true;
+                            }
                         }
                     });
                 });
@@ -1255,8 +1480,26 @@ impl TermPierApp {
                             }
                         }
                     }
-                    FsDialogKind::Delete { paths, .. } => {
-                        if !self.real_ops_connected(&host_id) {
+                    FsDialogKind::DeletePreparing { .. } => {}
+                    FsDialogKind::Delete {
+                        paths,
+                        expectations,
+                        ..
+                    } => {
+                        let expected = if expectations.len() == 1
+                            && expectations[0].path == paths[0]
+                            && expectations[0].fingerprint.is_some()
+                        {
+                            Some(expectations[0].clone())
+                        } else {
+                            None
+                        };
+                        if expected.is_none() {
+                            dialog.error = Some(
+                                "删除确认快照缺失或与目标不一致，已作废；请关闭后重新打开确认。"
+                                    .to_string(),
+                            );
+                        } else if !self.real_ops_connected(&host_id) {
                             dialog.error = Some("SSH 当前未连接，无法删除。".to_string());
                         } else {
                             let task_id = self.next_ssh_request_id();
@@ -1267,6 +1510,7 @@ impl TermPierApp {
                                     task_id,
                                     paths: paths.clone(),
                                     recursive: dialog.recursive,
+                                    expected,
                                 });
                                 if sent {
                                     self.real_ssh.deletes.push(DeleteTaskUi {

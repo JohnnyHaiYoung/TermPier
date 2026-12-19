@@ -1147,3 +1147,560 @@ fn transfer_keeps_terminal_responsive_and_disconnect_leaves_no_final_target() {
     );
     assert_eq!(std::fs::read(&source).unwrap(), vec![b'D'; 1_000_000]);
 }
+
+#[test]
+fn r04g_temp_collisions_never_overwrite_user_files_and_cleanup_owned_temp() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    fs.lock()
+        .unwrap()
+        .add_file(
+            "/home/dev/out/a.txt.termpier-part-900",
+            b"user-temp-like",
+            0o600,
+        )
+        .add_file("/home/dev/down.txt", b"download-data", 0o644)
+        .add_file(
+            "/home/dev/out/copy.txt.termpier-part-902",
+            b"user-copy-temp",
+            0o600,
+        )
+        .add_file("/home/dev/copy.txt", b"copy-source", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04g", server.port);
+    let local = tempfile::tempdir().unwrap();
+    let up = local.path().join("a.txt");
+    std::fs::write(&up, b"upload-data").unwrap();
+    start_transfer(
+        &h,
+        "r04g",
+        900,
+        SftpTransferKind::Upload {
+            local_path: up.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    let r = collect_finish(&h, 900);
+    assert!(
+        matches!(r, SftpTransferResult::Completed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/out/a.txt.termpier-part-900"),
+            Some(b"user-temp-like".to_vec())
+        );
+        assert_eq!(
+            f.file_data("/home/dev/out/a.txt"),
+            Some(b"upload-data".to_vec())
+        );
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-part-900-")),
+            "our owned temp must be cleaned: {:?}",
+            f.paths()
+        );
+    }
+
+    // Local download temp collision: preserve the unrelated file, choose a new name.
+    let dl_dir = tempfile::tempdir().unwrap();
+    let local_other = dl_dir.path().join(".termpier-part-901-1");
+    std::fs::write(&local_other, b"user-local-temp").unwrap();
+    start_transfer(
+        &h,
+        "r04g",
+        901,
+        SftpTransferKind::Download {
+            remote_path: "/home/dev/down.txt".into(),
+            local_dir: dl_dir.path().display().to_string(),
+        },
+    );
+    let r = collect_finish(&h, 901);
+    assert!(
+        matches!(r, SftpTransferResult::Completed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    assert_eq!(std::fs::read(&local_other).unwrap(), b"user-local-temp");
+    assert_eq!(
+        std::fs::read(dl_dir.path().join("down.txt")).unwrap(),
+        b"download-data"
+    );
+    let local_names: Vec<String> = std::fs::read_dir(dl_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !local_names
+            .iter()
+            .any(|n| n.contains(".termpier-part-901-") && n != ".termpier-part-901-1"),
+        "{local_names:?}"
+    );
+
+    // Remote copy temp collision.
+    start_transfer(
+        &h,
+        "r04g",
+        902,
+        SftpTransferKind::RemoteCopy {
+            sources: vec!["/home/dev/copy.txt".into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    let r = collect_finish(&h, 902);
+    assert!(
+        matches!(r, SftpTransferResult::Completed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/out/copy.txt.termpier-part-902"),
+            Some(b"user-copy-temp".to_vec())
+        );
+        assert_eq!(
+            f.file_data("/home/dev/out/copy.txt"),
+            Some(b"copy-source".to_vec())
+        );
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-part-902-")),
+            "{:?}",
+            f.paths()
+        );
+    }
+
+    // Cancel after a collision: unrelated user file remains, our temp is cleaned.
+    fs.lock().unwrap().add_file(
+        "/home/dev/out/cancel.bin.termpier-part-903",
+        b"reserved-by-user",
+        0o600,
+    );
+    fs.lock().unwrap().write_delay_ms(55);
+    let cancel_src = local.path().join("cancel.bin");
+    std::fs::write(&cancel_src, vec![b'X'; 1_000_000]).unwrap();
+    start_transfer(
+        &h,
+        "r04g",
+        903,
+        SftpTransferKind::Upload {
+            local_path: cancel_src.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    loop {
+        let ev = wait_event(&h.worker, 10, |e| {
+            matches!(
+                e,
+                SshEvent::SftpTransferProgress {
+                    transfer_id: 903,
+                    ..
+                } | SshEvent::SftpTransferFinished {
+                    transfer_id: 903,
+                    ..
+                }
+            )
+        });
+        match ev {
+            SshEvent::SftpTransferProgress { bytes_done, .. } if bytes_done > 0 => break,
+            SshEvent::SftpTransferFinished { .. } => panic!("cancel transfer finished too early"),
+            _ => {}
+        }
+    }
+    assert!(h.worker.send(SshCommand::SftpTransferCancel {
+        host_id: "r04g".into(),
+        generation: 1,
+        transfer_id: 903
+    }));
+    let r = collect_finish(&h, 903);
+    assert!(
+        matches!(r, SftpTransferResult::Cancelled(_)),
+        "{:?}",
+        summary(&r)
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/out/cancel.bin.termpier-part-903"),
+            Some(b"reserved-by-user".to_vec())
+        );
+        assert!(!f.exists("/home/dev/out/cancel.bin"));
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-part-903-")),
+            "our temp cleaned: {:?}",
+            f.paths()
+        );
+    }
+
+    // Failure after a collision: a write error may clean only the temp this task owns.
+    fs.lock().unwrap().write_delay_ms(0);
+    fs.lock().unwrap().add_file(
+        "/home/dev/out/fail.bin.termpier-part-904",
+        b"reserved-fail",
+        0o600,
+    );
+    fs.lock()
+        .unwrap()
+        .fail_writes_under("/home/dev/out/fail.bin.termpier-part-904");
+    let fail_src = local.path().join("fail.bin");
+    std::fs::write(&fail_src, b"will-fail").unwrap();
+    start_transfer(
+        &h,
+        "r04g",
+        904,
+        SftpTransferKind::Upload {
+            local_path: fail_src.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    let r = collect_finish(&h, 904);
+    assert!(
+        matches!(r, SftpTransferResult::Failed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/out/fail.bin.termpier-part-904"),
+            Some(b"reserved-fail".to_vec())
+        );
+        assert!(!f.exists("/home/dev/out/fail.bin"));
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-part-904-")),
+            "our failed temp cleaned: {:?}",
+            f.paths()
+        );
+    }
+}
+
+#[test]
+fn r04h_cut_source_guard_stops_on_new_entry_same_length_revision_or_link_swap() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.add_dir("/home/dev/out");
+        g.add_file("/home/dev/group/first.txt", b"first", 0o644)
+            .fail_rename("/home/dev/group")
+            .write_delay_ms(350);
+        g.add_file("/home/dev/revised.txt", b"old", 0o644)
+            .fail_rename("/home/dev/revised.txt");
+        g.add_file("/home/dev/linkme.txt", b"linkbase", 0o644)
+            .fail_rename("/home/dev/linkme.txt")
+            .add_file("/home/dev/link-target.txt", b"target", 0o644);
+    }
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04h", server.port);
+
+    // Directory gains a new entry while the copy is in progress: no source is deleted.
+    start_transfer(
+        &h,
+        "r04h",
+        910,
+        SftpTransferKind::RemoteCut {
+            sources: vec!["/home/dev/group".into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    let t = Instant::now();
+    while !fs
+        .lock()
+        .unwrap()
+        .paths()
+        .iter()
+        .any(|p| p.contains("group/first.txt.termpier-part-"))
+    {
+        assert!(t.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/group/late.txt", b"new", 0o600);
+    let r = collect_finish(&h, 910);
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/group/late.txt"),
+            Some(b"new".to_vec()),
+            "late source must remain"
+        );
+        assert_eq!(
+            f.file_data("/home/dev/group/first.txt"),
+            Some(b"first".to_vec()),
+            "changed tree preserves all original sources"
+        );
+        assert_eq!(
+            f.file_data("/home/dev/out/group/first.txt"),
+            Some(b"first".to_vec())
+        );
+        assert!(!f.exists("/home/dev/out/group/late.txt"));
+    }
+    assert!(
+        matches!(r, SftpTransferResult::Failed(_)),
+        "{:?}",
+        summary(&r)
+    );
+
+    // Same-length source replacement after it was read: source (new) must remain.
+    start_transfer(
+        &h,
+        "r04h",
+        911,
+        SftpTransferKind::RemoteCut {
+            sources: vec!["/home/dev/revised.txt".into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    let t = Instant::now();
+    while !fs
+        .lock()
+        .unwrap()
+        .paths()
+        .iter()
+        .any(|p| p.contains("revised.txt.termpier-part-"))
+    {
+        assert!(t.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(110));
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/revised.txt", b"new", 0o644);
+    let r = collect_finish(&h, 911);
+    assert_eq!(
+        fs.lock().unwrap().file_data("/home/dev/revised.txt"),
+        Some(b"new".to_vec())
+    );
+    assert!(
+        matches!(r, SftpTransferResult::Failed(_)),
+        "{:?}",
+        summary(&r)
+    );
+
+    // Link swap after planning: verify detects it and never deletes the replacement.
+    start_transfer(
+        &h,
+        "r04h",
+        912,
+        SftpTransferKind::RemoteCut {
+            sources: vec!["/home/dev/linkme.txt".into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    let t = Instant::now();
+    while !fs
+        .lock()
+        .unwrap()
+        .paths()
+        .iter()
+        .any(|p| p.contains("linkme.txt.termpier-part-"))
+    {
+        assert!(t.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    fs.lock()
+        .unwrap()
+        .add_symlink("/home/dev/linkme.txt", "/home/dev/link-target.txt");
+    let r = collect_finish(&h, 912);
+    assert!(
+        matches!(r, SftpTransferResult::Failed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    let f = fs.lock().unwrap();
+    assert!(
+        f.exists("/home/dev/linkme.txt"),
+        "replacement symlink preserved"
+    );
+    assert_eq!(
+        f.file_data("/home/dev/link-target.txt"),
+        Some(b"target".to_vec())
+    );
+}
+
+#[test]
+fn r04g_backup_ownership_and_two_concurrent_instances_do_not_touch_user_files() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    {
+        let mut g = fs.lock().unwrap();
+        g.add_dir("/home/dev/out");
+        g.add_file("/home/dev/out/x.txt", b"old-target", 0o644);
+        g.add_file(
+            "/home/dev/out/x.txt.termpier-old-905",
+            b"user-backup-name",
+            0o600,
+        );
+        g.add_file("/home/dev/downx.txt", b"remote-new", 0o644);
+        g.advertise_posix_rename(false);
+        g.write_delay_ms(15);
+    }
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04g-backup", server.port);
+    let local = tempfile::tempdir().unwrap();
+    let up = local.path().join("x.txt");
+    std::fs::write(&up, b"upload-new").unwrap();
+    let run_with_overwrite = |h: &Harness,
+                              host: &str,
+                              id: u64,
+                              kind: SftpTransferKind|
+     -> SftpTransferResult {
+        start_transfer(h, host, id, kind);
+        let mut asked = false;
+        loop {
+            let ev = wait_event(
+                &h.worker,
+                15,
+                |e| matches!(e, SshEvent::SftpTransferConflict { transfer_id, .. } | SshEvent::SftpTransferFinished { transfer_id, .. } if *transfer_id == id),
+            );
+            match ev {
+                SshEvent::SftpTransferConflict { .. } => {
+                    asked = true;
+                    assert!(h.worker.send(SshCommand::SftpConflictDecision {
+                        transfer_id: id,
+                        resolution: SftpConflictResolution::Overwrite
+                    }));
+                }
+                SshEvent::SftpTransferFinished { .. } => {
+                    assert!(asked, "overwrite test setup must ask the user first");
+                    return finish_info(ev).1;
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    let r = run_with_overwrite(
+        &h,
+        "r04g-backup",
+        905,
+        SftpTransferKind::Upload {
+            local_path: up.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    assert!(
+        matches!(r, SftpTransferResult::Completed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data("/home/dev/out/x.txt"),
+            Some(b"upload-new".to_vec())
+        );
+        assert_eq!(
+            f.file_data("/home/dev/out/x.txt.termpier-old-905"),
+            Some(b"user-backup-name".to_vec()),
+            "user file matching old backup pattern must survive"
+        );
+        assert!(
+            !f.paths()
+                .iter()
+                .any(|p| p.contains(".termpier-old-905-") || p.contains(".termpier-part-905")),
+            "{:?}",
+            f.paths()
+        );
+    }
+
+    // Local replace backup collision: preserve user's backup-like file; only clean our owned backup.
+    let dl_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dl_dir.path().join("downx.txt"), b"local-old").unwrap();
+    let local_backup = dl_dir.path().join(".termpier-old-906-downx.txt");
+    std::fs::write(&local_backup, b"user-local-backup").unwrap();
+    let r = run_with_overwrite(
+        &h,
+        "r04g-backup",
+        906,
+        SftpTransferKind::Download {
+            remote_path: "/home/dev/downx.txt".into(),
+            local_dir: dl_dir.path().display().to_string(),
+        },
+    );
+    assert!(
+        matches!(r, SftpTransferResult::Completed(_)),
+        "{:?}",
+        summary(&r)
+    );
+    assert_eq!(
+        std::fs::read(dl_dir.path().join("downx.txt")).unwrap(),
+        b"remote-new"
+    );
+    assert_eq!(std::fs::read(&local_backup).unwrap(), b"user-local-backup");
+    let names: Vec<String> = std::fs::read_dir(dl_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with(".termpier-old-906-downx.txt-")
+                || n.contains(".termpier-part-906")),
+        "{names:?}"
+    );
+
+    // Two independent app instances (two workers/connections) both use transfer id 1
+    // with the same target filename. Exclusive temp creation must pick distinct names;
+    // one final rename wins and the other fails without touching the winner/user files.
+    fs.lock().unwrap().write_delay_ms(70);
+    let h2 = Harness::new();
+    connect(&h2, "r04g-other-instance", server.port);
+    let dir_a = local.path().join("inst-a");
+    let dir_b = local.path().join("inst-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let fa = dir_a.join("concurrent.txt");
+    let fb = dir_b.join("concurrent.txt");
+    std::fs::write(&fa, b"AAAA").unwrap();
+    std::fs::write(&fb, b"BBBB").unwrap();
+    start_transfer(
+        &h,
+        "r04g-backup",
+        1,
+        SftpTransferKind::Upload {
+            local_path: fa.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    start_transfer(
+        &h2,
+        "r04g-other-instance",
+        1,
+        SftpTransferKind::Upload {
+            local_path: fb.display().to_string(),
+            remote_dir: "/home/dev/out".into(),
+        },
+    );
+    let ra = collect_finish(&h, 1);
+    let rb = collect_finish(&h2, 1);
+    assert!(
+        matches!(ra, SftpTransferResult::Completed(_))
+            || matches!(rb, SftpTransferResult::Completed(_)),
+        "one instance should win: {ra:?} / {rb:?}"
+    );
+    {
+        let f = fs.lock().unwrap();
+        let target = f
+            .file_data("/home/dev/out/concurrent.txt")
+            .expect("winner target exists");
+        assert!(
+            target == b"AAAA" || target == b"BBBB",
+            "target must be exactly one instance's data"
+        );
+        assert_eq!(
+            f.file_data("/home/dev/out/x.txt.termpier-old-905"),
+            Some(b"user-backup-name".to_vec())
+        );
+        assert!(
+            !f.paths()
+                .iter()
+                .any(|p| p.contains("concurrent.txt.termpier-part-")),
+            "both temp names must be gone: {:?}",
+            f.paths()
+        );
+    }
+}

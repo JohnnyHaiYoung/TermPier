@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::model::AuthMethod;
 use termpier::sftp_ops::{
-    SftpDeleteSummary, SftpFsAction, SftpFsOutcome, SftpSaveConflictKind, SftpTextSaveRequest,
-    MAX_EDIT_BYTES,
+    SftpDeleteSummary, SftpFsAction, SftpFsOutcome, SftpPathExpectation, SftpSaveConflictKind,
+    SftpTextSaveRequest, MAX_EDIT_BYTES,
 };
 use termpier::ssh::{SshCommand, SshEvent, SshWorker};
 use zeroize::Zeroizing;
@@ -107,6 +107,7 @@ fn start_delete(h: &Harness, host_id: &str, task_id: u64, paths: Vec<&str>, recu
         task_id,
         paths: paths.into_iter().map(str::to_string).collect(),
         recursive,
+        expected: None,
     }));
 }
 fn wait_delete(h: &Harness, task_id: u64) -> SftpDeleteSummary {
@@ -910,4 +911,480 @@ fn text_editor_save_conflicts_atomic_replace_save_as_and_permissions() {
     );
     assert_eq!(server.snapshot().auth_successes, 1);
     assert_eq!(server.snapshot().sftp_subsystem_requests, 1);
+}
+
+fn wait_outcome(h: &Harness, request_id: u64) -> SftpFsOutcome {
+    let event = wait_pred(
+        &h.worker,
+        10,
+        |event| matches!(event, SshEvent::SftpFsOpFinished { request_id: id, .. } if *id == request_id),
+    );
+    match event {
+        SshEvent::SftpFsOpFinished { outcome, .. } => outcome,
+        _ => unreachable!(),
+    }
+}
+fn save_action(
+    source: &str,
+    target: &str,
+    content: &str,
+    baseline: &termpier::sftp_ops::RemoteTextSnapshot,
+    overwrite: bool,
+    expected: Option<termpier::sftp_ops::RemoteTextSnapshot>,
+) -> SftpFsAction {
+    SftpFsAction::SaveText {
+        request: SftpTextSaveRequest {
+            source_path: source.into(),
+            target_path: target.into(),
+            content: content.into(),
+            baseline: baseline.clone(),
+            overwrite_target: overwrite,
+            expected_target: expected,
+        },
+    }
+}
+fn wait_for_edit_temp(fs: &Arc<Mutex<WriteSftpFs>>) {
+    let started = Instant::now();
+    while !fs
+        .lock()
+        .unwrap()
+        .paths()
+        .iter()
+        .any(|p| p.contains(".termpier-edit-"))
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "editor temp never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[test]
+fn r04i_target_change_during_temp_upload_aborts_both_save_and_confirmed_overwrite() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let src = "/home/dev/source.txt";
+    let dest = "/home/dev/target.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(src, b"base", 0o644)
+        .add_file(dest, b"other", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04i", server.port);
+    let snap_src = match op(
+        &h,
+        "r04i",
+        1100,
+        SftpFsAction::OpenText { path: src.into() },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open src failed: {other:?}"),
+    };
+    let snap_dest = match op(
+        &h,
+        "r04i",
+        1101,
+        SftpFsAction::OpenText { path: dest.into() },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open dest failed: {other:?}"),
+    };
+    fs.lock().unwrap().write_delay_ms(350);
+
+    // Same-path save: another writer changes content + mode while our temp uploads.
+    assert!(h.worker.send(SshCommand::SftpFsOp {
+        host_id: "r04i".into(),
+        generation: 1,
+        request_id: 1102,
+        action: save_action(src, src, "draft", &snap_src, false, None),
+    }));
+    wait_for_edit_temp(&fs);
+    fs.lock().unwrap().add_file(src, b"late", 0o600);
+    let outcome = wait_outcome(&h, 1102);
+    assert!(
+        matches!(outcome, SftpFsOutcome::SaveConflict { .. }),
+        "{outcome:?}"
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(f.file_data(src), Some(b"late".to_vec()));
+        assert_eq!(f.mode(src), Some(0o600));
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-edit-")),
+            "owned temp must be cleaned: {:?}",
+            f.paths()
+        );
+    }
+
+    // Confirmed overwrite of an existing Save As target: target changes during our temp upload.
+    assert!(h.worker.send(SshCommand::SftpFsOp {
+        host_id: "r04i".into(),
+        generation: 1,
+        request_id: 1103,
+        action: save_action(src, dest, "draft", &snap_src, true, Some(snap_dest)),
+    }));
+    wait_for_edit_temp(&fs);
+    fs.lock().unwrap().add_file(dest, b"late", 0o600);
+    let outcome = wait_outcome(&h, 1103);
+    assert!(
+        matches!(outcome, SftpFsOutcome::SaveConflict { .. }),
+        "{outcome:?}"
+    );
+    {
+        let f = fs.lock().unwrap();
+        assert_eq!(f.file_data(dest), Some(b"late".to_vec()));
+        assert_eq!(f.mode(dest), Some(0o600));
+        assert!(
+            !f.paths().iter().any(|p| p.contains(".termpier-edit-")),
+            "owned temp must be cleaned: {:?}",
+            f.paths()
+        );
+    }
+
+    // Unchanged controls still succeed on both paths.
+    fs.lock().unwrap().write_delay_ms(10);
+    let src_ctrl = "/home/dev/control-src.txt";
+    let dst_ctrl = "/home/dev/control-dst.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(src_ctrl, b"base", 0o644)
+        .add_file(dst_ctrl, b"old", 0o644);
+    let ctrl_src = match op(
+        &h,
+        "r04i",
+        1104,
+        SftpFsAction::OpenText {
+            path: src_ctrl.into(),
+        },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open control src failed: {other:?}"),
+    };
+    let ctrl_dst = match op(
+        &h,
+        "r04i",
+        1105,
+        SftpFsAction::OpenText {
+            path: dst_ctrl.into(),
+        },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open control dst failed: {other:?}"),
+    };
+    assert!(matches!(
+        op(
+            &h,
+            "r04i",
+            1106,
+            save_action(src_ctrl, src_ctrl, "saved", &ctrl_src, false, None)
+        ),
+        SftpFsOutcome::TextSaved { .. }
+    ));
+    assert!(matches!(
+        op(
+            &h,
+            "r04i",
+            1107,
+            save_action(
+                src_ctrl,
+                dst_ctrl,
+                "saved-dst",
+                &ctrl_src,
+                true,
+                Some(ctrl_dst)
+            )
+        ),
+        SftpFsOutcome::TextSaved { .. }
+    ));
+    assert_eq!(
+        fs.lock().unwrap().file_data(src_ctrl),
+        Some(b"saved".to_vec())
+    );
+    assert_eq!(
+        fs.lock().unwrap().file_data(dst_ctrl),
+        Some(b"saved-dst".to_vec())
+    );
+}
+
+#[test]
+fn r04l_save_as_confirmation_binds_path_existence_content_permissions_and_version() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let src = "/home/dev/source.txt";
+    let dest = "/home/dev/target.txt";
+    let other = "/home/dev/not-confirmed.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(src, b"base", 0o644)
+        .add_file(dest, b"other", 0o644)
+        .add_file(other, b"other", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04l", server.port);
+    let snap_src = match op(
+        &h,
+        "r04l",
+        1200,
+        SftpFsAction::OpenText { path: src.into() },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open src failed: {other:?}"),
+    };
+    let snap_dest = match op(
+        &h,
+        "r04l",
+        1201,
+        SftpFsAction::OpenText { path: dest.into() },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open dest failed: {other:?}"),
+    };
+    // Confirmed snapshot belongs to dest path; applying it to another same-content path is rejected.
+    let outcome = op(
+        &h,
+        "r04l",
+        1202,
+        save_action(
+            src,
+            other,
+            "draft",
+            &snap_src,
+            true,
+            Some(snap_dest.clone()),
+        ),
+    );
+    assert!(
+        matches!(outcome, SftpFsOutcome::SaveConflict { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fs.lock().unwrap().file_data(other), Some(b"other".to_vec()));
+
+    // Confirmed target disappears: must not be recreated by overwrite=true.
+    assert!(fs.lock().unwrap().remove_node(dest));
+    let outcome = op(
+        &h,
+        "r04l",
+        1203,
+        save_action(src, dest, "draft", &snap_src, true, Some(snap_dest.clone())),
+    );
+    assert!(
+        matches!(
+            outcome,
+            SftpFsOutcome::SaveConflict {
+                kind: SftpSaveConflictKind::TargetMissing,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(!fs.lock().unwrap().exists(dest));
+
+    // Only permissions changed after confirmation: full identity mismatch rejects overwrite.
+    fs.lock().unwrap().add_file(dest, b"other", 0o644);
+    let fresh_dest = match op(
+        &h,
+        "r04l",
+        1204,
+        SftpFsAction::OpenText { path: dest.into() },
+    ) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        other => panic!("open fresh dest failed: {other:?}"),
+    };
+    fs.lock().unwrap().add_file(dest, b"other", 0o600);
+    let outcome = op(
+        &h,
+        "r04l",
+        1205,
+        save_action(src, dest, "draft", &snap_src, true, Some(fresh_dest)),
+    );
+    assert!(
+        matches!(
+            outcome,
+            SftpFsOutcome::SaveConflict {
+                kind: SftpSaveConflictKind::TargetChanged,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(fs.lock().unwrap().file_data(dest), Some(b"other".to_vec()));
+    assert_eq!(fs.lock().unwrap().mode(dest), Some(0o600));
+
+    // Missing expected snapshot for overwrite target is also rejected.
+    let outcome = op(
+        &h,
+        "r04l",
+        1206,
+        save_action(src, dest, "draft", &snap_src, true, None),
+    );
+    assert!(
+        matches!(outcome, SftpFsOutcome::SaveConflict { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fs.lock().unwrap().file_data(dest), Some(b"other".to_vec()));
+    assert_eq!(fs.lock().unwrap().mode(dest), Some(0o600));
+}
+
+#[test]
+fn r04j_delete_confirmation_is_bound_to_type_and_subtree_fingerprint() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let dir = "/home/dev/confirm";
+    fs.lock().unwrap().add_dir(dir);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/confirm/child.txt", b"one", 0o644);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/outside.txt", b"outside", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04j", server.port);
+
+    fn prepare(h: &Harness, host: &str, id: u64, path: &str) -> SftpPathExpectation {
+        match op(
+            h,
+            host,
+            id,
+            SftpFsAction::PrepareDelete { path: path.into() },
+        ) {
+            SftpFsOutcome::DeletePrepared { expectation } => expectation,
+            other => panic!("prepare delete failed: {other:?}"),
+        }
+    }
+    fn delete_expected(
+        h: &Harness,
+        host: &str,
+        id: u64,
+        path: &str,
+        expected: SftpPathExpectation,
+    ) -> SftpDeleteSummary {
+        assert!(h.worker.send(SshCommand::SftpDeleteStart {
+            host_id: host.into(),
+            generation: 1,
+            task_id: id,
+            paths: vec![path.into()],
+            recursive: true,
+            expected: Some(expected),
+        }));
+        wait_delete(h, id)
+    }
+
+    // Directory replaced by a regular file after the confirmation snapshot was prepared.
+    let exp = prepare(&h, "r04j", 1300, dir);
+    assert!(matches!(exp.kind, termpier::ssh::SftpEntryKind::Directory));
+    assert!(exp.fingerprint.is_some());
+    fs.lock().unwrap().remove_node(dir);
+    fs.lock().unwrap().add_file(dir, b"unrelated", 0o600);
+    let summary = delete_expected(&h, "r04j", 1300, dir, exp);
+    assert!(
+        !summary.failures.is_empty() && summary.deleted.is_empty(),
+        "{summary:?}"
+    );
+    assert_eq!(
+        fs.lock().unwrap().file_data(dir),
+        Some(b"unrelated".to_vec())
+    );
+
+    // Restore directory, then replace it by a symlink before confirmation.
+    fs.lock().unwrap().remove_node(dir);
+    fs.lock().unwrap().add_dir(dir);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/confirm/child.txt", b"one", 0o644);
+    let exp = prepare(&h, "r04j", 1301, dir);
+    fs.lock().unwrap().add_symlink(dir, "/home/dev/outside.txt");
+    let summary = delete_expected(&h, "r04j", 1301, dir, exp);
+    assert!(
+        !summary.failures.is_empty() && summary.deleted.is_empty(),
+        "{summary:?}"
+    );
+    assert!(fs.lock().unwrap().exists(dir));
+    assert_eq!(
+        fs.lock().unwrap().file_data("/home/dev/outside.txt"),
+        Some(b"outside".to_vec())
+    );
+
+    // Same path rebuilt as a directory with different contents: fingerprint mismatch rejects.
+    fs.lock().unwrap().remove_node(dir);
+    fs.lock().unwrap().add_dir(dir);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/confirm/child.txt", b"one", 0o644);
+    let exp = prepare(&h, "r04j", 1302, dir);
+    fs.lock().unwrap().remove_node(dir);
+    fs.lock().unwrap().add_dir(dir);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/confirm/child.txt", b"two", 0o644);
+    let summary = delete_expected(&h, "r04j", 1302, dir, exp);
+    assert!(
+        !summary.failures.is_empty() && summary.deleted.is_empty(),
+        "{summary:?}"
+    );
+    assert_eq!(
+        fs.lock().unwrap().file_data("/home/dev/confirm/child.txt"),
+        Some(b"two".to_vec())
+    );
+
+    // Matching expected snapshot still deletes normally.
+    let exp = prepare(&h, "r04j", 1303, dir);
+    let summary = delete_expected(&h, "r04j", 1303, dir, exp);
+    assert!(summary.failures.is_empty(), "{summary:?}");
+    assert!(!fs.lock().unwrap().exists(dir));
+}
+
+#[test]
+fn r04k_delete_rejects_noncanonical_and_dangerous_paths_before_any_change() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/keep.txt", b"keep", 0o644);
+    fs.lock().unwrap().add_dir("/home/dev/sub");
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/sub/child.txt", b"child", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "r04k", server.port);
+    let before = fs.lock().unwrap().paths();
+    let bad_paths = [
+        "/",
+        "/.",
+        "./",
+        ".",
+        "..",
+        "/..",
+        "//",
+        "/home/dev/",
+        "/home/dev//sub",
+        "/home/dev/../dev",
+        "/home/dev/./sub",
+        "home/dev",
+        "~",
+        "/home/dev/sub/.",
+        "/home/dev/sub/../sub",
+        "/home/dev/\0bad",
+    ];
+    for (index, bad) in bad_paths.iter().enumerate() {
+        let task_id = 1400 + index as u64;
+        assert!(h.worker.send(SshCommand::SftpDeleteStart {
+            host_id: "r04k".into(),
+            generation: 1,
+            task_id,
+            paths: vec![bad.to_string()],
+            recursive: true,
+            expected: None,
+        }));
+        let summary = wait_delete(&h, task_id);
+        assert!(
+            !summary.failures.is_empty(),
+            "path {bad:?} must be rejected: {summary:?}"
+        );
+        assert_eq!(
+            fs.lock().unwrap().paths(),
+            before,
+            "path {bad:?} changed synthetic tree"
+        );
+        assert!(fs.lock().unwrap().file_data("/home/dev/keep.txt").is_some());
+    }
 }

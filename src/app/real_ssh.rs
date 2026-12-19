@@ -874,6 +874,7 @@ impl TermPierApp {
             ws.hostname = prompt.display_name.clone();
         }
         self.active_host = Some(prompt.workspace_id.clone());
+        self.real_ops_on_active_host_changed(Some(&prompt.workspace_id));
         self.selected_ssh_host = None;
         self.mode = Mode::Ssh;
         self.real_ssh.focus = None;
@@ -1010,6 +1011,7 @@ impl TermPierApp {
                             let reason = super::real_ssh::status_text(&status);
                             self.real_sftp_on_unavailable(&host_id, reason.clone());
                             self.real_transfer_on_unavailable(&host_id, &reason);
+                            self.real_ops_on_unavailable(&host_id, &reason);
                         }
                     }
                 }
@@ -1087,6 +1089,7 @@ impl TermPierApp {
                 self.real_ssh.focus = Some((host_id.clone(), terminal_id));
                 self.pending_focus_terminal = true;
                 self.active_host = Some(host_id.clone());
+                self.real_ops_on_active_host_changed(Some(&host_id));
                 self.selected_ssh_host = None;
                 self.mode = Mode::Ssh;
             }
@@ -1188,6 +1191,7 @@ impl TermPierApp {
                 self.real_ssh.focus = None;
                 self.real_sftp_on_disconnected(&host_id, &reason);
                 self.real_transfer_on_unavailable(&host_id, &reason);
+                self.real_ops_on_unavailable(&host_id, &reason);
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
             SshEvent::KeyboardInteractivePrompt {

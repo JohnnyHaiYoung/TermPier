@@ -86,6 +86,7 @@ fn delete(
         task_id,
         paths: vec![path.into()],
         recursive,
+        expected: None,
     }));
     let event = wait_pred(
         worker,
