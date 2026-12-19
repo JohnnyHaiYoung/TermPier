@@ -12,8 +12,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 mod sftp;
+mod write_sftp;
 #[allow(unused_imports)]
 pub use sftp::{SftpFixture, SftpScriptPage, SftpTestFs};
+#[allow(unused_imports)]
+pub use write_sftp::WriteSftpFs;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -31,6 +34,7 @@ pub struct ServerConfig {
     pub ki_code2: String,
     pub sftp_supported: bool,
     pub sftp_fs: Arc<SftpTestFs>,
+    pub write_fs: Option<Arc<Mutex<WriteSftpFs>>>,
 }
 
 impl Default for ServerConfig {
@@ -48,6 +52,7 @@ impl Default for ServerConfig {
             ki_code2: String::new(),
             sftp_supported: true,
             sftp_fs: Arc::new(SftpTestFs::default()),
+            write_fs: None,
         }
     }
 }
@@ -274,19 +279,30 @@ impl russh::server::Handler for HandlerImpl {
         if name == "sftp" && self.config.sftp_supported {
             if let Some(channel) = self.channels.remove(&channel_id) {
                 let _ = session.channel_success(channel_id);
-                let handler =
+                let read_handler =
                     sftp::TestSftpHandler::new(self.config.sftp_fs.clone(), self.state.clone());
+                let write_fs = self.config.write_fs.clone();
+                let write_state = self.state.clone();
                 let stream = channel.into_stream();
                 let init_delay_ms = self.config.sftp_fs.init_delay_ms;
                 tokio::spawn(async move {
                     if init_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(init_delay_ms)).await;
                     }
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(60),
-                        russh_sftp::server::run(stream, handler),
-                    )
-                    .await;
+                    if let Some(write_fs) = write_fs {
+                        let handler = write_sftp::TestWriteSftpHandler::new(write_fs, write_state);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            russh_sftp::server::run(stream, handler),
+                        )
+                        .await;
+                    } else {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            russh_sftp::server::run(stream, read_handler),
+                        )
+                        .await;
+                    }
                 });
                 return Ok(());
             }

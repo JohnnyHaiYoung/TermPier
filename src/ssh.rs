@@ -7,6 +7,11 @@
 //! terminal is involved — terminal id and request id.
 
 use crate::model::AuthMethod;
+use crate::sftp_transfer::{execute_transfer, TransferControl};
+pub use crate::sftp_transfer::{
+    SftpConflictResolution, SftpTransferKind, SftpTransferPhase, SftpTransferResult,
+    SftpTransferSummary,
+};
 use crate::store::{KnownHostKey, Profile, Store};
 use russh::client;
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
@@ -14,7 +19,7 @@ use russh::{ChannelMsg, ChannelOpenFailure, Disconnect};
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::protocol::{FileType, SftpHandle, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -167,6 +172,46 @@ pub enum SshEvent {
         kind: SftpErrorKind,
         reason: String,
     },
+    SftpTransferQueued {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        kind_label: String,
+        position: usize,
+    },
+    SftpTransferStarted {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        kind_label: String,
+    },
+    SftpTransferProgress {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        bytes_done: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        eta_secs: Option<u64>,
+        phase: SftpTransferPhase,
+    },
+    SftpTransferConflict {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        name: String,
+        source_path: String,
+        target_path: String,
+        target_is_local: bool,
+        size: Option<u64>,
+    },
+    SftpTransferFinished {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        kind_label: String,
+        result: SftpTransferResult,
+    },
     /// Keyboard-interactive round from the server. Responses are requested via
     /// SshCommand::KeyboardInteractiveRespond and never persisted.
     KeyboardInteractivePrompt {
@@ -220,6 +265,32 @@ pub enum SshCommand {
         generation: u64,
         prompt_id: u64,
         accept: bool,
+    },
+    /// Start an upload/download/remote clipboard task on the existing SFTP
+    /// subsystem. The connection task queues tasks (bounded) and runs at most
+    /// SFTP_MAX_CONCURRENT_TRANSFERS at once.
+    SftpTransferStart {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        kind: SftpTransferKind,
+    },
+    SftpTransferPause {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+        paused: bool,
+    },
+    SftpTransferCancel {
+        host_id: String,
+        generation: u64,
+        transfer_id: u64,
+    },
+    /// Answer a SftpTransferConflict event. Routed by transfer_id directly to
+    /// the waiting task (same transfer may ask for multiple conflicts).
+    SftpConflictDecision {
+        transfer_id: u64,
+        resolution: SftpConflictResolution,
     },
     /// List one remote directory over the existing authenticated Transport's
     /// lazily-opened SFTP subsystem channel. None means the login (home) dir.
@@ -294,6 +365,21 @@ impl SshCommand {
                 generation,
                 ..
             }
+            | SshCommand::SftpTransferStart {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::SftpTransferPause {
+                host_id,
+                generation,
+                ..
+            }
+            | SshCommand::SftpTransferCancel {
+                host_id,
+                generation,
+                ..
+            }
             | SshCommand::OpenTerminal {
                 host_id,
                 generation,
@@ -319,6 +405,7 @@ impl SshCommand {
                 generation,
                 ..
             } => (host_id.as_str(), *generation),
+            SshCommand::SftpConflictDecision { .. } => ("", 0),
         }
     }
 }
@@ -414,6 +501,17 @@ enum ConnCommand {
         request_id: RequestId,
         path: Option<String>,
     },
+    SftpTransferStart {
+        transfer_id: u64,
+        kind: SftpTransferKind,
+    },
+    SftpTransferPause {
+        transfer_id: u64,
+        paused: bool,
+    },
+    SftpTransferCancel {
+        transfer_id: u64,
+    },
     Shutdown,
 }
 
@@ -464,6 +562,9 @@ async fn worker_main(
     let pending_hostkeys: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let prompt_counter = Arc::new(AtomicU64::new(1));
+    let pending_conflicts: Arc<
+        std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<SftpConflictResolution>>>,
+    > = Arc::new(std::sync::Mutex::new(HashMap::new()));
     while let Some(command) = cmd_rx.recv().await {
         match command {
             SshCommand::Connect {
@@ -491,6 +592,7 @@ async fn worker_main(
                 let pending = pending_hostkeys.clone();
                 let prompt_counter = prompt_counter.clone();
                 let db_path = db_path.clone();
+                let pending_conflicts = Arc::clone(&pending_conflicts);
                 tokio::spawn(async move {
                     run_connection(
                         host_id,
@@ -513,6 +615,7 @@ async fn worker_main(
                         prompt_counter,
                         db_path,
                         profile,
+                        pending_conflicts,
                     )
                     .await;
                 });
@@ -525,6 +628,18 @@ async fn worker_main(
             } => {
                 if let Some(tx) = pending_hostkeys.lock().await.remove(&prompt_id) {
                     let _ = tx.send(accept);
+                }
+            }
+            SshCommand::SftpConflictDecision {
+                transfer_id,
+                resolution,
+            } => {
+                if let Some(tx) = pending_conflicts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&transfer_id)
+                {
+                    let _ = tx.send(resolution);
                 }
             }
             other => {
@@ -571,6 +686,20 @@ async fn worker_main(
                             SshCommand::SftpList {
                                 request_id, path, ..
                             } => Some(ConnCommand::SftpList { request_id, path }),
+                            SshCommand::SftpTransferStart {
+                                transfer_id, kind, ..
+                            } => Some(ConnCommand::SftpTransferStart { transfer_id, kind }),
+                            SshCommand::SftpTransferPause {
+                                transfer_id,
+                                paused,
+                                ..
+                            } => Some(ConnCommand::SftpTransferPause {
+                                transfer_id,
+                                paused,
+                            }),
+                            SshCommand::SftpTransferCancel { transfer_id, .. } => {
+                                Some(ConnCommand::SftpTransferCancel { transfer_id })
+                            }
                             SshCommand::Disconnect { .. } => Some(ConnCommand::Shutdown),
                             _ => None,
                         };
@@ -1240,7 +1369,7 @@ fn sftp_channel_open_reason(reason: ChannelOpenFailure) -> String {
     format!("服务器拒绝打开 SFTP 会话通道（{detail}）。原终端未受影响。")
 }
 
-fn map_sftp_client_error(error: &SftpClientError) -> (SftpErrorKind, String) {
+pub(crate) fn map_sftp_client_error(error: &SftpClientError) -> (SftpErrorKind, String) {
     match error {
         SftpClientError::Status(status) => match status.status_code {
             StatusCode::NoSuchFile => (
@@ -1459,7 +1588,7 @@ async fn sftp_read_entries_bounded(
     Ok((entries, truncated))
 }
 
-async fn sftp_list_directory(
+pub(crate) async fn sftp_list_directory(
     session: Arc<RawSftpSession>,
     path: Option<String>,
 ) -> SftpResult<(String, Vec<SftpEntry>, bool)> {
@@ -1498,6 +1627,84 @@ async fn sftp_list_directory(
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok((resolved, entries, truncated))
+}
+
+const SFTP_MAX_CONCURRENT_TRANSFERS: usize = 2;
+const SFTP_MAX_QUEUED_TRANSFERS: usize = 64;
+
+struct TransferJob {
+    transfer_id: u64,
+    kind: SftpTransferKind,
+}
+
+struct ActiveTransfer {
+    control: Arc<TransferControl>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+type ConflictSenders =
+    Arc<std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<SftpConflictResolution>>>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_sftp_transfers(
+    session: &Arc<RawSftpSession>,
+    host_id: &str,
+    generation: u64,
+    pending: &mut VecDeque<TransferJob>,
+    active: &mut HashMap<u64, ActiveTransfer>,
+    transfer_events: &mpsc::Sender<SshEvent>,
+    pending_conflicts: &ConflictSenders,
+) {
+    while active.len() < SFTP_MAX_CONCURRENT_TRANSFERS {
+        let Some(job) = pending.pop_front() else {
+            break;
+        };
+        let (conflict_tx, conflict_rx) = mpsc::unbounded_channel();
+        pending_conflicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job.transfer_id, conflict_tx);
+        let control = Arc::new(TransferControl::new());
+        let kind_label = job.kind.label().to_string();
+        let _ = transfer_events
+            .send(SshEvent::SftpTransferStarted {
+                host_id: host_id.to_string(),
+                generation,
+                transfer_id: job.transfer_id,
+                kind_label,
+            })
+            .await;
+        let events = transfer_events.clone();
+        let task_session = Arc::clone(session);
+        let host = host_id.to_string();
+        let task_control = Arc::clone(&control);
+        let conflict_cleanup = Arc::clone(pending_conflicts);
+        let transfer_id = job.transfer_id;
+        let task = tokio::spawn(async move {
+            execute_transfer(
+                task_session,
+                events,
+                conflict_rx,
+                task_control,
+                host,
+                generation,
+                transfer_id,
+                job.kind,
+            )
+            .await;
+            conflict_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&transfer_id);
+        });
+        active.insert(
+            transfer_id,
+            ActiveTransfer {
+                control: Arc::clone(&control),
+                task,
+            },
+        );
+    }
 }
 
 struct PendingSftpRequest {
@@ -1565,6 +1772,9 @@ async fn run_connection(
     prompt_counter: Arc<AtomicU64>,
     db_path: PathBuf,
     profile: Profile,
+    pending_conflicts: Arc<
+        std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<SftpConflictResolution>>>,
+    >,
 ) {
     let send_status = |status: SshStatus| {
         let _ = event_tx.send(SshEvent::Status {
@@ -1727,6 +1937,9 @@ async fn run_connection(
     let mut sftp_state: Option<SftpConnectionState> = None;
     let mut pending_sftp: Vec<PendingSftpRequest> = Vec::new();
     let mut sftp_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut pending_transfers: VecDeque<TransferJob> = VecDeque::new();
+    let mut active_transfers: HashMap<u64, ActiveTransfer> = HashMap::new();
+    let (transfer_event_tx, mut transfer_event_rx) = mpsc::channel::<SshEvent>(64);
 
     match open_terminal(
         handle.as_ref(),
@@ -1846,6 +2059,83 @@ async fn run_connection(
                             }
                         }
                     }
+                    Some(ConnCommand::SftpTransferStart { transfer_id, kind }) => {
+                        if pending_transfers.len() + active_transfers.len() >= SFTP_MAX_QUEUED_TRANSFERS {
+                            let summary = SftpTransferSummary {
+                                message: format!("传输队列已满（最多 {SFTP_MAX_QUEUED_TRANSFERS} 个等待/进行中任务），本次请求未入队"),
+                                failures: vec![format!("传输队列已满：transfer_id={transfer_id}")],
+                                ..Default::default()
+                            };
+                            let _ = event_tx.send(SshEvent::SftpTransferFinished {
+                                host_id: host_id.clone(),
+                                generation,
+                                transfer_id,
+                                kind_label: kind.label().to_string(),
+                                result: SftpTransferResult::Failed(summary),
+                            });
+                            continue;
+                        }
+                        let kind_label = kind.label().to_string();
+                        let position = pending_transfers.len() + active_transfers.len() + 1;
+                        pending_transfers.push_back(TransferJob { transfer_id, kind });
+                        let _ = event_tx.send(SshEvent::SftpTransferQueued {
+                            host_id: host_id.clone(),
+                            generation,
+                            transfer_id,
+                            kind_label,
+                            position,
+                        });
+                        if sftp_state.is_none() {
+                            sftp_state = Some(SftpConnectionState::Initializing);
+                            let init_handle = Arc::clone(&handle);
+                            let init_tx = internal_tx.clone();
+                            let init_task = tokio::spawn(async move {
+                                let result = open_sftp_session(&init_handle).await;
+                                let _ = init_tx.send(ConnEvent::SftpReady { result }).await;
+                            });
+                            sftp_tasks.push(init_task);
+                        }
+                        if let Some(SftpConnectionState::Ready(session)) = &sftp_state {
+                            let session = Arc::clone(session);
+                            pump_sftp_transfers(
+                                &session,
+                                &host_id,
+                                generation,
+                                &mut pending_transfers,
+                                &mut active_transfers,
+                                &transfer_event_tx,
+                                &pending_conflicts,
+                            )
+                            .await;
+                        }
+                    }
+                    Some(ConnCommand::SftpTransferPause { transfer_id, paused }) => {
+                        if let Some(active) = active_transfers.get(&transfer_id) {
+                            active.control.set_paused(paused);
+                        }
+                    }
+                    Some(ConnCommand::SftpTransferCancel { transfer_id }) => {
+                        if let Some(active) = active_transfers.get(&transfer_id) {
+                            active.control.cancel();
+                        } else if let Some(index) = pending_transfers
+                            .iter()
+                            .position(|job| job.transfer_id == transfer_id)
+                        {
+                            if let Some(job) = pending_transfers.remove(index) {
+                                let summary = SftpTransferSummary {
+                                    message: format!("{}已取消（排队中，未开始）", job.kind.label()),
+                                    ..Default::default()
+                                };
+                                let _ = event_tx.send(SshEvent::SftpTransferFinished {
+                                    host_id: host_id.clone(),
+                                    generation,
+                                    transfer_id,
+                                    kind_label: job.kind.label().to_string(),
+                                    result: SftpTransferResult::Cancelled(summary),
+                                });
+                            }
+                        }
+                    }
                     Some(ConnCommand::KeyboardInteractiveRespond { .. }) => {}
                     Some(ConnCommand::Shutdown) | None => {
                         intentional_close = true;
@@ -1854,6 +2144,37 @@ async fn run_connection(
                             .await;
                         send_status(SshStatus::Closed);
                         break;
+                    }
+                }
+            }
+            transfer_event = transfer_event_rx.recv() => {
+                if let Some(event) = transfer_event {
+                    let finished_id = match &event {
+                        SshEvent::SftpTransferFinished { transfer_id, .. } => Some(*transfer_id),
+                        _ => None,
+                    };
+                    let _ = event_tx.send(event);
+                    if let Some(id) = finished_id {
+                        if let Some(active) = active_transfers.remove(&id) {
+                            active.task.abort();
+                        }
+                        pending_conflicts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id);
+                        if let Some(SftpConnectionState::Ready(session)) = &sftp_state {
+                            let session = Arc::clone(session);
+                            pump_sftp_transfers(
+                                &session,
+                                &host_id,
+                                generation,
+                                &mut pending_transfers,
+                                &mut active_transfers,
+                                &transfer_event_tx,
+                                &pending_conflicts,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1917,6 +2238,16 @@ async fn run_connection(
                                         &mut sftp_tasks,
                                     );
                                 }
+                                pump_sftp_transfers(
+                                    &session,
+                                    &host_id,
+                                    generation,
+                                    &mut pending_transfers,
+                                    &mut active_transfers,
+                                    &transfer_event_tx,
+                                    &pending_conflicts,
+                                )
+                                .await;
                             }
                             Err((kind, reason)) => {
                                 // Explicit later retry may initialize again; this
@@ -1929,6 +2260,19 @@ async fn run_connection(
                                         request_id: pending.request_id,
                                         kind,
                                         reason: reason.clone(),
+                                    });
+                                }
+                                for job in pending_transfers.drain(..) {
+                                    let _ = event_tx.send(SshEvent::SftpTransferFinished {
+                                        host_id: host_id.clone(),
+                                        generation,
+                                        transfer_id: job.transfer_id,
+                                        kind_label: job.kind.label().to_string(),
+                                        result: SftpTransferResult::Failed(SftpTransferSummary {
+                                            message: format!("SFTP 初始化失败：{reason}"),
+                                            failures: vec![reason.clone()],
+                                            ..Default::default()
+                                        }),
                                     });
                                 }
                                 if terminals.is_empty() {
@@ -1995,6 +2339,22 @@ async fn run_connection(
     for task in sftp_tasks.drain(..) {
         task.abort();
     }
+    for (transfer_id, active) in active_transfers.drain() {
+        active.control.cancel();
+        active.task.abort();
+        pending_conflicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&transfer_id);
+    }
+    for job in pending_transfers.drain(..) {
+        pending_conflicts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.transfer_id);
+    }
+    drop(transfer_event_tx);
+    drop(transfer_event_rx);
     drop(sftp_state);
     pending_sftp.clear();
     if !intentional_close {

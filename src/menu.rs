@@ -195,6 +195,24 @@ pub enum MenuAction {
     RealRefreshFiles {
         host_id: String,
     },
+    RealDownload {
+        host_id: String,
+        remote_path: String,
+    },
+    RealUploadHere {
+        host_id: String,
+    },
+    RealCopy {
+        host_id: String,
+        paths: Vec<String>,
+    },
+    RealCut {
+        host_id: String,
+        paths: Vec<String>,
+    },
+    RealPaste {
+        host_id: String,
+    },
     RefreshFiles {
         host_id: String,
     },
@@ -275,6 +293,7 @@ pub struct MenuContext<'a> {
     pub runtime: &'a Runtime,
     pub settings: &'a Settings,
     pub platform: Platform,
+    pub has_remote_clipboard: bool,
 }
 
 fn demo_path_exists(host_id: &str, path: &str) -> bool {
@@ -578,6 +597,33 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::item(
+                            "下载…（04b 接入）",
+                            MenuAction::RealDownload {
+                                host_id: host_id.clone(),
+                                remote_path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "上传 / 覆盖…（04b 接入）",
+                            MenuAction::RealUploadHere {
+                                host_id: host_id.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "复制（远端）",
+                            MenuAction::RealCopy {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
+                        ),
+                        MenuEntry::item(
+                            "剪切（远端）",
+                            MenuAction::RealCut {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
+                        ),
+                        MenuEntry::item(
                             "复制路径",
                             MenuAction::RealCopyPath {
                                 host_id: host_id.clone(),
@@ -590,7 +636,23 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     sections.push(vec![
                         MenuEntry::disabled(
                             "打开符号链接（04a 不跟随）",
-                            "符号链接在本项只显示，不跟随、不读取链接目标；也不会执行任何写操作",
+                            "04a 只读：符号链接在本项只显示，不跟随、不读取链接目标；也不会执行任何写操作",
+                        ),
+                        MenuEntry::disabled(
+                            "下载…（04b 接入）",
+                            "符号链接不跟随：请直接打开目标文件下载，不读取链接目标",
+                        ),
+                        MenuEntry::disabled(
+                            "上传 / 覆盖…（04b 接入）",
+                            "符号链接不跟随：不能用上传覆盖链接目标",
+                        ),
+                        MenuEntry::disabled(
+                            "复制（远端）",
+                            "符号链接不跟随：不能复制或解引用链接目标",
+                        ),
+                        MenuEntry::disabled(
+                            "剪切（远端）",
+                            "符号链接不跟随：不能剪切或解引用链接目标",
                         ),
                         MenuEntry::item(
                             "复制路径",
@@ -603,6 +665,33 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 }
                 _ => {
                     sections.push(vec![
+                        MenuEntry::item(
+                            "下载…（04b 接入）",
+                            MenuAction::RealDownload {
+                                host_id: host_id.clone(),
+                                remote_path: path.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "上传 / 覆盖…（04b 接入）",
+                            MenuAction::RealUploadHere {
+                                host_id: host_id.clone(),
+                            },
+                        ),
+                        MenuEntry::item(
+                            "复制（远端）",
+                            MenuAction::RealCopy {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
+                        ),
+                        MenuEntry::item(
+                            "剪切（远端）",
+                            MenuAction::RealCut {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
+                        ),
                         MenuEntry::item(
                             "复制路径",
                             MenuAction::RealCopyPath {
@@ -619,20 +708,12 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             }
             sections.push(vec![
                 MenuEntry::disabled(
-                    "下载…（04b 接入）",
-                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
-                ),
-                MenuEntry::disabled(
-                    "上传 / 覆盖…（04b 接入）",
-                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
-                ),
-                MenuEntry::disabled(
                     "重命名 / 移动…（04c 接入）",
-                    "04a 只读：不执行任何写操作；重命名、移动将在 04c 接入",
+                    "独立重命名 UI 留 04c；文件移动请用「剪切（远端）」再「粘贴到此处」",
                 ),
                 MenuEntry::disabled(
                     "权限 / 删除…（04c 接入）",
-                    "04a 只读：不执行任何写操作；改权限、删除将在 04c 接入",
+                    "04b 不做改权限或独立删除；剪切跨卷回退只删除已校验完整的源文件",
                 ),
             ]);
         }
@@ -654,21 +735,40 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 ),
             ]);
             sections.push(vec![
+                MenuEntry::item(
+                    "上传文件…（04b 接入）",
+                    MenuAction::RealUploadHere {
+                        host_id: host_id.clone(),
+                    },
+                ),
+                MenuEntry::item(
+                    "上传目录…（04b 接入）",
+                    MenuAction::RealUploadHere {
+                        host_id: host_id.clone(),
+                    },
+                ),
+                if ctx.has_remote_clipboard {
+                    MenuEntry::item(
+                        "粘贴到此处",
+                        MenuAction::RealPaste {
+                            host_id: host_id.clone(),
+                        },
+                    )
+                } else {
+                    MenuEntry::disabled(
+                        "粘贴到此处",
+                        "远端剪贴板为空：先在文件菜单中复制或剪切条目",
+                    )
+                },
+            ]);
+            sections.push(vec![
                 MenuEntry::disabled(
                     "新建目录…（04b 接入）",
-                    "04a 只读目录浏览；新建目录、上传与传输队列将在 04b 接入",
+                    "目录会随上传目录自动创建；独立新建目录留后续批次",
                 ),
                 MenuEntry::disabled(
                     "新建文件…（04b 接入）",
-                    "04a 只读目录浏览；写入文件将在 04b/04c 接入",
-                ),
-                MenuEntry::disabled(
-                    "上传文件…（04b 接入）",
-                    "04a 只读目录浏览；上传、下载与传输队列将在 04b 接入",
-                ),
-                MenuEntry::disabled(
-                    "粘贴（04c 接入）",
-                    "04a 只读：不提供文件剪贴板、重命名、移动或删除",
+                    "请用上传文件创建新文件；编辑/另存留 04c",
                 ),
             ]);
         }
@@ -857,6 +957,7 @@ mod tests {
             runtime,
             settings,
             platform: Platform::WindowsLinux,
+            has_remote_clipboard: false,
         }
     }
 

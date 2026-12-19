@@ -603,6 +603,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
         runtime: &runtime,
         settings: &settings,
         platform: Platform::WindowsLinux,
+        has_remote_clipboard: false,
     };
     let config_before = config.clone();
     let ws_before = runtime.workspace(DEMO_HOST_A_ID).unwrap().clone();

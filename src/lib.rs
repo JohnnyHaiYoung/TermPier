@@ -13,6 +13,7 @@ pub mod host_tools;
 pub mod layout;
 pub mod menu;
 pub mod model;
+pub mod sftp_transfer;
 pub mod shortcuts;
 pub mod ssh;
 pub mod store;

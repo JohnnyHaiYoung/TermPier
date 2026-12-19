@@ -3,6 +3,9 @@
 //! projection state: parsers, statuses, open intents and small login prompts.
 
 use super::real_sftp::SftpUiState;
+use super::real_transfer::{
+    RemoteClipboardUi, TransferConflictUi, TransferDialogUi, TransferTaskUi,
+};
 use super::widgets::{chip, ink_on_accent};
 use super::*;
 use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
@@ -143,6 +146,10 @@ pub(super) struct RealSshUi {
     pub import_dialog: Option<ImportUi>,
     pub export_dialog: Option<ExportUi>,
     pub sftp: HashMap<String, SftpUiState>,
+    pub remote_clipboard: Option<RemoteClipboardUi>,
+    pub transfer_dialog: Option<TransferDialogUi>,
+    pub transfer_conflicts: Vec<TransferConflictUi>,
+    pub transfers: Vec<TransferTaskUi>,
 }
 
 impl Default for RealSshUi {
@@ -167,6 +174,10 @@ impl Default for RealSshUi {
             import_dialog: None,
             export_dialog: None,
             sftp: HashMap::new(),
+            remote_clipboard: None,
+            transfer_dialog: None,
+            transfer_conflicts: Vec::new(),
+            transfers: Vec::new(),
         }
     }
 }
@@ -182,6 +193,8 @@ impl RealSshUi {
             || self.tag_editor.is_some()
             || self.import_dialog.is_some()
             || self.export_dialog.is_some()
+            || self.transfer_dialog.is_some()
+            || !self.transfer_conflicts.is_empty()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -974,10 +987,9 @@ impl TermPierApp {
                 ) {
                     if let Some(ws) = self.real_ssh.workspaces.get(&host_id) {
                         if ws.generation == generation {
-                            self.real_sftp_on_unavailable(
-                                &host_id,
-                                super::real_ssh::status_text(&status),
-                            );
+                            let reason = super::real_ssh::status_text(&status);
+                            self.real_sftp_on_unavailable(&host_id, reason.clone());
+                            self.real_transfer_on_unavailable(&host_id, &reason);
                         }
                     }
                 }
@@ -1155,6 +1167,7 @@ impl TermPierApp {
                 }
                 self.real_ssh.focus = None;
                 self.real_sftp_on_disconnected(&host_id, &reason);
+                self.real_transfer_on_unavailable(&host_id, &reason);
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
             SshEvent::KeyboardInteractivePrompt {
@@ -1260,6 +1273,13 @@ impl TermPierApp {
                 reason,
             } => {
                 self.real_sftp_apply_error(&host_id, generation, request_id, kind, reason);
+            }
+            event @ (SshEvent::SftpTransferQueued { .. }
+            | SshEvent::SftpTransferStarted { .. }
+            | SshEvent::SftpTransferProgress { .. }
+            | SshEvent::SftpTransferConflict { .. }
+            | SshEvent::SftpTransferFinished { .. }) => {
+                self.real_transfer_on_event(event);
             }
         }
     }
@@ -1469,6 +1489,17 @@ impl TermPierApp {
             || self.real_ssh.import_dialog.take().is_some()
             || self.real_ssh.export_dialog.take().is_some()
         {
+            return true;
+        }
+        if self.real_ssh.transfer_dialog.take().is_some() {
+            return true;
+        }
+        if let Some(conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
+            self.real_ssh.transfer_conflicts.remove(0);
+            self.real_transfer_decide(
+                conflict.transfer_id,
+                crate::sftp_transfer::SftpConflictResolution::Skip,
+            );
             return true;
         }
         false
@@ -2203,6 +2234,7 @@ impl TermPierApp {
                 self.real_ssh.export_dialog = Some(dialog);
             }
         }
+        self.show_real_transfer_modals(ctx, p);
     }
 
     // ------------------------------------------------------- real SSH panels

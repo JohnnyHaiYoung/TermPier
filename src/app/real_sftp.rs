@@ -538,6 +538,7 @@ impl TermPierApp {
                     }
                 });
                 ui.add_space(4.0);
+                self.show_real_transfer_tasks(ui, p, host_id);
                 if connected && !browsing && state.error.is_none() {
                     egui::Frame::new()
                         .fill(p.surface)

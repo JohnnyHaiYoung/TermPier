@@ -9,6 +9,7 @@ mod overlays;
 mod r2_tests;
 mod real_sftp;
 mod real_ssh;
+mod real_transfer;
 #[cfg(debug_assertions)]
 mod selftest;
 mod settings_ui;
@@ -363,6 +364,7 @@ impl TermPierApp {
             runtime: &self.runtime,
             settings: &self.settings,
             platform: self.platform,
+            has_remote_clipboard: self.real_ssh.remote_clipboard.is_some(),
         }
     }
 
@@ -1016,6 +1018,30 @@ impl TermPierApp {
             }
             MenuAction::RealRefreshFiles { host_id } => {
                 self.real_sftp_refresh(&host_id);
+            }
+            MenuAction::RealDownload {
+                host_id,
+                remote_path,
+            } => {
+                self.real_transfer_open_download(&host_id, &remote_path);
+            }
+            MenuAction::RealUploadHere { host_id } => {
+                let dir = self
+                    .real_ssh
+                    .sftp
+                    .get(&host_id)
+                    .and_then(|state| state.current_path.clone())
+                    .unwrap_or_default();
+                self.real_transfer_open_upload(&host_id, &dir);
+            }
+            MenuAction::RealCopy { host_id, paths } => {
+                self.real_transfer_open_clipboard(&host_id, paths, false);
+            }
+            MenuAction::RealCut { host_id, paths } => {
+                self.real_transfer_open_clipboard(&host_id, paths, true);
+            }
+            MenuAction::RealPaste { host_id } => {
+                self.real_transfer_open_paste(&host_id);
             }
         }
     }
