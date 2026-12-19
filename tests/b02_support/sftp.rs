@@ -90,6 +90,16 @@ impl SftpFixture {
     }
 }
 
+/// One scripted READDIR page for R04-F pagination regressions.
+#[derive(Clone, Debug)]
+pub enum SftpScriptPage {
+    /// A NAME response containing these entries (may contain only . and ..).
+    Entries(Vec<SftpFixture>),
+    PermissionDenied,
+    NoSuchFile,
+    Failure,
+}
+
 #[derive(Clone, Debug)]
 pub struct SftpTestFs {
     pub home: String,
@@ -97,6 +107,7 @@ pub struct SftpTestFs {
     denied: HashSet<String>,
     delays: Arc<Mutex<HashMap<String, Duration>>>,
     paged: BTreeMap<String, u32>,
+    scripted: BTreeMap<String, Vec<SftpScriptPage>>,
     pub init_delay_ms: u64,
 }
 
@@ -108,6 +119,7 @@ impl Default for SftpTestFs {
             denied: HashSet::new(),
             delays: Arc::new(Mutex::new(HashMap::new())),
             paged: BTreeMap::new(),
+            scripted: BTreeMap::new(),
             init_delay_ms: 0,
         };
         fs.dir(
@@ -140,6 +152,7 @@ impl SftpTestFs {
             denied: HashSet::new(),
             delays: Arc::new(Mutex::new(HashMap::new())),
             paged: BTreeMap::new(),
+            scripted: BTreeMap::new(),
             init_delay_ms: 0,
         }
     }
@@ -158,6 +171,14 @@ impl SftpTestFs {
         let path = normalize(path);
         self.dirs.entry(path.clone()).or_default();
         self.paged.insert(path, total);
+        self
+    }
+    /// Scripted READDIR pages: lets tests place only-dot pages, arbitrary
+    /// names, errors and lookahead pages at exact wire boundaries.
+    pub fn scripted_dir(&mut self, path: &str, pages: Vec<SftpScriptPage>) -> &mut Self {
+        let path = normalize(path);
+        self.dirs.entry(path.clone()).or_default();
+        self.scripted.insert(path, pages);
         self
     }
     /// Artificial delay between subsystem acceptance and SFTP INIT handling.
@@ -270,6 +291,7 @@ pub(super) struct TestSftpHandler {
     open: HashMap<Vec<u8>, String>,
     finished: HashSet<Vec<u8>>,
     paged_pages: HashMap<Vec<u8>, usize>,
+    scripted_pages: HashMap<Vec<u8>, usize>,
     next_handle: u64,
 }
 
@@ -281,6 +303,7 @@ impl TestSftpHandler {
             open: HashMap::new(),
             finished: HashSet::new(),
             paged_pages: HashMap::new(),
+            scripted_pages: HashMap::new(),
             next_handle: 1,
         }
     }
@@ -339,6 +362,30 @@ impl russh_sftp::server::Handler for TestSftpHandler {
         let Some(path) = self.open.get(&key).cloned() else {
             return Err(StatusCode::Failure);
         };
+        if let Some(pages) = self.fs.scripted.get(&path).cloned() {
+            let page = *self.scripted_pages.get(&key).unwrap_or(&0);
+            if page >= pages.len() {
+                return Err(StatusCode::Eof);
+            }
+            self.scripted_pages.insert(key, page + 1);
+            return match &pages[page] {
+                SftpScriptPage::Entries(rows) => {
+                    let files = rows
+                        .iter()
+                        .map(|row| File {
+                            filename: SftpString::from(row.name.clone()),
+                            longname: String::new(),
+                            attrs: row.attrs(),
+                        })
+                        .collect::<Vec<_>>();
+                    self.state.lock().unwrap().sftp_readdirs += 1;
+                    Ok(Name { id, files })
+                }
+                SftpScriptPage::PermissionDenied => Err(StatusCode::PermissionDenied),
+                SftpScriptPage::NoSuchFile => Err(StatusCode::NoSuchFile),
+                SftpScriptPage::Failure => Err(StatusCode::Failure),
+            };
+        }
         if let Some(total) = self.fs.paged.get(&path).copied() {
             let page = *self.paged_pages.get(&key).unwrap_or(&0);
             let start = page.saturating_mul(128);
@@ -390,6 +437,7 @@ impl russh_sftp::server::Handler for TestSftpHandler {
         self.open.remove(&key);
         self.finished.remove(&key);
         self.paged_pages.remove(&key);
+        self.scripted_pages.remove(&key);
         self.state.lock().unwrap().sftp_closes += 1;
         Ok(Status {
             id,

@@ -1,6 +1,6 @@
 mod b02_support;
 
-use b02_support::{ServerConfig, SftpFixture, SftpTestFs, TestSshServer};
+use b02_support::{ServerConfig, SftpFixture, SftpScriptPage, SftpTestFs, TestSshServer};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::model::AuthMethod;
@@ -1019,4 +1019,268 @@ fn sftp_readdir_timeout_is_reported_and_handle_is_closed_before_next_list() {
     assert_eq!(snap.auth_successes, 1);
     assert_eq!(snap.shell_requests, 1);
     assert_eq!(snap.sftp_subsystem_requests, 1);
+}
+
+fn dots_only() -> Vec<SftpFixture> {
+    vec![SftpFixture::dir(".", 0o755), SftpFixture::dir("..", 0o755)]
+}
+
+#[test]
+fn sftp_dot_only_pages_are_not_eof_and_later_files_or_errors_are_seen() {
+    let mut fs = SftpTestFs::default();
+    let file = |name: &str| SftpFixture::file(name, 7, 0o644);
+    fs.scripted_dir(
+        "/home/dev/qa-split",
+        vec![
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::Entries(vec![file("报告 01.txt")]),
+        ],
+    );
+    fs.scripted_dir(
+        "/home/dev/qa-middle",
+        vec![
+            SftpScriptPage::Entries(vec![file("first.txt")]),
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::Entries(vec![file("last.txt")]),
+        ],
+    );
+    fs.scripted_dir(
+        "/home/dev/qa-empty",
+        vec![SftpScriptPage::Entries(dots_only())],
+    );
+    fs.scripted_dir(
+        "/home/dev/qa-end",
+        vec![
+            SftpScriptPage::Entries(vec![file("first.txt")]),
+            SftpScriptPage::Entries(dots_only()),
+        ],
+    );
+    fs.scripted_dir(
+        "/home/dev/qa-denied",
+        vec![
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::PermissionDenied,
+        ],
+    );
+    fs.scripted_dir(
+        "/home/dev/qa-multi-dots",
+        vec![
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::Entries(dots_only()),
+            SftpScriptPage::Entries(vec![file("after.txt")]),
+        ],
+    );
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-dot-pages");
+
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-pages", 1, 1001, Some("/home/dev/qa-split"));
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1001);
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["报告 01.txt"]
+    );
+    assert!(!truncated);
+    let after = server.snapshot();
+    assert_eq!(
+        after.sftp_readdirs - before.sftp_readdirs,
+        2,
+        "dot-only page then file page"
+    );
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-pages", 1, 1002, Some("/home/dev/qa-middle"));
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1002);
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["first.txt", "last.txt"]
+    );
+    assert!(!truncated);
+    let after = server.snapshot();
+    assert_eq!(after.sftp_readdirs - before.sftp_readdirs, 3);
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-pages", 1, 1003, Some("/home/dev/qa-empty"));
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1003);
+    assert!(entries.is_empty());
+    assert!(
+        !truncated,
+        "a dot-only page followed by EOF is a genuine empty directory"
+    );
+    let after = server.snapshot();
+    assert_eq!(after.sftp_readdirs - before.sftp_readdirs, 1);
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-pages", 1, 1004, Some("/home/dev/qa-end"));
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1004);
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["first.txt"]
+    );
+    assert!(
+        !truncated,
+        "trailing dot-only page before EOF must still complete successfully"
+    );
+    let after = server.snapshot();
+    assert_eq!(after.sftp_readdirs - before.sftp_readdirs, 2);
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+
+    let before = server.snapshot();
+    sftp_list(
+        &h,
+        "sftp-dot-pages",
+        1,
+        1005,
+        Some("/home/dev/qa-multi-dots"),
+    );
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1005);
+    assert_eq!(
+        entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["after.txt"]
+    );
+    assert!(!truncated);
+    let after = server.snapshot();
+    assert_eq!(
+        after.sftp_readdirs - before.sftp_readdirs,
+        4,
+        "several consecutive dot-only pages are not EOF"
+    );
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-pages", 1, 1006, Some("/home/dev/qa-denied"));
+    let (kind, reason) = wait_sftp_error(&h.worker, "sftp-dot-pages", 1, 1006);
+    assert_eq!(kind, SftpErrorKind::PermissionDenied, "{reason}");
+    assert!(reason.contains("权限被拒绝"), "{reason}");
+    let after = server.snapshot();
+    assert_eq!(
+        after.sftp_readdirs - before.sftp_readdirs,
+        1,
+        "reads continue past dots and surface the later error"
+    );
+    assert_eq!(
+        after.sftp_closes - before.sftp_closes,
+        1,
+        "handle closed after later pagination error"
+    );
+
+    // The healthy SFTP session remains reusable after the pagination error.
+    sftp_list(&h, "sftp-dot-pages", 1, 1007, None);
+    let (path, home_entries, _) = wait_sftp_dir(&h.worker, "sftp-dot-pages", 1, 1007);
+    assert_eq!(path, "/home/dev");
+    assert!(home_entries.iter().any(|entry| entry.name == "readme.txt"));
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 1);
+    assert_eq!(snap.shell_requests, 1);
+    assert_eq!(snap.sftp_subsystem_requests, 1);
+}
+
+#[test]
+fn sftp_limit_lookahead_skips_dot_only_pages_and_marks_truncated_on_later_file() {
+    let mut fs = SftpTestFs::default();
+    let mut pages = Vec::new();
+    for page in 0..32u32 {
+        pages.push(SftpScriptPage::Entries(
+            (page * 128..(page + 1) * 128)
+                .map(|index| SftpFixture::file(&format!("row-{index:04}.log"), 7, 0o644))
+                .collect(),
+        ));
+    }
+    pages.push(SftpScriptPage::Entries(dots_only()));
+    pages.push(SftpScriptPage::Entries(dots_only()));
+    pages.push(SftpScriptPage::Entries(vec![SftpFixture::file(
+        "more.txt", 7, 0o644,
+    )]));
+    fs.scripted_dir("/home/dev/qa-limit", pages);
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-dot-limit");
+    let before = server.snapshot();
+    sftp_list(&h, "sftp-dot-limit", 1, 1010, Some("/home/dev/qa-limit"));
+    let (_, entries, truncated) = wait_sftp_dir(&h.worker, "sftp-dot-limit", 1, 1010);
+    assert_eq!(entries.len(), 4096);
+    assert!(
+        truncated,
+        "a real file after full-cap + dot-only lookahead must mark truncation"
+    );
+    assert_eq!(
+        entries.first().map(|e| e.name.as_str()),
+        Some("row-0000.log")
+    );
+    assert_eq!(
+        entries.last().map(|e| e.name.as_str()),
+        Some("row-4095.log")
+    );
+    let after = server.snapshot();
+    assert_eq!(
+        after.sftp_readdirs - before.sftp_readdirs,
+        35,
+        "32 full pages + two dot-only lookahead pages + one more-entry page"
+    );
+    assert_eq!(after.sftp_closes - before.sftp_closes, 1);
+    assert_eq!(after.auth_successes, 1);
+    assert_eq!(after.sftp_subsystem_requests, 1);
+}
+
+#[test]
+fn sftp_repeated_dot_only_pages_hit_no_progress_guard_and_release_handle() {
+    let mut fs = SftpTestFs::default();
+    fs.scripted_dir(
+        "/home/dev/qa-stuck",
+        (0..100)
+            .map(|_| SftpScriptPage::Entries(dots_only()))
+            .collect(),
+    );
+    let server = TestSshServer::start(ServerConfig {
+        sftp_fs: std::sync::Arc::new(fs),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    connect_and_open_terminal(&h, &server, "sftp-dot-stuck");
+    let before = server.snapshot();
+    let started = Instant::now();
+    sftp_list(&h, "sftp-dot-stuck", 1, 1020, Some("/home/dev/qa-stuck"));
+    let (kind, reason) = wait_sftp_error(&h.worker, "sftp-dot-stuck", 1, 1020);
+    assert_eq!(kind, SftpErrorKind::Protocol, "{reason}");
+    assert!(
+        reason.contains("未返回有效目录条目") && reason.contains("无法确认目录完整性"),
+        "no-progress guard must return an explicit completeness error: {reason}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "no-progress guard should not wait for timeout: {elapsed:?}"
+    );
+    let after = server.snapshot();
+    let pages = after.sftp_readdirs - before.sftp_readdirs;
+    assert!(
+        pages > 2 && pages <= 64,
+        "bounded no-progress pages: {pages}"
+    );
+    assert_eq!(
+        after.sftp_closes - before.sftp_closes,
+        1,
+        "handle closed on no-progress error"
+    );
+    // The session is still healthy for an explicit later request.
+    sftp_list(&h, "sftp-dot-stuck", 1, 1021, None);
+    let (path, entries, _) = wait_sftp_dir(&h.worker, "sftp-dot-stuck", 1, 1021);
+    assert_eq!(path, "/home/dev");
+    assert!(entries.iter().any(|entry| entry.name == "readme.txt"));
+    let snap = server.snapshot();
+    assert_eq!(snap.auth_successes, 1);
+    // The no-progress response is a protocol error: the unhealthy SFTP state
+    // is dropped, and this later explicit request opens one fresh subsystem.
+    assert_eq!(snap.sftp_subsystem_requests, 2);
 }

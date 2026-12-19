@@ -13,7 +13,7 @@ use std::time::Duration;
 
 mod sftp;
 #[allow(unused_imports)]
-pub use sftp::{SftpFixture, SftpTestFs};
+pub use sftp::{SftpFixture, SftpScriptPage, SftpTestFs};
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {

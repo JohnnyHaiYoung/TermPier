@@ -1177,6 +1177,10 @@ type SftpResult<T> = Result<T, (SftpErrorKind, String)>;
 
 const SFTP_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const SFTP_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A single legitimate READDIR page may contain only `.`/`..` (or be empty).
+/// Keep reading through such pages; only a long run of pages with no new
+/// selectable entry is treated as a misbehaving-server no-progress guard.
+const SFTP_MAX_CONSECUTIVE_IDLE_PAGES: usize = 64;
 
 /// ls-style permission text including setuid/setgid/sticky special bits.
 fn format_sftp_permissions(kind: SftpEntryKind, mode: u32) -> String {
@@ -1383,6 +1387,7 @@ async fn sftp_read_entries_bounded(
 ) -> SftpResult<(Vec<SftpEntry>, bool)> {
     let mut entries: Vec<SftpEntry> = Vec::new();
     let mut truncated = false;
+    let mut idle_pages: usize = 0;
     loop {
         let page = tokio::select! {
             biased;
@@ -1399,13 +1404,16 @@ async fn sftp_read_entries_bounded(
             Err(SftpClientError::Status(status)) if status.status_code == StatusCode::Eof => break,
             Err(err) => return Err(map_sftp_client_error(&err)),
         };
-        let mut page_had_entry = false;
+        // Filtering `.`/`..` is independent from the end-of-directory
+        // decision: a NAME page with only dot entries is still a valid page
+        // and NEVER means EOF. Only StatusCode::Eof, an error, the 4096-entry
+        // cap/lookahead rule, or the no-progress guard below may end the loop.
+        let mut added_any = false;
         for file in page.files {
             let name = file.filename.to_string();
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            page_had_entry = true;
             if entries.len() >= SFTP_MAX_ENTRIES {
                 truncated = true;
                 break;
@@ -1426,17 +1434,27 @@ async fn sftp_read_entries_bounded(
                 mode,
                 modified: metadata.mtime,
             });
+            added_any = true;
         }
         if truncated {
             break;
         }
-        if !page_had_entry {
-            // Empty or dot-only NAME page: treat as end to avoid spinning on
-            // a misbehaving server (normal servers report EOF instead).
-            break;
+        if added_any {
+            idle_pages = 0;
+        } else {
+            idle_pages += 1;
+            if idle_pages >= SFTP_MAX_CONSECUTIVE_IDLE_PAGES {
+                return Err((
+                    SftpErrorKind::Protocol,
+                    format!(
+                        "SFTP 服务器连续 {idle_pages} 页未返回有效目录条目（仅 . / .. 或空页），无法确认目录完整性；已停止读取并关闭目录句柄。"
+                    ),
+                ));
+            }
         }
         // If entries.len() == SFTP_MAX_ENTRIES we deliberately read once more:
-        // that single lookahead page tells us whether truncated is true.
+        // a lookahead page with any non-dot entry marks truncated=true; a
+        // lookahead page with only dots is skipped and reading continues.
     }
     Ok((entries, truncated))
 }
