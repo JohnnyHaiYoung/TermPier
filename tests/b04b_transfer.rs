@@ -8,7 +8,7 @@ use termpier::model::AuthMethod;
 use termpier::sftp_transfer::{
     SftpConflictResolution, SftpTransferKind, SftpTransferPhase, SftpTransferResult,
 };
-use termpier::ssh::{SshCommand, SshEvent, SshWorker};
+use termpier::ssh::{SshCommand, SshEvent, SshStatus, SshWorker};
 use zeroize::Zeroizing;
 
 struct Harness {
@@ -1044,4 +1044,106 @@ fn download_conflicts_skip_rename_overwrite_and_same_dir_paste_is_no_destructive
         assert!(!fs.lock().unwrap().exists("/home/dev/same (1).txt"));
     }
     assert_eq!(server.snapshot().auth_successes, 1);
+}
+
+#[test]
+fn transfer_keeps_terminal_responsive_and_disconnect_leaves_no_final_target() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().write_delay_ms(50);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "b04b-live", server.port);
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("disconnect.bin");
+    std::fs::write(&source, vec![b'D'; 1_000_000]).unwrap();
+    start_transfer(
+        &h,
+        "b04b-live",
+        650,
+        SftpTransferKind::Upload {
+            local_path: source.display().to_string(),
+            remote_dir: "/home/dev".into(),
+        },
+    );
+    // Wait for the first bytes to be written, then verify terminal Input is
+    // still serviced promptly while the transfer task is running.
+    let started = Instant::now();
+    loop {
+        let ev = wait_event(&h.worker, 10, |e| {
+            matches!(
+                e,
+                SshEvent::SftpTransferProgress {
+                    transfer_id: 650,
+                    ..
+                } | SshEvent::SftpTransferFinished {
+                    transfer_id: 650,
+                    ..
+                }
+            )
+        });
+        match ev {
+            SshEvent::SftpTransferProgress { bytes_done, .. } if bytes_done > 0 => break,
+            SshEvent::SftpTransferFinished { .. } => {
+                panic!("transfer finished too early to test liveness")
+            }
+            _ => {}
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    let input_started = Instant::now();
+    assert!(h.worker.send(SshCommand::Input {
+        host_id: "b04b-live".into(),
+        generation: 1,
+        terminal_id: "t1".into(),
+        request_id: 44,
+        data: b"pwd\r".to_vec(),
+    }));
+    let got_input = || {
+        server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|data| data.windows(3).any(|w| w == b"pwd"))
+    };
+    while !got_input() && input_started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        got_input(),
+        "terminal input stalled while transfer task was active"
+    );
+    assert!(
+        input_started.elapsed() < Duration::from_millis(800),
+        "terminal input latency: {:?}",
+        input_started.elapsed()
+    );
+    // Drop the connection mid-transfer: final path must never appear (the
+    // partial temp is clearly marked if the abort left one behind).
+    assert!(h.worker.send(SshCommand::Disconnect {
+        host_id: "b04b-live".into(),
+        generation: 1,
+    }));
+    wait_event(
+        &h.worker,
+        5,
+        |event| matches!(event, SshEvent::Status { host_id, status: SshStatus::Closed, .. } if host_id == "b04b-live"),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !fs.lock().unwrap().exists("/home/dev/disconnect.bin"),
+        "disconnect must not promote a partial upload to final target"
+    );
+    let paths = fs.lock().unwrap().paths();
+    assert!(
+        !paths.iter().any(|p| p == "/home/dev/disconnect.bin"),
+        "{paths:?}"
+    );
+    // Anything left is an explicitly marked temp (never the final filename).
+    assert!(
+        paths
+            .iter()
+            .all(|p| !p.starts_with("/home/dev/disconnect.bin") || p.contains(".termpier-part-")),
+        "{paths:?}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), vec![b'D'; 1_000_000]);
 }
