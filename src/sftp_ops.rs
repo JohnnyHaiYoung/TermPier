@@ -619,16 +619,20 @@ async fn write_temp_verified(
         let _ = session.remove(temp_path).await;
         return Err(message);
     }
+    let expected_sha = hex(&Sha256::digest(bytes));
     let verify = hash_remote_file(session, temp_path, MAX_EDIT_BYTES).await;
     match verify {
-        Ok((size, sha)) if size == bytes.len() as u64 && sha == hex(&Sha256::digest(bytes)) => {}
+        Ok((size, sha)) if size == bytes.len() as u64 && sha == expected_sha => {}
         Ok(_) => {
-            let _ = session.remove(temp_path).await;
-            return Err("临时文件校验失败（大小/哈希不一致），未替换目标".to_string());
+            cleanup_owned_edit_temp(session, temp_path, bytes.len(), &expected_sha).await;
+            return Err(
+                "临时文件校验失败（大小/哈希不一致），未替换目标；临时对象如已被替换则保留以便核对"
+                    .to_string(),
+            );
         }
         Err(err) => {
-            let _ = session.remove(temp_path).await;
-            return Err(format!("复核临时文件失败：{err}"));
+            cleanup_owned_edit_temp(session, temp_path, bytes.len(), &expected_sha).await;
+            return Err(format!("复核临时文件失败：{err}；临时对象已保留以便核对"));
         }
     }
     if let Some(mode) = mode {
@@ -642,11 +646,11 @@ async fn write_temp_verified(
         match lstat_attrs(session, temp_path).await {
             Ok(attrs) if mode_bits(&attrs) == Some(mode & 0o7777) => {}
             Ok(_) => {
-                let _ = session.remove(temp_path).await;
+                cleanup_owned_edit_temp(session, temp_path, bytes.len(), &expected_sha).await;
                 return Err("无法保留原文件权限；未替换目标，请另存为".to_string());
             }
             Err(err) => {
-                let _ = session.remove(temp_path).await;
+                cleanup_owned_edit_temp(session, temp_path, bytes.len(), &expected_sha).await;
                 return Err(format!("复核临时文件权限失败：{}", map_err(err)));
             }
         }
@@ -842,10 +846,23 @@ async fn save_text(
         // still verifies as its own; never remove an unowned pre-existing file.
         return op_error(operation, err);
     }
+    // Re-check our temp content BEFORE the final target check: the slow temp
+    // read must not sit between the target version check and finalize.
+    match hash_remote_file(session, &temp, MAX_EDIT_BYTES).await {
+        Ok((size, sha)) if size == content_bytes.len() as u64 && sha == new_sha => {}
+        Ok(_) => {
+            return op_error(
+                operation,
+                "临时文件在写入后发生变化或被替换；未替换目标，草稿已保留".to_string(),
+            )
+        }
+        Err(err) => {
+            return op_error(operation, format!("提交前复核临时文件失败：{err}"));
+        }
+    }
     // R04-I/L: the baseline/confirmation was checked before the (possibly slow)
-    // temp upload. Check it once more immediately before commit. If another
-    // writer changed content, permissions, path or version while we wrote the
-    // temp, discard our temp and keep the draft; never overwrite the newer data.
+    // temp upload. Re-check the target one last time immediately before commit;
+    // no slow temp read sits between this check and finalize.
     let expected_target_snapshot: Option<&RemoteTextSnapshot> = if same_path {
         Some(&req.baseline)
     } else if replaced_existing {
@@ -950,20 +967,6 @@ async fn save_text(
                     format!("提交前复核另存目标失败：{}", map_err(err)),
                 );
             }
-        }
-    }
-    // Re-check our temp content immediately before commit. If it was replaced
-    // by another writer, do not rename it over the target and do not delete it.
-    match hash_remote_file(session, &temp, MAX_EDIT_BYTES).await {
-        Ok((size, sha)) if size == content_bytes.len() as u64 && sha == new_sha => {}
-        Ok(_) => {
-            return op_error(
-                operation,
-                "临时文件在写入后发生变化或被替换；未替换目标，草稿已保留".to_string(),
-            )
-        }
-        Err(err) => {
-            return op_error(operation, format!("提交前复核临时文件失败：{err}"));
         }
     }
     let finalize = if replaced_existing {
@@ -1257,6 +1260,7 @@ struct DeletePlanNode {
     size: u64,
     mode: Option<u32>,
     modified: Option<u32>,
+    sha256: Option<String>,
 }
 
 async fn verify_delete_expectation(
@@ -1326,12 +1330,27 @@ async fn collect_delete_plan(
         }
     };
     let kind = entry_kind_from_attrs(&attrs);
+    let mut sha256 = None;
+    if kind == SftpEntryKind::File {
+        match hash_remote_file(session.as_ref(), path, usize::MAX).await {
+            Ok((size, sha)) if size == attrs.size.unwrap_or(0) => sha256 = Some(sha),
+            Ok(_) => {
+                failures.push(format!("{path}：记录文件快照期间大小发生变化"));
+                return true;
+            }
+            Err(err) => {
+                failures.push(format!("{path}：记录文件快照失败：{err}"));
+                return true;
+            }
+        }
+    }
     let node = DeletePlanNode {
         path: path.to_string(),
         kind,
         size: attrs.size.unwrap_or(0),
         mode: mode_bits(&attrs),
         modified: attrs.mtime,
+        sha256,
     };
     match kind {
         SftpEntryKind::Symlink => {
@@ -1562,6 +1581,23 @@ pub(crate) async fn execute_delete(
                         node.path
                     ));
                     break;
+                }
+                if let Some(expected_sha) = &node.sha256 {
+                    match hash_remote_file(session.as_ref(), &node.path, usize::MAX).await {
+                        Ok((size, sha)) if size == node.size && &sha == expected_sha => {}
+                        Ok(_) => {
+                            failures
+                                .push(format!("执行前发现文件内容已变化，停止删除：{}", node.path));
+                            break;
+                        }
+                        Err(err) => {
+                            failures.push(format!(
+                                "执行前复核文件内容失败，停止删除：{}：{}",
+                                node.path, err
+                            ));
+                            break;
+                        }
+                    }
                 }
             }
             SftpEntryKind::Symlink => {}

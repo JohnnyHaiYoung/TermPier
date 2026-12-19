@@ -1388,3 +1388,193 @@ fn r04k_delete_rejects_noncanonical_and_dangerous_paths_before_any_change() {
         assert!(fs.lock().unwrap().file_data("/home/dev/keep.txt").is_some());
     }
 }
+// === B04bc 第二轮产品回归：R04-J2/I2/G2-save（危险删除/保存路径全部走 WriteSftpFs 内存服务）===
+#[test]
+fn r04_j2_delete_detects_content_change() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let dir = "/home/dev/scope";
+    let z = "/home/dev/scope/z.txt";
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/scope/a.txt", b"one", 0o644)
+        .add_file("/home/dev/scope/b.txt", b"two", 0o644)
+        .add_file(z, b"old", 0o644)
+        .delete_delay_ms(360);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "J", server.port);
+    let expected = match op(
+        &h,
+        "J",
+        930,
+        SftpFsAction::PrepareDelete { path: dir.into() },
+    ) {
+        SftpFsOutcome::DeletePrepared { expectation } => expectation,
+        x => panic!("prepare failed: {x:?}"),
+    };
+    assert!(expected.fingerprint.is_some());
+    assert!(h.worker.send(SshCommand::SftpDeleteStart {
+        host_id: "J".into(),
+        generation: 1,
+        task_id: 931,
+        paths: vec![dir.into()],
+        recursive: true,
+        expected: Some(expected)
+    }));
+    let _ = wait_pred(&h.worker, 12, |e| {
+        matches!(
+            e,
+            SshEvent::SftpDeleteProgress {
+                task_id: 931,
+                done: 1,
+                ..
+            }
+        )
+    });
+    fs.lock().unwrap().add_file(z, b"new", 0o644);
+    let result = wait_delete(&h, 931);
+    let f = fs.lock().unwrap();
+    assert_eq!(
+        f.file_data(z),
+        Some(b"new".to_vec()),
+        "改写后的后续成员必须保留"
+    );
+    assert!(!result.failures.is_empty());
+}
+#[test]
+fn r04_g2_save_replaced_temp_is_preserved() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let path = "/home/dev/edit.txt";
+    fs.lock().unwrap().add_file(path, b"base", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "I", server.port);
+    let baseline = match op(&h, "I", 940, SftpFsAction::OpenText { path: path.into() }) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        _ => panic!("could not load baseline"),
+    };
+    fs.lock().unwrap().read_delay_ms(240);
+    assert!(h.worker.send(SshCommand::SftpFsOp {
+        host_id: "I".into(),
+        generation: 1,
+        request_id: 941,
+        action: SftpFsAction::SaveText {
+            request: SftpTextSaveRequest {
+                source_path: path.into(),
+                target_path: path.into(),
+                content: "xxxxx".into(),
+                baseline,
+                overwrite_target: false,
+                expected_target: None
+            }
+        }
+    }));
+    let t = Instant::now();
+    let temp = loop {
+        {
+            let f = fs.lock().unwrap();
+            if let Some(p) = f.paths().into_iter().find(|p| {
+                p.contains(".termpier-edit-") && f.file_data(p).is_some_and(|v| v.len() == 5)
+            }) {
+                break p;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(6),
+            "full temporary write never observed"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    fs.lock().unwrap().add_file(&temp, b"other", 0o600);
+    let e = wait_pred(&h.worker, 14, |e| {
+        matches!(
+            e,
+            SshEvent::SftpFsOpFinished {
+                request_id: 941,
+                ..
+            }
+        )
+    });
+    let SshEvent::SftpFsOpFinished { outcome, .. } = e else {
+        unreachable!()
+    };
+    let f = fs.lock().unwrap();
+    assert_eq!(f.file_data(path), Some(b"base".to_vec()));
+    assert_eq!(
+        f.file_data(&temp),
+        Some(b"other".to_vec()),
+        "被替换的临时对象必须保留"
+    );
+    assert!(!matches!(outcome, SftpFsOutcome::TextSaved { .. }));
+}
+#[test]
+fn r04_i2_save_target_change_during_temp_verify_is_conflict() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    let path = "/home/dev/edit.txt";
+    fs.lock().unwrap().add_file(path, b"base", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "I", server.port);
+    let baseline = match op(&h, "I", 950, SftpFsAction::OpenText { path: path.into() }) {
+        SftpFsOutcome::TextLoaded { document } => document.snapshot,
+        _ => panic!("could not load baseline"),
+    };
+    let size = 512 * 1024;
+    fs.lock().unwrap().read_delay_ms(75);
+    assert!(h.worker.send(SshCommand::SftpFsOp {
+        host_id: "I".into(),
+        generation: 1,
+        request_id: 951,
+        action: SftpFsAction::SaveText {
+            request: SftpTextSaveRequest {
+                source_path: path.into(),
+                target_path: path.into(),
+                content: "x".repeat(size),
+                baseline,
+                overwrite_target: false,
+                expected_target: None
+            }
+        }
+    }));
+    let t = Instant::now();
+    loop {
+        {
+            let f = fs.lock().unwrap();
+            if f.paths().iter().any(|p| {
+                p.contains(".termpier-edit-") && f.file_data(p).is_some_and(|v| v.len() == size)
+            }) {
+                break;
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(6),
+            "full temporary write never observed"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    std::thread::sleep(Duration::from_millis(2030));
+    {
+        let mut f = fs.lock().unwrap();
+        assert_eq!(
+            f.file_data(path),
+            Some(b"base".to_vec()),
+            "edit already committed"
+        );
+        f.add_file(path, b"late", 0o600);
+    }
+    let e = wait_pred(&h.worker, 14, |e| {
+        matches!(
+            e,
+            SshEvent::SftpFsOpFinished {
+                request_id: 951,
+                ..
+            }
+        )
+    });
+    let SshEvent::SftpFsOpFinished { outcome, .. } = e else {
+        unreachable!()
+    };
+    let f = fs.lock().unwrap();
+    assert_eq!(f.file_data(path), Some(b"late".to_vec()), "新版本必须保留");
+    assert!(matches!(outcome, SftpFsOutcome::SaveConflict { .. }));
+}

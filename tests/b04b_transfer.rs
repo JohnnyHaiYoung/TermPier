@@ -1704,3 +1704,228 @@ fn r04g_backup_ownership_and_two_concurrent_instances_do_not_touch_user_files() 
         );
     }
 }
+// === B04bc 第二轮产品回归：R04-G2/N/O/P/H2（危险路径全部走 WriteSftpFs 内存服务）===
+#[test]
+fn r04_p_remote_copy_to_own_child_is_rejected() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    let src = "/home/dev/group";
+    let child = "/home/dev/group/sub";
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/group/a.txt", b"one", 0o644)
+        .add_dir(child);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "B", server.port);
+    start_transfer(
+        &h,
+        "B",
+        900,
+        SftpTransferKind::RemoteCopy {
+            sources: vec![src.into()],
+            dest_dir: child.into(),
+        },
+    );
+    let r = collect_finish(&h, 900);
+    let f = fs.lock().unwrap();
+    assert!(
+        !f.exists("/home/dev/group/sub/group"),
+        "禁止嵌套复制到自身子目录"
+    );
+    assert!(!summary(&r).failures.is_empty(), "拒绝必须记录到失败清单");
+}
+#[test]
+fn r04_n_overwrite_is_bound_to_confirmed_version() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    let src = "/home/dev/a.txt";
+    let dest = "/home/dev/out/a.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(src, b"first", 0o644)
+        .add_file(dest, b"prior", 0o644)
+        .write_delay_ms(500);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "B", server.port);
+    start_transfer(
+        &h,
+        "B",
+        901,
+        SftpTransferKind::RemoteCopy {
+            sources: vec![src.into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    wait_event(
+        &h.worker,
+        10,
+        |e| matches!(e, SshEvent::SftpTransferConflict { transfer_id, .. } if *transfer_id == 901),
+    );
+    assert!(h.worker.send(SshCommand::SftpConflictDecision {
+        transfer_id: 901,
+        resolution: SftpConflictResolution::Overwrite
+    }));
+    let started = Instant::now();
+    loop {
+        if fs
+            .lock()
+            .unwrap()
+            .paths()
+            .iter()
+            .any(|x| x.contains("/out/a.txt.termpier-part-"))
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "错过临时文件同步点"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    fs.lock().unwrap().add_file(dest, b"later", 0o600);
+    let _ = collect_finish(&h, 901);
+    assert_eq!(
+        fs.lock().unwrap().file_data(dest),
+        Some(b"later".to_vec()),
+        "确认后目标新版本必须保留"
+    );
+}
+#[test]
+fn r04_o_cancel_during_verify_keeps_source() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    let src = "/home/dev/a.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(src, b"first", 0o644)
+        .fail_rename(src)
+        .read_delay_ms(230);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "B", server.port);
+    start_transfer(
+        &h,
+        "B",
+        902,
+        SftpTransferKind::RemoteCut {
+            sources: vec![src.into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    wait_event(&h.worker, 12, |e| {
+        matches!(
+            e,
+            SshEvent::SftpTransferProgress {
+                transfer_id: 902,
+                phase: SftpTransferPhase::Verifying,
+                ..
+            }
+        )
+    });
+    assert!(h.worker.send(SshCommand::SftpTransferCancel {
+        host_id: "B".into(),
+        generation: 1,
+        transfer_id: 902
+    }));
+    let r = collect_finish(&h, 902);
+    assert!(matches!(r, SftpTransferResult::Cancelled(_)));
+    assert_eq!(
+        fs.lock().unwrap().file_data(src),
+        Some(b"first".to_vec()),
+        "取消后源必须保留"
+    );
+}
+#[test]
+fn r04_g2_download_altered_temp_is_preserved() {
+    use std::io::Write;
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    let d = tempfile::tempdir().unwrap();
+    let path = "/home/dev/download.bin";
+    fs.lock()
+        .unwrap()
+        .add_file(path, &vec![b'x'; 160_000], 0o644)
+        .read_delay_ms(140);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "B", server.port);
+    start_transfer(
+        &h,
+        "B",
+        903,
+        SftpTransferKind::Download {
+            remote_path: path.into(),
+            local_dir: d.path().display().to_string(),
+        },
+    );
+    let temp = d.path().join(".termpier-part-903-1");
+    let started = Instant::now();
+    loop {
+        if temp
+            .metadata()
+            .map(|m| m.len() >= 12 && m.len() < 160_000)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "错过部分临时文件"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&temp).unwrap();
+        file.write_all(b"KEEP_CHANGED").unwrap();
+        file.sync_all().unwrap();
+    }
+    let r = collect_finish(&h, 903);
+    assert!(matches!(r, SftpTransferResult::Failed(_)));
+    assert!(!d.path().join("download.bin").exists());
+    assert!(
+        std::fs::read(&temp).is_ok_and(|buf| buf.starts_with(b"KEEP_CHANGED")),
+        "被改写的临时文件必须保留"
+    );
+}
+#[test]
+fn r04_h2_cut_never_deletes_unplanned_file() {
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock().unwrap().add_dir("/home/dev/out");
+    let late = "/home/dev/group/late.txt";
+    let from = "/home/dev/group/a.txt";
+    let dest = "/home/dev/out/group/a.txt";
+    fs.lock()
+        .unwrap()
+        .add_file(from, b"first", 0o644)
+        .add_file(dest, b"prior", 0o644);
+    let server = server_with_fs(fs.clone());
+    let h = Harness::new();
+    connect(&h, "B", server.port);
+    start_transfer(
+        &h,
+        "B",
+        904,
+        SftpTransferKind::RemoteCut {
+            sources: vec!["/home/dev/group".into()],
+            dest_dir: "/home/dev/out".into(),
+        },
+    );
+    wait_event(
+        &h.worker,
+        10,
+        |e| matches!(e, SshEvent::SftpTransferConflict { transfer_id, .. } if *transfer_id == 904),
+    );
+    fs.lock().unwrap().add_file(late, b"new", 0o600);
+    assert!(h.worker.send(SshCommand::SftpConflictDecision {
+        transfer_id: 904,
+        resolution: SftpConflictResolution::Overwrite
+    }));
+    let _ = collect_finish(&h, 904);
+    assert_eq!(
+        fs.lock().unwrap().file_data(late),
+        Some(b"new".to_vec()),
+        "未计划的新文件绝不能被删除"
+    );
+}

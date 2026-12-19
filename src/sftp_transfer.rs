@@ -748,9 +748,27 @@ fn temp_counter_name(target: &Path) -> String {
         .unwrap_or_else(|| "item".to_string())
 }
 
+#[derive(Clone, Debug)]
+struct RemoteTargetVersion {
+    size: u64,
+    modified: Option<u32>,
+    permissions: Option<u32>,
+}
+
+fn is_same_or_descendant_path(root: &str, path: &str) -> bool {
+    if root == path {
+        return true;
+    }
+    match path.strip_prefix(root) {
+        Some(rest) => rest.starts_with('/'),
+        None => false,
+    }
+}
+
 struct RemoteResolved {
     path: String,
     overwrite: bool,
+    expected: Option<RemoteTargetVersion>,
 }
 
 struct LocalResolved {
@@ -769,12 +787,14 @@ impl TransferCtx {
             return Ok(Some(RemoteResolved {
                 path: target.to_string(),
                 overwrite: false,
+                expected: None,
             }));
         };
         if expected_dir && attrs.is_dir() {
             return Ok(Some(RemoteResolved {
                 path: target.to_string(),
                 overwrite: false,
+                expected: None,
             }));
         }
         let name = remote_basename(target).unwrap_or_else(|_| target.to_string());
@@ -793,6 +813,7 @@ impl TransferCtx {
                 Ok(Some(RemoteResolved {
                     path: new_path,
                     overwrite: false,
+                    expected: None,
                 }))
             }
             SftpConflictResolution::Overwrite => {
@@ -809,6 +830,11 @@ impl TransferCtx {
                 Ok(Some(RemoteResolved {
                     path: target.to_string(),
                     overwrite: true,
+                    expected: Some(RemoteTargetVersion {
+                        size: attrs.size.unwrap_or(0),
+                        modified: attrs.mtime,
+                        permissions: attrs.permissions,
+                    }),
                 }))
             }
         }
@@ -1132,7 +1158,7 @@ async fn download_file(
         }
     };
     if local_size != offset || local_hex != source_hex {
-        cleanup_owned_local_temp(&temp, local_size, &local_hex).await;
+        cleanup_owned_local_temp(&temp, offset, &source_hex).await;
         return Err(failed(format!(
             "下载校验失败：远端 {offset} 字节 SHA-256 {source_hex}，本地临时文件 {local_size} 字节 SHA-256 {local_hex}；目标未替换"
         )));
@@ -1168,6 +1194,7 @@ async fn copy_remote_file(
     target: &str,
     overwrite: bool,
     size: u64,
+    expected_target: Option<RemoteTargetVersion>,
 ) -> TxResult<()> {
     ctx.checkpoint().await?;
     let session = Arc::clone(&ctx.session);
@@ -1256,6 +1283,23 @@ async fn copy_remote_file(
             "远端复制校验失败：源 {offset} 字节 SHA-256 {source_hex}，目标临时文件 {temp_size} 字节 SHA-256 {temp_hex}；源文件保留，目标未替换"
         )));
     }
+    if let Some(expected) = &expected_target {
+        let now = remote_lstat(&session, target).await?;
+        let changed = match &now {
+            None => true,
+            Some(attrs) => {
+                attrs.size.unwrap_or(0) != expected.size
+                    || attrs.mtime != expected.modified
+                    || attrs.permissions != expected.permissions
+            }
+        };
+        if changed {
+            cleanup_owned_remote_temp(&session, &temp, offset, &source_hex).await;
+            return Err(failed(format!(
+                "覆盖确认后目标已变化（消失或大小/权限/修改时间与确认时不一致）；未覆盖，目标与源均保留：{target}"
+            )));
+        }
+    }
     if let Err(err) =
         remote_replace_finalize(&session, &temp, target, overwrite, ctx.transfer_id).await
     {
@@ -1298,6 +1342,7 @@ enum RemoteCopyOp {
         target: String,
         overwrite: bool,
         size: u64,
+        expected_target: Option<RemoteTargetVersion>,
     },
 }
 
@@ -1616,8 +1661,11 @@ fn plan_remote_copy_entry<'a>(
                 *complete = false;
                 return Ok(());
             };
-            if resolved.path == source {
-                ctx.skip(Some(format!("源与粘贴目标相同，已跳过：{source}")));
+            if is_same_or_descendant_path(&source, &resolved.path) {
+                ctx.fail(format!(
+                    "不能把目录复制/移动到自身或其子目录内：{source} -> {0}；已跳过该目录",
+                    resolved.path
+                ));
                 *complete = false;
                 return Ok(());
             }
@@ -1690,6 +1738,7 @@ fn plan_remote_copy_entry<'a>(
                 target: resolved.path,
                 overwrite: resolved.overwrite,
                 size,
+                expected_target: resolved.expected,
             });
         } else {
             ctx.skip(Some(format!("不支持的远端条目类型，已跳过：{source}")));
@@ -1783,7 +1832,17 @@ async fn execute_remote_copy_ops(ctx: &mut TransferCtx, ops: &[RemoteCopyOp]) ->
                 target,
                 overwrite,
                 size,
-            } => match copy_remote_file(ctx, source, target, *overwrite, *size).await {
+                expected_target,
+            } => match copy_remote_file(
+                ctx,
+                source,
+                target,
+                *overwrite,
+                *size,
+                expected_target.clone(),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(TxErr::Cancelled) => return Err(TxErr::Cancelled),
                 Err(TxErr::Failed(message)) => {
@@ -1938,6 +1997,8 @@ async fn delete_verified_source_tree(
     session: Arc<RawSftpSession>,
     root: &str,
     expected: &[SourceTreeEntry],
+    ops: &[RemoteCopyOp],
+    control: &TransferControl,
 ) -> TxResult<()> {
     let prefix = if root.ends_with('/') {
         root.to_string()
@@ -1960,6 +2021,13 @@ async fn delete_verified_source_tree(
             "源版本快照含确认子树之外的路径，放弃删除源：{root}"
         )));
     }
+    let target_of: std::collections::HashMap<&str, &str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            RemoteCopyOp::File { source, target, .. } => Some((source.as_str(), target.as_str())),
+            RemoteCopyOp::Dir(_) => None,
+        })
+        .collect();
     let mut files: Vec<&SourceTreeEntry> = expected
         .iter()
         .filter(|entry| entry.kind == SourceTreeKind::File)
@@ -1978,6 +2046,9 @@ async fn delete_verified_source_tree(
     });
     let mut removed = 0usize;
     for entry in files {
+        if control.is_cancelled() {
+            return Err(TxErr::Cancelled);
+        }
         let Some(attrs) = remote_lstat(session.as_ref(), &entry.path).await? else {
             return Err(failed(format!(
                 "删除源前复核发现源文件已消失：{}；停止删除源（已删除 {removed} 项，其余保留）",
@@ -2009,6 +2080,21 @@ async fn delete_verified_source_tree(
                 entry.path
             )));
         }
+        if let Some(target) = target_of.get(entry.path.as_str()) {
+            let (target_size, target_sha) = remote_hash_and_size(&session, target)
+                .await
+                .map_err(|err| match err {
+                    TxErr::Failed(message) => failed(format!(
+                        "删除源前复核目标失败：{message}；停止删除源（已删除 {removed} 项，其余保留）"
+                    )),
+                    TxErr::Cancelled => TxErr::Cancelled,
+                })?;
+            if target_size != entry.size || entry.sha256.as_deref() != Some(target_sha.as_str()) {
+                return Err(failed(format!(
+                    "删除源前复核发现目标内容已被改写：{target}；停止删除源（已删除 {removed} 项，其余保留）"
+                )));
+            }
+        }
         session.remove(entry.path.clone()).await.map_err(|err| {
             failed(format!(
                 "删除已校验复制的源文件失败 {}：{}；停止删除源（已删除 {removed} 项，其余保留）",
@@ -2019,6 +2105,9 @@ async fn delete_verified_source_tree(
         removed += 1;
     }
     for entry in dirs {
+        if control.is_cancelled() {
+            return Err(TxErr::Cancelled);
+        }
         let Some(attrs) = remote_lstat(session.as_ref(), &entry.path).await? else {
             return Err(failed(format!(
                 "删除源目录前复核发现目录已消失：{}；停止删除源（已删除 {removed} 项）",
@@ -2207,23 +2296,11 @@ async fn run_transfer_kind(ctx: &mut TransferCtx, kind: SftpTransferKind) -> TxR
                 if fast_renamed {
                     continue;
                 }
-                let mut ops = Vec::new();
-                let mut subset_total = 0u64;
-                let mut complete = true;
-                plan_remote_copy_entry(
-                    ctx,
-                    source.clone(),
-                    dest_dir.clone(),
-                    0,
-                    &mut ops,
-                    &mut subset_total,
-                    &mut complete,
-                )
-                .await?;
-                // R04-H: record the exact planned source version before the
-                // copy begins. This snapshot (never a later rescan) is the
-                // only possible delete set, and only after a full re-check.
-                let source_guard = if cut && complete {
+                // R04-H2: record the exact source version BEFORE planning (and
+                // before any conflict wait). This snapshot is the only possible
+                // delete set; a file added during planning/conflict waits is
+                // detected by the post-copy re-check and blocks deletion.
+                let source_guard = if cut {
                     match snapshot_source_tree(Arc::clone(&ctx.session), &source).await {
                         Ok(guard) => Some(guard),
                         Err(TxErr::Failed(message)) => {
@@ -2237,7 +2314,21 @@ async fn run_transfer_kind(ctx: &mut TransferCtx, kind: SftpTransferKind) -> TxR
                 } else {
                     None
                 };
+                let mut ops = Vec::new();
+                let mut subset_total = 0u64;
+                let mut complete = true;
+                plan_remote_copy_entry(
+                    ctx,
+                    source.clone(),
+                    dest_dir.clone(),
+                    0,
+                    &mut ops,
+                    &mut subset_total,
+                    &mut complete,
+                )
+                .await?;
                 let all_ok = execute_remote_copy_ops(ctx, &ops).await?;
+                ctx.checkpoint().await?;
                 if cut {
                     if complete && all_ok {
                         if let Some(guard) = source_guard {
@@ -2249,6 +2340,8 @@ async fn run_transfer_kind(ctx: &mut TransferCtx, kind: SftpTransferKind) -> TxR
                                         Arc::clone(&ctx.session),
                                         &source,
                                         &guard,
+                                        &ops,
+                                        &ctx.control,
                                     )
                                     .await
                                     {
