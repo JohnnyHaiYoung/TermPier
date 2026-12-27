@@ -121,15 +121,21 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
             })
         })
         .collect();
-    let db_configs = serde_json::to_value(&config.db_configs).map_err(|e| e.to_string())?;
-    let groups = serde_json::to_value(&config.groups).map_err(|e| e.to_string())?;
+    // M1-01: database is out of the 1.0 product scope. Old database rows
+    // stay untouched on disk, but the product export no longer publishes them
+    // or their groups.
+    let ssh_groups: Vec<&Group> = config
+        .groups
+        .iter()
+        .filter(|group| group.kind == GroupKind::Ssh)
+        .collect();
+    let groups = serde_json::to_value(ssh_groups).map_err(|e| e.to_string())?;
     let doc = json!({
         "format": SAFE_EXPORT_FORMAT,
         "version": SAFE_EXPORT_VERSION,
         "warning": "非敏感配置导出；不包含密码、私钥正文、验证码、系统凭据库内容或凭据引用。地址、用户名、主机名、备注与私钥文件路径也可能敏感。",
         "groups": groups,
         "ssh_hosts": hosts,
-        "db_configs": db_configs,
     });
     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
 }
