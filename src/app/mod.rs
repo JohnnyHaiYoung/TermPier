@@ -38,7 +38,8 @@ use crate::m1::actions::{
 use crate::m1::data_protection::DataProtectionError;
 use crate::m1::errors::{AppError, ConfirmationGate, ErrorCategory, ErrorPresentation};
 use crate::m1::settings::{
-    SettingsDismissReason, SettingsDraft, SettingsSaveFailure, SettingsSavedEvent,
+    RestoreDefaultsPrompt, SettingsDismissReason, SettingsDraft, SettingsSaveFailure,
+    SettingsSavedEvent,
 };
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
@@ -73,6 +74,21 @@ pub(super) enum NoticeKind {
     Info,
     Success,
     Warn,
+}
+
+/// 设置窗口内“恢复默认设置”的瞬态结果提示。它既不是配置字段，也不进入
+/// SettingsDraft；窗口取消/Esc/关闭或保存成功后统一清空。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RestoreDefaultsFeedback {
+    /// 已由真实 SettingsDraft 确认并写入草稿；只有 requires_save 时仍需保存。
+    Restored { requires_save: bool },
+    /// 确认令牌被确认前的编辑/保存等操作作废；未写入草稿。
+    Stale {
+        requested_at: u64,
+        current_revision: u64,
+    },
+    /// 令牌不属于当前草稿（只可能在会话错配时出现）；未写入草稿。
+    DifferentDraft,
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +231,10 @@ pub struct TermPierApp {
     /// 当前设置窗口的独立草稿会话。打开窗口时由有效配置新建，
     /// 取消/Esc/关闭或成功保存后释放；编辑它不会修改 `settings`。
     pub(super) settings_draft: Option<SettingsDraft>,
+    /// 点击“恢复默认设置…”后尚未确认的令牌；确认前每次编辑都会让其失效。
+    pub(super) restore_defaults_prompt: Option<RestoreDefaultsPrompt>,
+    /// 最近一次恢复默认确认结果/失效提示，仅在当前设置窗口会话内显示。
+    pub(super) restore_defaults_feedback: Option<RestoreDefaultsFeedback>,
     /// 最近一次设置保存失败的统一分类结果；成功、取消、关闭时清空。
     settings_error: Option<AppError>,
     /// 设置保存管线在完整成功后才发出的最近一次已保存事件。
@@ -628,6 +648,8 @@ impl TermPierApp {
             mode: Mode::Ssh,
             settings,
             settings_draft: None,
+            restore_defaults_prompt: None,
+            restore_defaults_feedback: None,
             settings_error: None,
             settings_saved_event: None,
             layouts,
@@ -1732,6 +1754,8 @@ impl TermPierApp {
         // 草稿；如果窗口已经打开，保留用户正在编辑的同一份草稿。
         if !self.settings_open || self.settings_draft.is_none() {
             self.settings_error = None;
+            self.restore_defaults_prompt = None;
+            self.restore_defaults_feedback = None;
             self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
         }
         self.settings_open = true;

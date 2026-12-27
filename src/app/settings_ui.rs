@@ -2,11 +2,14 @@
 //! hidden files and platform shortcut hints.
 
 use super::widgets::*;
-use super::{app_error_from_settings_failure, app_error_from_store, NoticeKind, TermPierApp};
+use super::{
+    app_error_from_settings_failure, app_error_from_store, NoticeKind, RestoreDefaultsFeedback,
+    TermPierApp,
+};
 use crate::m1::errors::AppError;
 use crate::m1::settings::{
-    SettingsCallbacks, SettingsDismissReason, SettingsDraft, SettingsSaveOutcome,
-    SettingsSavedEvent, SettingsSnapshot,
+    RestoreDefaultsError, RestoreDefaultsScope, SettingsCallbacks, SettingsDismissReason,
+    SettingsDraft, SettingsSaveOutcome, SettingsSavedEvent, SettingsSnapshot,
 };
 use crate::model::*;
 use crate::shortcuts::{shortcut_hints, Platform};
@@ -105,10 +108,66 @@ impl TermPierApp {
         }
     }
 
+    /// 恢复默认确认与结果提示都只属于当前打开会话；离开设置窗口时清零。
+    fn clear_restore_defaults_ui(&mut self) {
+        self.restore_defaults_prompt = None;
+        self.restore_defaults_feedback = None;
+    }
+
     fn leave_settings_modal(&mut self) {
         self.settings_open = false;
+        self.clear_restore_defaults_ui();
         if self.active_workspace_host().is_some() {
             self.pending_focus_terminal = true;
+        }
+    }
+
+    /// 只向当前草稿请求 All 范围的确认令牌；不改草稿，不持久化，也不应用。
+    fn request_restore_defaults_confirmation(&mut self) {
+        let Some(draft) = self.settings_draft.as_ref() else {
+            return;
+        };
+        self.restore_defaults_prompt =
+            Some(draft.request_restore_defaults(RestoreDefaultsScope::All));
+        self.restore_defaults_feedback = None;
+    }
+
+    fn cancel_restore_defaults_confirmation(&mut self) {
+        self.restore_defaults_prompt = None;
+    }
+
+    /// 唯一确认入口：令牌交给 SettingsDraft 校验草稿身份与编辑修订。
+    /// Ok 时仅由核心把 All 默认值写进草稿，并把 requires_save 反馈给 UI；
+    /// 过期/错配时核心不写草稿，这里只显示可重新发起的失效提示。
+    fn confirm_restore_defaults_confirmation(&mut self) {
+        let Some(prompt) = self.restore_defaults_prompt.take() else {
+            return;
+        };
+        let Some(draft) = self.settings_draft.as_mut() else {
+            self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::DifferentDraft);
+            return;
+        };
+        match draft.confirm_restore_defaults(prompt) {
+            Ok(outcome) => {
+                // The draft changed as a unit; any old save error no longer
+                // describes the current editable configuration.
+                self.settings_error = None;
+                self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::Restored {
+                    requires_save: outcome.requires_save,
+                });
+            }
+            Err(RestoreDefaultsError::StaleConfirmation {
+                requested_at,
+                current_revision,
+            }) => {
+                self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::Stale {
+                    requested_at,
+                    current_revision,
+                });
+            }
+            Err(RestoreDefaultsError::DifferentDraft) => {
+                self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::DifferentDraft);
+            }
         }
     }
 
@@ -131,6 +190,9 @@ impl TermPierApp {
         let Some(mut draft) = self.settings_draft.take() else {
             return;
         };
+        // 点击“保存”明确以当前草稿为准：先收起仍在等待的恢复默认确认
+        // 与旧提示，成功/无改动后 leave_settings_modal 还会再次统一清理。
+        self.clear_restore_defaults_ui();
         let mut classified_error: Option<AppError> = None;
         let outcome = {
             let mut adapter = SettingsSaveAdapter {
@@ -186,6 +248,16 @@ impl TermPierApp {
     pub fn last_settings_saved(&self) -> Option<&SettingsSavedEvent> {
         self.settings_saved_event.as_ref()
     }
+
+    /// 设置窗口当前是否显示“恢复默认设置”的待确认条。
+    pub fn restore_defaults_confirmation_pending(&self) -> bool {
+        self.restore_defaults_prompt.is_some()
+    }
+
+    /// 设置窗口当前是否显示恢复默认的结果或失效提示。
+    pub fn has_restore_defaults_feedback(&self) -> bool {
+        self.restore_defaults_feedback.is_some()
+    }
 }
 
 impl TermPierApp {
@@ -202,6 +274,10 @@ impl TermPierApp {
         // not blocked by a long-lived borrow. Display still goes through
         // AppError/ErrorPresentation; the raw string failure text is never shown.
         let error = self.settings_error.clone();
+        // Copy transient restore-defaults UI state so the modal closures do not
+        // hold a long-lived borrow of self while other controls run.
+        let restore_prompt = self.restore_defaults_prompt;
+        let restore_feedback = self.restore_defaults_feedback.clone();
         let width = 660.0_f32;
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -211,6 +287,9 @@ impl TermPierApp {
         let mut keepalive = initial_keepalive;
         let mut close_reason: Option<SettingsDismissReason> = None;
         let mut save = false;
+        let mut request_restore_defaults = false;
+        let mut confirm_restore_defaults = false;
+        let mut cancel_restore_defaults = false;
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("设置").font(font_bold(22.0)).color(p.text));
@@ -223,7 +302,7 @@ impl TermPierApp {
             });
         });
         ui.label(
-            RichText::new("外观、终端字号、隐藏文件、布局恢复与平台快捷键提示。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认布局”是独立即时操作。其余设置项由对应功能批次补齐。")
+            RichText::new("外观、终端字号、隐藏文件、布局恢复与平台快捷键提示。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。其余设置项由对应功能批次补齐。")
                 .font(font_ui(11.8))
                 .color(p.text_muted),
         );
@@ -238,7 +317,7 @@ impl TermPierApp {
 
         let error_reserve = if error.is_some() { 190.0 } else { 0.0 };
         let scroll_h =
-            (ui.ctx().screen_rect().height() - 250.0 - error_reserve).clamp(220.0, 590.0);
+            (ui.ctx().screen_rect().height() - 265.0 - error_reserve).clamp(220.0, 590.0);
         ScrollArea::vertical()
             .id_salt("tp_settings_scroll")
             .auto_shrink([false, false])
@@ -246,6 +325,112 @@ impl TermPierApp {
             .show(ui, |ui| {
                 ui.set_width(width - 14.0);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                // ---- Restore defaults (draft only) ----
+                section_heading(ui, p, "默认设置");
+                ui.horizontal_wrapped(|ui| {
+                    let _ = ui.add_enabled_ui(restore_prompt.is_none(), |ui| {
+                        if secondary_button(ui, p, "恢复默认设置…")
+                            .on_hover_text("先弹出确认；确认后仅把全部设置项恢复为当前草稿的默认值，不会立即持久化或生效")
+                            .clicked()
+                        {
+                            request_restore_defaults = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new("只重置当前设置草稿的全部设置项；确认后仍需点击“保存”才生效。不删除连接、分组或布局。")
+                            .font(font_ui(11.2))
+                            .color(p.text_faint),
+                    );
+                });
+                if let Some(prompt) = restore_prompt {
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(p.accent_soft)
+                        .stroke(Stroke::new(1.0, p.accent))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(width - 70.0);
+                            ui.label(
+                                RichText::new("恢复默认设置？")
+                                    .font(font_bold(12.8))
+                                    .color(p.text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "确认后将当前草稿的全部设置项恢复为默认值（请求修订 {}）。确认只修改草稿，不会持久化或应用到有效配置；仍需点击“保存”才会生效。",
+                                        prompt.requested_revision()
+                                    ))
+                                    .font(font_ui(11.5))
+                                    .color(p.text_muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, p, "确认恢复默认").clicked() {
+                                    confirm_restore_defaults = true;
+                                }
+                                if secondary_button(ui, p, "取消恢复默认").clicked() {
+                                    cancel_restore_defaults = true;
+                                }
+                            });
+                        });
+                } else if let Some(feedback) = &restore_feedback {
+                    let (message, fill, stroke, ink) = match feedback {
+                        RestoreDefaultsFeedback::Restored { requires_save: true } => (
+                            "草稿已恢复为默认值，但仍需点击“保存”才会持久化并生效。"
+                                .to_string(),
+                            p.ok_soft,
+                            p.ok,
+                            p.ok,
+                        ),
+                        RestoreDefaultsFeedback::Restored { requires_save: false } => (
+                            "草稿已恢复为默认值；当前生效配置已是默认设置，无需保存。"
+                                .to_string(),
+                            p.accent_soft,
+                            p.accent,
+                            p.accent_text,
+                        ),
+                        RestoreDefaultsFeedback::Stale {
+                            requested_at,
+                            current_revision,
+                        } => (
+                            format!(
+                                "恢复默认确认已失效（确认时修订 {requested_at}，当前修订 {current_revision}）；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
+                            ),
+                            p.warn_soft,
+                            p.warn,
+                            p.warn,
+                        ),
+                        RestoreDefaultsFeedback::DifferentDraft => (
+                            "恢复默认确认不属于当前草稿；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
+                                .to_string(),
+                            p.warn_soft,
+                            p.warn,
+                            p.warn,
+                        ),
+                    };
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(width - 70.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(message.as_str())
+                                        .font(font_ui(11.8))
+                                        .color(ink),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+                }
+                ui.add_space(4.0);
 
                 // ---- Appearance ----
                 section_heading(ui, p, "外观");
@@ -517,6 +702,17 @@ impl TermPierApp {
                     editable.connection.keepalive_secs = keepalive;
                 }
             }
+            // A previous restore-defaults result no longer describes an
+            // edited draft. Any pending confirmation token is intentionally
+            // kept so SettingsDraft can reject it as stale if confirmed later.
+            self.restore_defaults_feedback = None;
+        }
+        if confirm_restore_defaults {
+            self.confirm_restore_defaults_confirmation();
+        } else if cancel_restore_defaults {
+            self.cancel_restore_defaults_confirmation();
+        } else if request_restore_defaults {
+            self.request_restore_defaults_confirmation();
         }
         if save {
             self.save_settings_draft(ui.ctx());

@@ -13,7 +13,7 @@ use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::settings::{
     SettingsSaveFailure, SettingsSection, SettingsSnapshot, SettingsValidationStage,
 };
-use termpier::model::{Settings, ThemeSetting};
+use termpier::model::{LayoutPrefs, Settings, ThemeSetting};
 use termpier::store::Store;
 
 struct Ui {
@@ -647,4 +647,377 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
     a.left_exact("设置");
     assert_open_draft_is_clean(&mut a.app, &base);
     assert!(b.app.settings_draft().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// M1-T14: real restore-default-settings confirmation in the settings modal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_explicit_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let base = baseline_settings();
+    seed(&run, &base);
+    let base_snapshot = snapshot(&base);
+    let default_snapshot = SettingsSnapshot::default();
+    let saved_layouts = {
+        let mut store = Store::open(&run.db_path, run.profile).unwrap();
+        let prefs = LayoutPrefs {
+            left_visible: false,
+            right_visible: true,
+            left_width: 310.0,
+            right_width: 260.0,
+        };
+        store.save_layout("layout-host", &prefs).unwrap();
+        store.load_layouts().unwrap()
+    };
+    assert_eq!(saved_layouts.len(), 1);
+    let mut u = Ui::new(run.clone());
+
+    u.left_exact("设置");
+    assert!(u.visible("恢复默认设置…"));
+    assert!(u.visible("恢复默认布局"));
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+
+    // Create a non-default draft, including a valid field outside the four
+    // legacy settings controls. Confirming Scope::All must reset all of it.
+    u.left_exact("深色");
+    u.left_exact("＋");
+    u.app
+        .settings_draft_mut()
+        .unwrap()
+        .draft_mut()
+        .appearance
+        .ui_scale_percent = 110;
+    u.settle();
+    let edited_snapshot = u.app.settings_draft().unwrap().draft().clone();
+    let prompt_revision = u.app.settings_draft().unwrap().edit_revision();
+    assert_eq!(edited_snapshot.appearance.theme, ThemeSetting::Dark);
+    assert_eq!(edited_snapshot.terminal.font_size, 17);
+    assert_eq!(edited_snapshot.appearance.ui_scale_percent, 110);
+    assert!(u.app.settings_draft().unwrap().dirty());
+
+    // Clicking the entry only requests confirmation: the edited draft, the
+    // effective settings and the store are all untouched.
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(u.visible("确认恢复默认"));
+    assert!(u.visible("取消恢复默认"));
+    assert!(u.has("恢复默认设置？"));
+    assert!(u.has("仍需点击“保存”"));
+    {
+        let draft = u.app.settings_draft().unwrap();
+        assert_eq!(draft.draft(), &edited_snapshot, "request must not reset");
+        assert_eq!(draft.baseline(), &base_snapshot);
+        assert_eq!(draft.edit_revision(), prompt_revision);
+    }
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert!(u.app.last_settings_saved().is_none());
+
+    // Explicit confirmation delegates to confirm_restore_defaults(All). It only
+    // writes the draft, reports that saving is still required, and never saves.
+    u.left_exact("确认恢复默认");
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+    assert!(u.visible("保存"));
+    assert!(u.visible("取消"));
+    assert!(u.has("草稿已恢复为默认值"));
+    assert!(u.has("仍需点击“保存”"));
+    assert!(u.visible("14 pt"));
+    {
+        let draft = u.app.settings_draft().unwrap();
+        assert_eq!(
+            draft.draft(),
+            &default_snapshot,
+            "Scope::All resets every section"
+        );
+        assert_eq!(draft.baseline(), &base_snapshot);
+        assert!(
+            draft.dirty(),
+            "defaults differ from the non-default effective baseline"
+        );
+        assert!(draft.errors().is_empty());
+        assert!(draft.last_failure().is_none());
+    }
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert_eq!(
+        Store::open(&run.db_path, run.profile)
+            .unwrap()
+            .load_layouts()
+            .unwrap(),
+        saved_layouts,
+        "restore-default-settings must not clear per-host layout preferences"
+    );
+    assert!(u.app.last_settings_saved().is_none());
+    assert!(u.app.last_settings_error().is_none());
+    assert!(!u.has("设置已保存并应用"));
+
+    // Only the explicit save button commits the restored draft.
+    u.left_exact("保存");
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert_eq!(u.app.effective_settings(), &Settings::default());
+    assert_eq!(stored(&run), Settings::default());
+    let event = u
+        .app
+        .last_settings_saved()
+        .expect("saving the restored draft emits a real saved event");
+    assert_eq!(event.revision, 1);
+    assert_eq!(event.snapshot, default_snapshot);
+    assert!(!u.has("仍需点击“保存”"));
+
+    // Reopening is clean from the now-default effective settings.
+    u.left_exact("设置");
+    assert_open_draft_is_clean(&mut u.app, &Settings::default());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+
+    // “恢复默认布局” stays an independent immediate action: no second
+    // confirmation is required, layouts are cleared now, and settings are
+    // neither reset nor saved by it.
+    u.left_exact("恢复默认布局");
+    assert!(u.has("已恢复所有主机的默认布局"));
+    assert!(
+        Store::open(&run.db_path, run.profile)
+            .unwrap()
+            .load_layouts()
+            .unwrap()
+            .is_empty(),
+        "the separate layout button still clears layouts immediately"
+    );
+    assert!(u.app.settings_draft().is_some());
+    assert_eq!(u.app.effective_settings(), &Settings::default());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+}
+
+#[test]
+fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let base = baseline_settings();
+    seed(&run, &base);
+    let mut u = Ui::new(run.clone());
+
+    u.left_exact("设置");
+    u.left_exact("深色");
+    u.left_exact("＋");
+    let edited_snapshot = u.app.settings_draft().unwrap().draft().clone();
+    let edited_revision = u.app.settings_draft().unwrap().edit_revision();
+
+    // Cancel the confirmation: only the confirmation token disappears.
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    assert!(u.visible("确认恢复默认"));
+    u.left_exact("取消恢复默认");
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+    assert!(u.visible("恢复默认设置…"));
+    {
+        let draft = u.app.settings_draft().unwrap();
+        assert_eq!(
+            draft.draft(),
+            &edited_snapshot,
+            "cancel confirmation keeps the draft"
+        );
+        assert_eq!(draft.edit_revision(), edited_revision);
+        assert!(draft.dirty());
+    }
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert!(u.app.last_settings_saved().is_none());
+
+    // Esc while a confirmation is open still closes the settings modal and
+    // clears both the pending token and transient feedback.
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    u.key(Key::Escape, Mods::default());
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.has("确认恢复默认"));
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    u.left_exact("设置");
+    assert_open_draft_is_clean(&mut u.app, &base);
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+
+    // Header close with a pending confirmation discards the draft and state.
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    u.left_exact("关闭");
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+
+    // Footer cancel (distinct from 取消恢复默认) discards the draft and state.
+    u.left_exact("设置");
+    u.left_exact("深色");
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    u.left_exact("取消");
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert!(u.app.last_settings_saved().is_none());
+
+    // A confirmed result hint is also transient: Esc clears it with the draft.
+    u.left_exact("设置");
+    u.left_exact("恢复默认设置…");
+    u.left_exact("确认恢复默认");
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(u.app.has_restore_defaults_feedback());
+    assert!(u.has("仍需点击“保存”"));
+    u.key(Key::Escape, Mods::default());
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.has("仍需点击“保存”"));
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+}
+
+#[test]
+fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let base = baseline_settings();
+    seed(&run, &base);
+    let base_snapshot = snapshot(&base);
+    let default_snapshot = SettingsSnapshot::default();
+    let mut u = Ui::new(run.clone());
+
+    u.left_exact("设置");
+    u.left_exact("深色");
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    let prompt_revision = u.app.settings_draft().unwrap().edit_revision();
+
+    // The user edits the draft before confirming. This bumps the edit revision
+    // of the real SettingsDraft, so the outstanding prompt is stale even
+    // though returning the theme makes the draft equal to the baseline again.
+    u.left_exact("浅色");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    {
+        let draft = u.app.settings_draft().unwrap();
+        assert!(draft.edit_revision() > prompt_revision);
+        assert_eq!(draft.draft(), &base_snapshot);
+        assert!(!draft.dirty());
+    }
+
+    // Confirming the stale prompt must be rejected by SettingsDraft; no
+    // default value may be written to the draft, effective state or store.
+    u.left_exact("确认恢复默认");
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(u.app.has_restore_defaults_feedback());
+    assert!(u.has("恢复默认确认已失效"));
+    assert!(u.has("未应用默认值"));
+    assert!(u.visible("恢复默认设置…"));
+    assert!(!u.visible("确认恢复默认"));
+    {
+        let draft = u.app.settings_draft().unwrap();
+        assert_eq!(
+            draft.draft(),
+            &base_snapshot,
+            "stale confirm leaves draft exactly as edited"
+        );
+        assert_eq!(draft.baseline(), &base_snapshot);
+        assert!(draft.errors().is_empty());
+        assert!(draft.last_failure().is_none());
+    }
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert!(u.app.last_settings_saved().is_none());
+
+    // Reissuing takes a fresh prompt at the current revision. Only this fresh
+    // confirmation applies Scope::All defaults to the draft.
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    u.left_exact("确认恢复默认");
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(u.app.has_restore_defaults_feedback());
+    assert!(u.has("草稿已恢复为默认值"));
+    assert!(u.has("仍需点击“保存”"));
+    assert_eq!(u.app.settings_draft().unwrap().draft(), &default_snapshot);
+    assert_eq!(u.app.effective_settings(), &base);
+    assert_eq!(stored(&run), base);
+    assert!(u.app.last_settings_saved().is_none());
+
+    u.left_exact("保存");
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert_eq!(u.app.effective_settings(), &Settings::default());
+    assert_eq!(stored(&run), Settings::default());
+    let event = u
+        .app
+        .last_settings_saved()
+        .expect("fresh confirmation + save succeeds");
+    assert_eq!(event.revision, 1);
+    assert_eq!(event.snapshot, default_snapshot);
+}
+
+#[test]
+fn save_success_discards_unconfirmed_restore_defaults_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let base = baseline_settings();
+    seed(&run, &base);
+    let mut u = Ui::new(run.clone());
+
+    u.left_exact("设置");
+    u.left_exact("＋");
+    u.left_exact("恢复默认设置…");
+    assert!(u.app.restore_defaults_confirmation_pending());
+    assert!(u.visible("确认恢复默认"));
+
+    // Save acts on the current edited draft, not on the unconfirmed defaults.
+    // The successful save must also clear the pending confirmation state.
+    u.left_exact("保存");
+    let expected = Settings {
+        theme: ThemeSetting::Light,
+        terminal_font_size: 17,
+        show_hidden_files: true,
+        ssh_keepalive_secs: 45,
+        hosts_recent_first: true,
+    };
+    assert!(u.app.settings_draft().is_none());
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert_eq!(u.app.effective_settings(), &expected);
+    assert_eq!(stored(&run), expected);
+    let event = u
+        .app
+        .last_settings_saved()
+        .expect("unconfirmed draft saved explicitly");
+    assert_eq!(event.revision, 1);
+    assert_eq!(event.snapshot, snapshot(&expected));
+
+    u.left_exact("设置");
+    assert_open_draft_is_clean(&mut u.app, &expected);
+    assert!(!u.app.restore_defaults_confirmation_pending());
+    assert!(!u.app.has_restore_defaults_feedback());
+    assert!(!u.visible("确认恢复默认"));
+    assert!(!u.has("草稿已恢复为默认值"));
 }
