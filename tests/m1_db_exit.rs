@@ -424,3 +424,42 @@ fn legacy_database_configs_and_files_survive_without_any_database_surface() {
     let again = Store::open(&run.db_path, run.profile).unwrap();
     assert_eq!(again.load_config().unwrap(), saved);
 }
+
+#[test]
+fn cold_start_normal_profile_is_empty_not_demo_and_private_by_default() {
+    use termpier::m1::errors::{
+        DEFAULT_LOGIN_REQUIRED, DEFAULT_TELEMETRY_ENABLED, DEFAULT_THIRD_PARTY_DATA_SHARING,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let db_path = run.db_path.clone();
+    let stored_profile = run.profile;
+    assert!(
+        !run.demo,
+        "normal cold start must not implicitly enable demo"
+    );
+    let u = Ui::new(run);
+    assert!(
+        !u.visible("演示模式"),
+        "normal cold start must not render the demo badge"
+    );
+    assert!(
+        u.visible("尚未添加主机  ▾"),
+        "new normal profile starts with no hosts"
+    );
+    assert!(no_database_ui(&u), "cold start shows no database entry");
+
+    let store = Store::open(&db_path, stored_profile).unwrap();
+    let config = store.load_config().unwrap();
+    assert!(config.ssh_hosts.is_empty(), "no real/demo host preloaded");
+    assert!(config.groups.is_empty(), "no demo groups seeded");
+    assert!(config.db_configs.is_empty(), "no database config seeded");
+    assert_eq!(
+        store.schema_version().unwrap(),
+        termpier::store::SCHEMA_VERSION
+    );
+    assert!(!DEFAULT_TELEMETRY_ENABLED);
+    assert!(!DEFAULT_LOGIN_REQUIRED);
+    assert!(!DEFAULT_THIRD_PARTY_DATA_SHARING);
+    eprintln!("M1_T01_COLD_START_OK normal_empty=true not_demo=true no_database=true privacy_defaults_off=true");
+}
