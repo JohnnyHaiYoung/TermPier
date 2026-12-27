@@ -13,6 +13,7 @@ mod real_ops;
 mod real_sftp;
 mod real_ssh;
 mod real_transfer;
+pub mod recovery;
 #[cfg(debug_assertions)]
 mod selftest;
 mod settings_ui;
@@ -343,7 +344,7 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "TermPier",
         native_options,
-        Box::new(move |cc| Ok(Box::new(TermPierApp::new(cc, run_config)?))),
+        Box::new(move |cc| Ok(Box::new(recovery::RecoveryApp::new(cc, run_config)?))),
     )
 }
 
@@ -650,12 +651,20 @@ fn shortcut_action_allowed_in_focus(action: ShortcutAction, focus: FocusRegion) 
 
 impl TermPierApp {
     pub fn new(cc: &CreationContext<'_>, run: RunConfig) -> InitResult<Self> {
-        let fonts = theme::install_fonts(&cc.egui_ctx);
-        let store = Store::open(&run.db_path, run.profile)
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-        let config = store
-            .load_config()
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+        Self::new_with_egui_context(&cc.egui_ctx, run)
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
+    }
+
+    /// Shared startup used by the public `new` and by the startup recovery
+    /// wrapper. Returns the typed store error so corrupt-database startup
+    /// failures can be offered a verified recovery without guessing from text.
+    pub(crate) fn new_with_egui_context(
+        egui_ctx: &Context,
+        run: RunConfig,
+    ) -> Result<Self, StoreError> {
+        let fonts = theme::install_fonts(egui_ctx);
+        let store = Store::open(&run.db_path, run.profile)?;
+        let config = store.load_config()?;
         let settings = store.load_settings().unwrap_or_default().sanitized();
         let saved_queries = store.load_saved_queries().unwrap_or_default();
         let layouts = store.load_layouts().unwrap_or_default();
@@ -694,7 +703,7 @@ impl TermPierApp {
             Ok(None) | Err(_) => default_shortcut_settings(&actions.registry, platform),
         };
         let app = Self {
-            brand_mark: cc.egui_ctx.load_texture(
+            brand_mark: egui_ctx.load_texture(
                 "TermPier",
                 egui::ColorImage::from_rgba_unmultiplied(
                     [APP_ICON.width as usize, APP_ICON.height as usize],
@@ -702,7 +711,7 @@ impl TermPierApp {
                 ),
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
-            egui_ctx: cc.egui_ctx.clone(),
+            egui_ctx: egui_ctx.clone(),
             config,
             real_ssh: RealSshUi::default(),
             config_requires_refresh: false,
