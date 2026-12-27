@@ -4,6 +4,8 @@
 
 use super::widgets::chip;
 use super::*;
+use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::ids::{ConnectionGeneration, OperationId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::monitor::{
     self, DockerAvailability, DockerStat, MonitorContainersData, MonitorFastData, MonitorLogSource,
@@ -89,6 +91,8 @@ pub(super) struct ProcessSignalDialogUi {
     pub args: String,
     pub action: ProcessSignalAction,
     pub error: Option<String>,
+    /// One-shot confirmation token for this exact process identity/generation.
+    pub confirmation: Option<ConfirmToken>,
 }
 
 #[derive(Clone)]
@@ -96,6 +100,8 @@ pub(super) struct AwaitingSignalUi {
     pub request_id: u64,
     pub identity: ProcessIdentity,
     pub process_name: String,
+    /// SubmissionGate operation settled by MonitorSignalResult.
+    pub operation_id: Option<OperationId>,
 }
 
 #[derive(Clone)]
@@ -292,6 +298,7 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|d| d.host_id == host_id)
         {
+            self.cancel_monitor_signal_confirmation();
             self.real_ssh.monitor_signal_dialog = None;
         }
     }
@@ -430,6 +437,15 @@ impl TermPierApp {
                 if awaiting.request_id != request_id {
                     ui.awaiting_signal = Some(awaiting);
                     return;
+                }
+                if let Some(operation_id) = awaiting.operation_id.clone() {
+                    if outcome == ProcessSignalOutcome::Accepted {
+                        let _ = self.submission_gate.settle_success(&operation_id);
+                    } else {
+                        let _ = self
+                            .submission_gate
+                            .settle_failure(&operation_id, ErrorCategory::TargetConflict);
+                    }
                 }
                 ui.process_message = Some(message.clone());
                 match (&action, &outcome) {
@@ -693,6 +709,68 @@ impl TermPierApp {
         }
     }
 
+    /// Bind a signal dialog to its exact target: host, generation, process
+    /// identity (boot_id/pid/uid/start_ticks), action, name/args and status.
+    fn monitor_signal_binding(dialog: &ProcessSignalDialogUi) -> Option<ConfirmBinding> {
+        let generation = ConnectionGeneration::new(dialog.generation).ok()?;
+        use sha2::{Digest, Sha256};
+        let material = format!(
+            "monitor.signal|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            dialog.host_id,
+            dialog.generation,
+            dialog.identity.boot_id,
+            dialog.identity.pid,
+            dialog.identity.uid,
+            dialog.identity.start_ticks,
+            dialog.action.label(),
+            dialog.process_name,
+            dialog.args
+        );
+        let digest = Sha256::digest(material.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "monitor.signal",
+            format!(
+                "monitor.signal:{}:{}:{}:{}:{}:{}:{}",
+                dialog.action.label(),
+                dialog.host_id,
+                dialog.generation,
+                dialog.identity.boot_id,
+                dialog.identity.pid,
+                dialog.identity.uid,
+                dialog.identity.start_ticks
+            ),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the currently open process-signal confirmation.
+    pub fn pending_monitor_signal_binding(&self) -> Option<ConfirmBinding> {
+        Self::monitor_signal_binding(self.real_ssh.monitor_signal_dialog.as_ref()?)
+    }
+
+    /// SubmissionGate state for a process-signal binding.
+    pub fn monitor_signal_submission_state(
+        &self,
+        binding: &ConfirmBinding,
+    ) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
+    fn cancel_monitor_signal_confirmation(&mut self) {
+        let token = self
+            .real_ssh
+            .monitor_signal_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.confirmation.clone());
+        if let Some(token) = token {
+            self.confirm_gate.cancel(&token);
+        }
+    }
+
     fn real_monitor_open_signal_dialog(
         &mut self,
         host_id: &str,
@@ -708,7 +786,7 @@ impl TermPierApp {
         else {
             return;
         };
-        self.real_ssh.monitor_signal_dialog = Some(ProcessSignalDialogUi {
+        let mut dialog = ProcessSignalDialogUi {
             host_id: host_id.to_string(),
             host_label: self.real_transfer_host_label(host_id),
             generation,
@@ -717,7 +795,17 @@ impl TermPierApp {
             args,
             action: ProcessSignalAction::Term,
             error: None,
+            confirmation: None,
+        };
+        dialog.confirmation = Self::monitor_signal_binding(&dialog).map(|binding| {
+            self.confirm_gate.open(
+                binding.action,
+                binding.target,
+                binding.generation,
+                binding.version,
+            )
         });
+        self.real_ssh.monitor_signal_dialog = Some(dialog);
     }
 
     fn real_monitor_open_kill_dialog(&mut self, host_id: &str) {
@@ -749,7 +837,7 @@ impl TermPierApp {
             })
             .map(|p| p.args.clone())
             .unwrap_or_default();
-        self.real_ssh.monitor_signal_dialog = Some(ProcessSignalDialogUi {
+        let mut dialog = ProcessSignalDialogUi {
             host_id: host_id.to_string(),
             host_label: self.real_transfer_host_label(host_id),
             generation,
@@ -758,7 +846,17 @@ impl TermPierApp {
             args,
             action: ProcessSignalAction::Kill,
             error: None,
+            confirmation: None,
+        };
+        dialog.confirmation = Self::monitor_signal_binding(&dialog).map(|binding| {
+            self.confirm_gate.open(
+                binding.action,
+                binding.target,
+                binding.generation,
+                binding.version,
+            )
         });
+        self.real_ssh.monitor_signal_dialog = Some(dialog);
     }
 
     fn real_monitor_send_signal(
@@ -799,13 +897,17 @@ impl TermPierApp {
             request_id,
             identity,
             process_name,
+            operation_id: None,
         });
         ui.process_message = Some(format!("正在向远端发送 {}…", action.label()));
         true
     }
 
     pub(super) fn real_monitor_dismiss_signal_dialog(&mut self) -> bool {
-        if self.real_ssh.monitor_signal_dialog.take().is_some() {
+        if let Some(dialog) = self.real_ssh.monitor_signal_dialog.take() {
+            if let Some(token) = &dialog.confirmation {
+                self.confirm_gate.cancel(token);
+            }
             return true;
         }
         false
@@ -1656,20 +1758,87 @@ impl TermPierApp {
                     });
                 });
             if cancel {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
                 // read-only cancel; no signal
             } else if confirm {
-                if self.real_monitor_send_signal(
-                    &dialog.host_id,
-                    dialog.generation,
-                    dialog.identity.clone(),
-                    dialog.process_name.clone(),
-                    dialog.action,
-                ) {
-                    // awaiting result event; dialog closes
-                } else {
-                    dialog.error = Some(
-                        "无法发送结束请求：连接代际已变化/SSH 未连接/身份不可复核".to_string(),
-                    );
+                let binding = Self::monitor_signal_binding(&dialog);
+                let token = dialog.confirmation.clone();
+                let mut keep_dialog = true;
+                match (binding, token) {
+                    (Some(binding), Some(token)) => {
+                        match self.confirm_gate.validate(&token, &binding) {
+                            Ok(()) => match self.submission_gate.begin(&binding) {
+                                SubmissionDecision::Started(operation_id) => {
+                                    if self.real_monitor_send_signal(
+                                        &dialog.host_id,
+                                        dialog.generation,
+                                        dialog.identity.clone(),
+                                        dialog.process_name.clone(),
+                                        dialog.action,
+                                    ) {
+                                        if let Some(ui) =
+                                            self.real_ssh.monitor_hosts.get_mut(&dialog.host_id)
+                                        {
+                                            if let Some(awaiting) = ui.awaiting_signal.as_mut() {
+                                                awaiting.operation_id = Some(operation_id);
+                                            }
+                                        }
+                                        self.confirm_gate.cancel(&token);
+                                        keep_dialog = false;
+                                    } else {
+                                        let _ = self.submission_gate.settle_failure(
+                                            &operation_id,
+                                            ErrorCategory::ConfigError,
+                                        );
+                                        self.confirm_gate.cancel(&token);
+                                        dialog.confirmation = Self::monitor_signal_binding(&dialog)
+                                            .map(|binding| {
+                                                self.confirm_gate.open(
+                                                    binding.action,
+                                                    binding.target,
+                                                    binding.generation,
+                                                    binding.version,
+                                                )
+                                            });
+                                        dialog.error = Some(
+                                            "无法发送结束请求：连接代际已变化/SSH 未连接/身份不可复核"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    self.confirm_gate.cancel(&token);
+                                    dialog.confirmation = None;
+                                    dialog.error = Some(
+                                        "该信号请求已提交或结果未确认，本次不会重复发送；请取消后继续观察进程状态。"
+                                            .to_string(),
+                                    );
+                                }
+                            },
+                            Err(_) => {
+                                self.confirm_gate.cancel(&token);
+                                dialog.confirmation = None;
+                                dialog.error = Some(
+                                    "信号确认已失效（目标进程、启动标识或连接代际已变化），未发送任何信号；请重新打开确认。"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(token) = &dialog.confirmation {
+                            self.confirm_gate.cancel(token);
+                        }
+                        dialog.confirmation = None;
+                        dialog.error = Some(
+                            "信号确认令牌缺失或无效，未发送任何信号；请取消后重新打开确认。"
+                                .to_string(),
+                        );
+                    }
+                }
+                if keep_dialog {
                     self.real_ssh.monitor_signal_dialog = Some(dialog);
                 }
             } else {

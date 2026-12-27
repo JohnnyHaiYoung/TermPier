@@ -5,9 +5,10 @@
 
 mod b02_support;
 
-use b02_support::{ServerConfig, TestSshServer, WriteSftpFs};
+use b02_support::{ExecResponder, ExecResponseSpec, ServerConfig, TestSshServer, WriteSftpFs};
 use eframe::App;
 use egui::{vec2, Context, Event, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -451,6 +452,201 @@ fn sftp_overwrite_save_is_bound_to_target_snapshot_and_gated_once() {
         Some(b"SOURCE-OLD".as_slice()),
         "overwrite must affect only the confirmed target"
     );
+
+    match previous {
+        Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn transfer_conflict_overwrite_is_bound_and_gated_once() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/remote 文件.txt", b"REMOTE-DATA", 0o644);
+    let server = TestSshServer::start(ServerConfig {
+        write_fs: Some(Arc::clone(&fs)),
+        ..Default::default()
+    });
+    let local = tempfile::tempdir().unwrap();
+    let upload = local.path().join("remote 文件.txt");
+    std::fs::write(&upload, b"UPLOAD-NEW\n").unwrap();
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "m1-transfer-conflict-gate");
+    login_host_and_accept_host_key(&mut u, &server);
+    open_sftp_browser(&mut u);
+    u.pump(8, |ui| ui.has("/home/dev") && ui.visible("remote 文件.txt"));
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("上传文件…"));
+    u.left("上传文件…");
+    u.pump(3, |ui| {
+        ui.visible("确认上传") && ui.has("远端目标目录：/home/dev")
+    });
+    u.left("本地文件或目录路径");
+    u.text(&upload.display().to_string());
+    u.left("确认上传");
+    u.pump(8, |ui| {
+        ui.has("同名冲突") && ui.visible("覆盖") && ui.visible("改名保存") && ui.visible("跳过")
+    });
+
+    let binding = u
+        .app
+        .pending_transfer_conflict_binding()
+        .expect("transfer conflict overwrite must carry a ConfirmBinding");
+    assert_eq!(binding.action, "sftp.transfer.overwrite");
+    assert!(
+        binding.target.ends_with(":/home/dev/remote 文件.txt"),
+        "target must bind the exact conflicting target: {}",
+        binding.target
+    );
+    assert!(binding.generation.get() >= 1);
+    assert_ne!(binding.version, 0, "conflict snapshot must yield a version");
+    assert_eq!(u.app.transfer_conflict_submission_state(&binding), None);
+    assert!(u.app.active_confirmation_count() >= 1);
+
+    // Same-frame double click on "覆盖" must submit one overwrite decision;
+    // the existing worker conflict protocol remains unchanged.
+    u.rapid_double_left("覆盖");
+    u.pump(10, |ui| {
+        fs.lock()
+            .unwrap()
+            .file_data("/home/dev/remote 文件.txt")
+            .as_deref()
+            == Some(b"UPLOAD-NEW\n".as_slice())
+            && ui.has("上传 · 已完成")
+    });
+    assert_eq!(
+        u.app.transfer_conflict_submission_state(&binding),
+        Some(OperationState::Succeeded)
+    );
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert!(u.app.pending_transfer_conflict_binding().is_none());
+    assert!(!u.has("同名冲突"));
+
+    match previous {
+        Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+const BOOT: &str = "11111111-2222-3333-4444-555555555555";
+
+fn monitor_fixture_responder(fast_n: Arc<AtomicUsize>) -> ExecResponder {
+    ExecResponder::new(move |cmd| {
+        if cmd.contains("#TP_STAT") {
+            let n = fast_n.fetch_add(1, Ordering::SeqCst);
+            let (work, idle, rx, tx, up) = if n == 0 {
+                (100, 300, 1000, 2000, "100.0")
+            } else {
+                (200, 400, 4000, 5000, "103.0")
+            };
+            return ExecResponseSpec::stdout(format!(
+                "#TP_STAT\ncpu  {work} 0 0 {idle} 0 0 0 0 0 0\n#TP_MEM\nMemTotal: 1000000 kB\nMemAvailable: 400000 kB\n#TP_NET\nInter-|Receive\n face|bytes\n  eth0: {rx} 10 0 0 0 0 0 0 {tx} 10 0 0 0 0 0 0\n#TP_UPTIME\n{up} 0.0\n#TP_BOOT\n{BOOT}\n#TP_LOAD\n0.10 0.20 0.30 1/100 123\n#TP_CLK\n100\n#TP_END\n"
+            ));
+        }
+        if cmd.contains("#TP_PS_BEGIN") {
+            let mut stat = vec!["0".to_string(); 24];
+            stat[0] = "S".into();
+            stat[1] = "1".into();
+            stat[11] = "10".into();
+            stat[12] = "5".into();
+            stat[19] = "777".into();
+            stat[21] = "100".into();
+            return ExecResponseSpec::stdout(format!(
+                "#TP_PS_BEGIN\nS\t4242\t(sleep) {}\nU\t4242\t1000\nC\t4242\tsleep 30\n#TP_PS_END\n",
+                stat.join(" ")
+            ));
+        }
+        if cmd.contains("#TP_UNAME") {
+            return ExecResponseSpec::stdout(format!(
+                "#TP_UNAME\nLinux 6.1.0-test x86_64\n#TP_HOST\nedge-test\n#TP_OS\nPRETTY_NAME=\"Alpine Linux 3.20\"\n#TP_BOOT\n{BOOT}\n#TP_UPTIME\n1234.0 1.0\n#TP_DF\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 1000000 400000 600000 40% /\n#TP_SYSTEMD\nTP_SYSTEMD=yes\nssh.service loaded active running OpenSSH server\nTP_SYSTEMD_RC=0\n#TP_END\n"
+            ));
+        }
+        if cmd.contains("docker container ls") {
+            return ExecResponseSpec::stdout("#TP_DOCKER_BEGIN\nTP_CONTEXT_HOST=unix:///var/run/docker.sock\nabc123def456\tweb\tnginx:latest\trunning\tUp 2 minutes\t0.0.0.0:8080->80/tcp\n#TP_DOCKER_LS_RC=0\n#TP_END\n");
+        }
+        if cmd.contains("pidfd_send_signal") {
+            return ExecResponseSpec::stdout("TP_SIGNAL_SENT pidfd\n");
+        }
+        ExecResponseSpec::exit(127, "unexpected exec")
+    })
+}
+
+#[test]
+fn monitor_signal_confirmation_is_bound_and_gated_once() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
+    let server = TestSshServer::start(ServerConfig {
+        exec_responder: Some(monitor_fixture_responder(Arc::new(AtomicUsize::new(0)))),
+        ..Default::default()
+    });
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "m1-monitor-signal-gate");
+    login_host_and_accept_host_key(&mut u, &server);
+    u.pump(10, |ui| ui.has("实时 Linux 监控"));
+    u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
+    u.left("进程");
+    u.pump(9, |ui| ui.has("进程 CPU 口径") && ui.has("sleep"));
+    left_contains(&mut u, "sleep");
+    u.pump(4, |ui| ui.visible("结束进程…"));
+    u.left("结束进程…");
+    u.pump(3, |ui| {
+        ui.visible("确认发送 TERM") && ui.visible("结束进程确认（TERM）")
+    });
+    assert!(u.has("boot_id"));
+    assert!(u.has("pidfd_send_signal"));
+
+    let binding = u
+        .app
+        .pending_monitor_signal_binding()
+        .expect("signal confirmation must carry a ConfirmBinding");
+    assert_eq!(binding.action, "monitor.signal");
+    assert!(
+        binding.target.contains("TERM")
+            && binding.target.contains("4242")
+            && binding.target.contains(BOOT),
+        "signal target must bind action/host/generation/process identity: {}",
+        binding.target
+    );
+    assert!(binding.generation.get() >= 1);
+    assert_ne!(
+        binding.version, 0,
+        "process identity snapshot must yield a version"
+    );
+    assert_eq!(u.app.monitor_signal_submission_state(&binding), None);
+    assert!(u.app.active_confirmation_count() >= 1);
+
+    let signals_before = server
+        .snapshot()
+        .exec_commands
+        .iter()
+        .filter(|c| c.contains("pidfd_send_signal"))
+        .count();
+    u.rapid_double_left("确认发送 TERM");
+    u.pump(6, |ui| ui.has("已发送 TERM"));
+    assert_eq!(
+        server
+            .snapshot()
+            .exec_commands
+            .iter()
+            .filter(|c| c.contains("pidfd_send_signal"))
+            .count(),
+        signals_before + 1,
+        "same-frame double click must send exactly one TERM"
+    );
+    assert_eq!(
+        u.app.monitor_signal_submission_state(&binding),
+        Some(OperationState::Succeeded),
+        "real MonitorSignalResult Accepted must settle the gate operation"
+    );
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert!(u.app.pending_monitor_signal_binding().is_none());
+    assert!(!u.visible("确认发送 TERM"));
 
     match previous {
         Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),

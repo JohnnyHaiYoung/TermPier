@@ -2,6 +2,8 @@
 //! in-panel task progress/controls. All network/file IO stays in the worker.
 
 use super::*;
+use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::ids::ConnectionGeneration;
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_transfer::{
     SftpConflictResolution, SftpTransferKind, SftpTransferPhase, SftpTransferResult,
@@ -50,12 +52,15 @@ pub(super) struct TransferDialogUi {
 pub(super) struct TransferConflictUi {
     pub host_id: String,
     pub host_label: String,
+    pub generation: u64,
     pub transfer_id: u64,
     pub name: String,
     pub source_path: String,
     pub target_path: String,
     pub target_is_local: bool,
     pub size: Option<u64>,
+    /// One-shot confirmation token for overwriting this exact conflict target.
+    pub confirmation: Option<ConfirmToken>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -334,11 +339,61 @@ impl TermPierApp {
         }
     }
 
+    /// Bind a transfer-conflict overwrite to the host/generation/transfer id,
+    /// source and target (local vs remote) plus the conflict metadata.
+    fn transfer_conflict_overwrite_binding(
+        conflict: &TransferConflictUi,
+    ) -> Option<ConfirmBinding> {
+        let generation = ConnectionGeneration::new(conflict.generation).ok()?;
+        use sha2::{Digest, Sha256};
+        let material = format!(
+            "sftp.transfer.overwrite|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            conflict.host_id,
+            conflict.generation,
+            conflict.transfer_id,
+            conflict.name,
+            conflict.source_path,
+            conflict.target_path,
+            conflict.target_is_local,
+            conflict.size
+        );
+        let digest = Sha256::digest(material.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "sftp.transfer.overwrite",
+            format!(
+                "transfer.overwrite:{}:{}:{}:{}:{}",
+                conflict.host_id,
+                conflict.generation,
+                conflict.transfer_id,
+                conflict.target_is_local,
+                conflict.target_path
+            ),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the current transfer-conflict overwrite confirmation.
+    pub fn pending_transfer_conflict_binding(&self) -> Option<ConfirmBinding> {
+        Self::transfer_conflict_overwrite_binding(self.real_ssh.transfer_conflicts.first()?)
+    }
+
+    /// SubmissionGate state for a transfer-conflict overwrite binding.
+    pub fn transfer_conflict_submission_state(
+        &self,
+        binding: &ConfirmBinding,
+    ) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
     pub(super) fn real_transfer_decide(
         &mut self,
         transfer_id: u64,
         resolution: SftpConflictResolution,
-    ) {
+    ) -> bool {
         let active = self.runtime.operation_ledger().iter().any(|operation| {
             operation.kind == BackgroundOperationKind::SftpTransfer
                 && operation.is_active()
@@ -347,14 +402,15 @@ impl TermPierApp {
                     .is_some_and(|request| request.get() == transfer_id)
         });
         if !active {
-            return;
+            return false;
         }
         if let Some(worker) = self.real_ssh.worker.as_ref() {
-            let _ = worker.send(SshCommand::SftpConflictDecision {
+            return worker.send(SshCommand::SftpConflictDecision {
                 transfer_id,
                 resolution,
             });
         }
+        false
     }
 
     pub(super) fn real_transfer_on_event(&mut self, event: SshEvent) {
@@ -502,16 +558,28 @@ impl TermPierApp {
                     .iter()
                     .any(|c| c.transfer_id == transfer_id && c.target_path == target_path)
                 {
-                    self.real_ssh.transfer_conflicts.push(TransferConflictUi {
+                    let mut conflict = TransferConflictUi {
                         host_id,
                         host_label,
+                        generation,
                         transfer_id,
                         name,
                         source_path,
                         target_path,
                         target_is_local,
                         size,
-                    });
+                        confirmation: None,
+                    };
+                    conflict.confirmation = Self::transfer_conflict_overwrite_binding(&conflict)
+                        .map(|binding| {
+                            self.confirm_gate.open(
+                                binding.action,
+                                binding.target,
+                                binding.generation,
+                                binding.version,
+                            )
+                        });
+                    self.real_ssh.transfer_conflicts.push(conflict);
                 }
             }
             SshEvent::SftpTransferFinished {
@@ -548,6 +616,16 @@ impl TermPierApp {
                             ledger.cancel_request(&key, BackgroundOperationKind::SftpTransfer);
                         }
                     }
+                }
+                let removed_tokens: Vec<ConfirmToken> = self
+                    .real_ssh
+                    .transfer_conflicts
+                    .iter()
+                    .filter(|c| c.transfer_id == transfer_id)
+                    .filter_map(|c| c.confirmation.clone())
+                    .collect();
+                for token in removed_tokens {
+                    self.confirm_gate.cancel(&token);
                 }
                 self.real_ssh
                     .transfer_conflicts
@@ -608,6 +686,16 @@ impl TermPierApp {
                 task.state = TransferTaskState::Failed;
                 task.message = format!("传输中断：{reason}；未完成的目标不会被当作完整文件");
             }
+        }
+        let removed_tokens: Vec<ConfirmToken> = self
+            .real_ssh
+            .transfer_conflicts
+            .iter()
+            .filter(|c| c.host_id == host_id)
+            .filter_map(|c| c.confirmation.clone())
+            .collect();
+        for token in removed_tokens {
+            self.confirm_gate.cancel(&token);
         }
         self.real_ssh
             .transfer_conflicts
@@ -925,7 +1013,7 @@ impl TermPierApp {
             self.real_ssh.transfer_dialog = Some(dialog);
         }
 
-        if let Some(conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
+        if let Some(mut conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
             let mut decision: Option<SftpConflictResolution> = None;
             egui::Window::new("同名冲突")
                 .id(egui::Id::new("tp_real_transfer_conflict"))
@@ -966,8 +1054,97 @@ impl TermPierApp {
                     });
                 });
             if let Some(decision) = decision {
-                self.real_ssh.transfer_conflicts.remove(0);
-                self.real_transfer_decide(conflict.transfer_id, decision);
+                if matches!(decision, SftpConflictResolution::Overwrite) {
+                    let binding = Self::transfer_conflict_overwrite_binding(&conflict);
+                    let token = conflict.confirmation.clone();
+                    let mut keep_conflict = false;
+                    match (binding, token) {
+                        (Some(binding), Some(token)) => {
+                            match self.confirm_gate.validate(&token, &binding) {
+                                Ok(()) => match self.submission_gate.begin(&binding) {
+                                    SubmissionDecision::Started(operation_id) => {
+                                        if self.real_transfer_decide(
+                                            conflict.transfer_id,
+                                            SftpConflictResolution::Overwrite,
+                                        ) {
+                                            let _ =
+                                                self.submission_gate.settle_success(&operation_id);
+                                            self.confirm_gate.cancel(&token);
+                                        } else {
+                                            let _ = self.submission_gate.settle_failure(
+                                                &operation_id,
+                                                ErrorCategory::ConfigError,
+                                            );
+                                            self.confirm_gate.cancel(&token);
+                                            conflict.confirmation =
+                                                Self::transfer_conflict_overwrite_binding(
+                                                    &conflict,
+                                                )
+                                                .map(|binding| {
+                                                    self.confirm_gate.open(
+                                                        binding.action,
+                                                        binding.target,
+                                                        binding.generation,
+                                                        binding.version,
+                                                    )
+                                                });
+                                            self.set_notice(
+                                                NoticeKind::Warn,
+                                                "无法发送覆盖决定：SSH worker 不可用。".to_string(),
+                                            );
+                                            keep_conflict = true;
+                                        }
+                                    }
+                                    _ => {
+                                        self.confirm_gate.cancel(&token);
+                                        conflict.confirmation = None;
+                                        self.set_notice(
+                                            NoticeKind::Warn,
+                                            "该覆盖决定已提交或结果未确认，本次不会重复发送；请选择改名保存/跳过，或等待传输结果。"
+                                                .to_string(),
+                                        );
+                                        keep_conflict = true;
+                                    }
+                                },
+                                Err(_) => {
+                                    self.confirm_gate.cancel(&token);
+                                    conflict.confirmation = None;
+                                    self.set_notice(
+                                        NoticeKind::Warn,
+                                        "覆盖决定确认已失效（目标/版本/连接代际变化），未发送任何覆盖；请重新处理冲突。"
+                                            .to_string(),
+                                    );
+                                    keep_conflict = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(token) = &conflict.confirmation {
+                                self.confirm_gate.cancel(token);
+                            }
+                            conflict.confirmation = None;
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                "覆盖确认令牌缺失或无效，未发送覆盖；请改名保存/跳过或重新触发冲突。"
+                                    .to_string(),
+                            );
+                            keep_conflict = true;
+                        }
+                    }
+                    self.real_ssh.transfer_conflicts.remove(0);
+                    if keep_conflict {
+                        self.real_ssh.transfer_conflicts.insert(0, conflict);
+                    }
+                } else {
+                    if let Some(stored) = self.real_ssh.transfer_conflicts.first() {
+                        if let Some(token) = &stored.confirmation {
+                            let token = token.clone();
+                            self.confirm_gate.cancel(&token);
+                        }
+                    }
+                    self.real_ssh.transfer_conflicts.remove(0);
+                    let _ = self.real_transfer_decide(conflict.transfer_id, decision);
+                }
             }
         }
     }
