@@ -17,6 +17,7 @@ use crate::credentials::{
     CredentialResult, CredentialWorker,
 };
 use crate::host_tools::{self, ImportPreview};
+use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
@@ -89,6 +90,8 @@ pub(super) struct HostKeyPromptUi {
     pub fingerprint: String,
     pub changed: bool,
     pub previous: Vec<String>,
+    /// One-shot confirmation token for accepting this exact host-key prompt.
+    pub confirmation: Option<ConfirmToken>,
 }
 
 impl Drop for AuthPromptUi {
@@ -384,6 +387,60 @@ impl TermPierApp {
         if let Some(host) = self.config.host(config_host_id) {
             prompt.method = host.auth_method;
             prompt.identity_file = host.identity_file.clone().unwrap_or_default();
+        }
+    }
+
+    /// Bind a host-key acceptance decision to target, connection generation and
+    /// the worker prompt id (the prompt-version). Fingerprint/algorithm/changed
+    /// are part of the target, so any change invalidates the confirmation.
+    fn host_key_confirmation_binding(prompt: &HostKeyPromptUi) -> Option<ConfirmBinding> {
+        let generation = ConnectionGeneration::new(prompt.generation).ok()?;
+        Some(ConfirmBinding::new(
+            "ssh.host_key.accept",
+            format!(
+                "hostkey:{}:{}:{}:{}:{}:{}",
+                prompt.workspace_id,
+                prompt.host,
+                prompt.port,
+                prompt.algorithm,
+                prompt.fingerprint,
+                prompt.changed
+            ),
+            generation,
+            prompt.prompt_id,
+        ))
+    }
+
+    /// Binding of the currently open host-key prompt, when it carries a token.
+    pub fn pending_host_key_binding(&self) -> Option<ConfirmBinding> {
+        let prompt = self.real_ssh.hostkey_prompt.as_ref()?;
+        Self::host_key_confirmation_binding(prompt)
+    }
+
+    /// SubmissionGate state for an accepted host-key binding.
+    pub fn host_key_submission_state(&self, binding: &ConfirmBinding) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
+    fn cancel_pending_hostkey_confirmation(&mut self) {
+        let token = self
+            .real_ssh
+            .hostkey_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.confirmation.clone());
+        if let Some(token) = token {
+            self.confirm_gate.cancel(&token);
+        }
+    }
+
+    fn send_host_key_reject(&self, prompt: &HostKeyPromptUi) {
+        if let Some(worker) = self.real_ssh.worker.as_ref() {
+            let _ = worker.send(SshCommand::HostKeyDecision {
+                host_id: prompt.workspace_id.clone(),
+                generation: prompt.generation,
+                prompt_id: prompt.prompt_id,
+                accept: false,
+            });
         }
     }
 
@@ -1102,6 +1159,7 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|prompt| prompt.workspace_id == host_id)
         {
+            self.cancel_pending_hostkey_confirmation();
             self.real_ssh.hostkey_prompt = None;
         }
         if self
@@ -1256,6 +1314,7 @@ impl TermPierApp {
                             if self.real_ssh.hostkey_prompt.as_ref().is_some_and(|p| {
                                 p.workspace_id == host_id && p.generation == generation
                             }) {
+                                self.cancel_pending_hostkey_confirmation();
                                 self.real_ssh.hostkey_prompt = None;
                             }
                         }
@@ -1331,7 +1390,8 @@ impl TermPierApp {
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
                     ws.status = SshStatus::VerifyingHostKey;
                 }
-                self.real_ssh.hostkey_prompt = Some(HostKeyPromptUi {
+                self.cancel_pending_hostkey_confirmation();
+                let mut prompt = HostKeyPromptUi {
                     workspace_id: host_id,
                     generation,
                     prompt_id,
@@ -1341,7 +1401,17 @@ impl TermPierApp {
                     fingerprint,
                     changed,
                     previous,
+                    confirmation: None,
+                };
+                prompt.confirmation = Self::host_key_confirmation_binding(&prompt).map(|binding| {
+                    self.confirm_gate.open(
+                        binding.action,
+                        binding.target,
+                        binding.generation,
+                        binding.version,
+                    )
                 });
+                self.real_ssh.hostkey_prompt = Some(prompt);
             }
             SshEvent::TerminalOpened {
                 host_id,
@@ -1917,6 +1987,9 @@ impl TermPierApp {
 
     pub(super) fn dismiss_real_ssh_modal(&mut self) -> bool {
         if let Some(prompt) = self.real_ssh.hostkey_prompt.take() {
+            if let Some(token) = &prompt.confirmation {
+                self.confirm_gate.cancel(token);
+            }
             if let Some(worker) = self.real_ssh.worker.as_ref() {
                 let _ = worker.send(SshCommand::HostKeyDecision {
                     host_id: prompt.workspace_id,
@@ -2391,21 +2464,83 @@ impl TermPierApp {
                         });
                 });
             match decision {
-                Some(accept) => {
-                    if let Some(worker) = self.real_ssh.worker.as_ref() {
-                        let _ = worker.send(SshCommand::HostKeyDecision {
-                            host_id: prompt.workspace_id,
-                            generation: prompt.generation,
-                            prompt_id: prompt.prompt_id,
-                            accept,
-                        });
+                Some(true) => {
+                    let binding = Self::host_key_confirmation_binding(&prompt);
+                    let token = prompt.confirmation.clone();
+                    match (binding, token) {
+                        (Some(binding), Some(token)) => {
+                            match self.confirm_gate.validate(&token, &binding) {
+                                Ok(()) => match self.submission_gate.begin(&binding) {
+                                    SubmissionDecision::Started(operation_id) => {
+                                        let sent =
+                                            self.real_ssh.worker.as_ref().is_some_and(|worker| {
+                                                worker.send(SshCommand::HostKeyDecision {
+                                                    host_id: prompt.workspace_id.clone(),
+                                                    generation: prompt.generation,
+                                                    prompt_id: prompt.prompt_id,
+                                                    accept: true,
+                                                })
+                                            });
+                                        if sent {
+                                            let _ =
+                                                self.submission_gate.settle_success(&operation_id);
+                                            self.confirm_gate.cancel(&token);
+                                        } else {
+                                            let _ = self.submission_gate.settle_failure(
+                                                &operation_id,
+                                                ErrorCategory::ConfigError,
+                                            );
+                                            self.confirm_gate.cancel(&token);
+                                            self.set_notice(
+                                                NoticeKind::Warn,
+                                                "无法提交主机密钥决定：SSH worker 不可用；未接受新密钥。"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        self.confirm_gate.cancel(&token);
+                                        self.send_host_key_reject(&prompt);
+                                        self.set_notice(
+                                            NoticeKind::Warn,
+                                            "该主机密钥确认已提交或失效，本次未重复接受；连接已安全取消，请重新连接。"
+                                                .to_string(),
+                                        );
+                                    }
+                                },
+                                Err(_) => {
+                                    self.confirm_gate.cancel(&token);
+                                    self.send_host_key_reject(&prompt);
+                                    self.set_notice(
+                                        NoticeKind::Warn,
+                                        "主机密钥确认已失效（目标、代际或提示版本变化），未接受任何新密钥；请重新连接。"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(token) = &prompt.confirmation {
+                                self.confirm_gate.cancel(token);
+                            }
+                            self.send_host_key_reject(&prompt);
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                "主机密钥确认令牌缺失或无效，未接受新密钥；连接已取消。"
+                                    .to_string(),
+                            );
+                        }
                     }
-                    if !accept {
-                        self.set_notice(
-                            NoticeKind::Info,
-                            "已拒绝该主机密钥，连接取消；信任记录未修改。".to_string(),
-                        );
+                }
+                Some(false) => {
+                    if let Some(token) = &prompt.confirmation {
+                        self.confirm_gate.cancel(token);
                     }
+                    self.send_host_key_reject(&prompt);
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "已拒绝该主机密钥，连接取消；信任记录未修改。".to_string(),
+                    );
                 }
                 None => {
                     self.real_ssh.hostkey_prompt = Some(prompt);
