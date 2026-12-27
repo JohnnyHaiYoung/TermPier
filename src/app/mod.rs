@@ -36,7 +36,9 @@ use crate::m1::actions::{
     ActionRegistry, ActionResult, ActionResultKind, ActionTrigger, ActionTriggers, ShortcutChord,
 };
 use crate::m1::data_protection::DataProtectionError;
-use crate::m1::errors::{AppError, ConfirmationGate, ErrorCategory, ErrorPresentation};
+use crate::m1::errors::{
+    AppError, ConfirmationGate, ErrorCategory, ErrorPresentation, SubmissionGate,
+};
 use crate::m1::settings::{
     RestoreDefaultsPrompt, SettingsDismissReason, SettingsDraft, SettingsSaveFailure,
     SettingsSavedEvent, SettingsSnapshot, ShortcutsSettings,
@@ -265,6 +267,12 @@ pub struct TermPierApp {
     /// 危险确认令牌（绑定 action/target/generation/version），随确认窗创建、
     /// 取消/关闭时撤销；真实执行前还要通过原 GroupDeleteScope 与存储事务校验。
     confirm_gate: ConfirmationGate,
+    /// 真实删除提交的去重/结果状态机；每次 Started 才执行一次删除。
+    submission_gate: SubmissionGate,
+    /// 当前确认窗的焦点返回目标（打开它的分组“⋯”按钮）。
+    dialog_focus_return: Option<egui::Id>,
+    /// 下一帧开始时要恢复到的主界面焦点；由确认窗关闭路径设置。
+    pending_focus_restore: Option<egui::Id>,
     pub(super) settings_open: bool,
     pub(super) notice: Option<Notice>,
     pub(super) collapsed_groups: HashSet<String>,
@@ -705,6 +713,9 @@ impl TermPierApp {
             switcher_button_rect: None,
             dialog: None,
             confirm_gate: ConfirmationGate::new(),
+            submission_gate: SubmissionGate::new(),
+            dialog_focus_return: None,
+            pending_focus_restore: None,
             settings_open: false,
             notice: None,
             collapsed_groups: HashSet::new(),
@@ -1640,6 +1651,7 @@ impl TermPierApp {
         // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
         if self.dialog.is_some() {
             self.revoke_pending_confirmation();
+            self.schedule_dialog_focus_restore();
             self.dialog = None;
             self.focus_dialog_first = false;
             return;
@@ -1732,6 +1744,10 @@ impl TermPierApp {
                 self.open_move_group_dialog(kind, id);
             }
             MenuAction::DeleteGroup { kind, id } => {
+                // Record the group's persistent manage button as the pre-dialog
+                // focus owner while the menu item still exists.
+                let opener = Self::delete_group_opener_id(kind, &id);
+                ctx.memory_mut(|memory| memory.request_focus(opener));
                 self.open_delete_group_confirm(kind, id);
             }
             MenuAction::AddSshHost { group_id } => {
@@ -1936,6 +1952,7 @@ impl TermPierApp {
 
     pub(super) fn open_settings(&mut self) {
         self.revoke_pending_confirmation();
+        self.dialog_focus_return = None;
         self.dialog = None;
         self.close_menu();
         self.host_switcher_open = false;
@@ -2195,6 +2212,9 @@ impl TermPierApp {
     /// and a text field can claim focus.
     fn start_dialog(&mut self, dialog: Dialog) {
         self.revoke_pending_confirmation();
+        if !matches!(dialog, Dialog::Confirm(_)) {
+            self.dialog_focus_return = None;
+        }
         self.dialog = Some(dialog);
         self.focus_dialog_first = true;
         self.close_menu();
@@ -2204,8 +2224,17 @@ impl TermPierApp {
         self.suppress_shortcuts_once = true;
     }
 
+    /// Queue egui focus to return to the control that opened a confirmation.
+    /// Applied at the start of the next update so the target widget exists.
+    fn schedule_dialog_focus_restore(&mut self) {
+        if let Some(focus_id) = self.dialog_focus_return.take() {
+            self.pending_focus_restore = Some(focus_id);
+        }
+    }
+
     pub(super) fn close_dialog(&mut self) {
         self.revoke_pending_confirmation();
+        self.schedule_dialog_focus_restore();
         self.dialog = None;
         self.focus_dialog_first = false;
         if let Some(host) = self.active_workspace_host().map(str::to_string) {
@@ -2282,6 +2311,9 @@ impl TermPierApp {
 
 impl eframe::App for TermPierApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(focus_id) = self.pending_focus_restore.take() {
+            ctx.memory_mut(|memory| memory.request_focus(focus_id));
+        }
         self.terminal_input_focused = false;
         self.ime_commit_this_frame = false;
         self.update_ime_state(ctx);
