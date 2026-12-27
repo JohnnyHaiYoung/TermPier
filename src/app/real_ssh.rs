@@ -1343,9 +1343,34 @@ impl TermPierApp {
     }
 
     pub(super) fn real_ssh_new_terminal(&mut self, ctx: &egui::Context, host_id: &str) {
+        // Shortcut and non-button entries act on the current connection generation.
+        let Some(generation) = self
+            .real_ssh
+            .workspaces
+            .get(host_id)
+            .map(|ws| ws.generation)
+        else {
+            return;
+        };
+        self.real_ssh_new_terminal_for_generation(ctx, host_id, generation);
+    }
+
+    /// Opens a new terminal on the captured host connection generation. The
+    /// captured target is used verbatim (never the active tab); a generation
+    /// mismatch means the button was rendered for an old connection and is
+    /// rejected before touching the new connection's pending opens.
+    pub(super) fn real_ssh_new_terminal_for_generation(
+        &mut self,
+        ctx: &egui::Context,
+        host_id: &str,
+        generation: u64,
+    ) {
         let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
             return;
         };
+        if ws.generation != generation {
+            return;
+        }
         if !matches!(ws.status, SshStatus::Connected) {
             self.set_notice(
                 NoticeKind::Info,
@@ -1357,15 +1382,20 @@ impl TermPierApp {
             self.set_notice(NoticeKind::Info, "正在打开新终端，请稍候…".to_string());
             return;
         }
-        let generation = ws.generation;
         let (cols, rows) = self.real_ssh_default_grid(ctx, host_id);
         let request_id = self.next_ssh_request_id();
         let terminal_id = new_id("ssh-term");
-        if let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) {
-            ws.open_failure = None;
-            ws.pending_opens
-                .insert(request_id, PendingOpen { cols, rows });
+        let Some(ws) = self.real_ssh.workspaces.get_mut(host_id) else {
+            return;
+        };
+        if ws.generation != generation {
+            return;
         }
+        ws.open_failure = None;
+        ws.pending_opens
+            .insert(request_id, PendingOpen { cols, rows });
+        // Keep the previous behavior: a missing worker leaves the pending open
+        // recorded; the command uses the captured generation, not a later one.
         let Some(worker) = self.real_ssh.worker.as_ref() else {
             return;
         };
@@ -1380,10 +1410,32 @@ impl TermPierApp {
     }
 
     pub(super) fn real_ssh_close_terminal(&mut self, host_id: &str, terminal_id: &str) {
+        let Some(generation) = self
+            .real_ssh
+            .workspaces
+            .get(host_id)
+            .map(|ws| ws.generation)
+        else {
+            return;
+        };
+        self.real_ssh_close_terminal_for_generation(host_id, terminal_id, generation);
+    }
+
+    /// Closes exactly the captured terminal on the captured host generation.
+    /// A stale generation is rejected before sending the close command or
+    /// removing any newer terminal state.
+    pub(super) fn real_ssh_close_terminal_for_generation(
+        &mut self,
+        host_id: &str,
+        terminal_id: &str,
+        generation: u64,
+    ) {
         let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
             return;
         };
-        let generation = ws.generation;
+        if ws.generation != generation {
+            return;
+        }
         let request_id = ws.terminal_requests.get(terminal_id).copied().unwrap_or(1);
         if let Some(worker) = self.real_ssh.worker.as_ref() {
             let _ = worker.send(SshCommand::CloseTerminal {
@@ -1411,6 +1463,40 @@ impl TermPierApp {
             self.real_ssh.focus = None;
         }
         self.pending_focus_terminal = false;
+    }
+
+    /// Real SSH terminal buttons dispatch the registered terminal actions with
+    /// the host, terminal id and connection generation captured while the
+    /// button was rendered. The registry gate is shared; the action kernel
+    /// rejects a stale generation instead of guessing from the active tab.
+    fn dispatch_real_new_terminal_button(
+        &mut self,
+        host_id: &str,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        let action = super::static_action_id(crate::shortcuts::action_ids::TERMINAL_NEW);
+        let target = super::ActionEntryTarget::ButtonRealNewTerminal {
+            host_id: host_id.to_string(),
+            generation,
+        };
+        self.dispatch_button_action(&action, Some(target), ctx);
+    }
+
+    fn dispatch_real_close_terminal_button(
+        &mut self,
+        host_id: &str,
+        terminal_id: String,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        let action = super::static_action_id(crate::shortcuts::action_ids::TERMINAL_CLOSE);
+        let target = super::ActionEntryTarget::ButtonRealCloseTerminal {
+            host_id: host_id.to_string(),
+            terminal_id,
+            generation,
+        };
+        self.dispatch_button_action(&action, Some(target), ctx);
     }
 
     pub(super) fn real_terminal_focused(&self) -> Option<(String, String)> {
@@ -2341,10 +2427,10 @@ impl TermPierApp {
             Stroke::new(1.0, p.border),
         );
         let mut switch_to: Option<String> = None;
-        let mut close_term: Option<String> = None;
-        let mut new_terminal = false;
+        let mut close_term: Option<(String, u64)> = None;
+        let mut new_terminal: Option<u64> = None;
         let mut reconnect = false;
-        let mut retry_open = false;
+        let mut retry_open: Option<u64> = None;
         let mut independent = false;
         ui.scope_builder(
             UiBuilder::new()
@@ -2387,7 +2473,7 @@ impl TermPierApp {
                         .on_hover_text("关闭此终端（只关闭它自己的通道）")
                         .clicked()
                     {
-                        close_term = Some(terminal.id.clone());
+                        close_term = Some((terminal.id.clone(), meta.generation));
                     }
                 }
                 if ui
@@ -2399,7 +2485,7 @@ impl TermPierApp {
                     .on_hover_text("复制终端：在同一条已认证 SSH 连接上开新的 PTY+Shell")
                     .clicked()
                 {
-                    new_terminal = true;
+                    new_terminal = Some(meta.generation);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(10.0);
@@ -2429,12 +2515,12 @@ impl TermPierApp {
             self.real_ssh.focus = Some((host_id.to_string(), term_id));
             self.terminal_input_focused = true;
         }
-        if let Some(term_id) = close_term {
-            self.real_ssh_close_terminal(host_id, &term_id);
+        if let Some((term_id, generation)) = close_term {
+            self.dispatch_real_close_terminal_button(host_id, term_id, generation, ui.ctx());
             return;
         }
-        if new_terminal {
-            self.real_ssh_new_terminal(ui.ctx(), host_id);
+        if let Some(generation) = new_terminal {
+            self.dispatch_real_new_terminal_button(host_id, generation, ui.ctx());
         }
         if reconnect {
             self.real_ssh_begin_reconnect(host_id);
@@ -2468,7 +2554,7 @@ impl TermPierApp {
                         if matches!(meta.status, SshStatus::Connected)
                             && ui.button("重试打开新终端").clicked()
                         {
-                            retry_open = true;
+                            retry_open = Some(meta.generation);
                         }
                         if ui
                             .button("另开独立连接…")
@@ -2483,8 +2569,8 @@ impl TermPierApp {
                 },
             );
             body_top = alert_rect.bottom();
-            if retry_open {
-                self.real_ssh_new_terminal(ui.ctx(), host_id);
+            if let Some(generation) = retry_open {
+                self.dispatch_real_new_terminal_button(host_id, generation, ui.ctx());
             }
             if independent {
                 self.real_ssh_begin_independent(host_id);
@@ -2510,8 +2596,8 @@ impl TermPierApp {
         let Some(term) = active_term else {
             // Empty state: connection progress, error, or reconnect entry.
             let mut start_reconnect = false;
-            let mut retry_open_here = false;
-            let mut new_here = false;
+            let mut retry_open_here: Option<u64> = None;
+            let mut new_here: Option<u64> = None;
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(body_rect)
@@ -2542,7 +2628,7 @@ impl TermPierApp {
                     if matches!(meta.status, SshStatus::Connected) {
                         ui.add_space(8.0);
                         if ui.button("打开新终端").clicked() {
-                            new_here = true;
+                            new_here = Some(meta.generation);
                         }
                     }
                     if matches!(
@@ -2565,13 +2651,13 @@ impl TermPierApp {
                     if meta.open_failure.is_some() {
                         ui.add_space(8.0);
                         if ui.button("重试打开新终端").clicked() {
-                            retry_open_here = true;
+                            retry_open_here = Some(meta.generation);
                         }
                     }
                 },
             );
-            if new_here || retry_open_here {
-                self.real_ssh_new_terminal(ui.ctx(), host_id);
+            if let Some(generation) = new_here.or(retry_open_here) {
+                self.dispatch_real_new_terminal_button(host_id, generation, ui.ctx());
             }
             if start_reconnect {
                 self.real_ssh_begin_reconnect(host_id);

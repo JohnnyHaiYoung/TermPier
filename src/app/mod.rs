@@ -428,6 +428,19 @@ pub(super) enum ActionEntryTarget {
         host_id: String,
         terminal_id: String,
     },
+    /// Real SSH terminal "＋" / "打开新终端" / "重试打开新终端" buttons:
+    /// duplicate a terminal on the captured host connection generation.
+    ButtonRealNewTerminal {
+        host_id: String,
+        generation: u64,
+    },
+    /// Real SSH terminal tab "×" button: close this captured terminal on the
+    /// captured host connection generation.
+    ButtonRealCloseTerminal {
+        host_id: String,
+        terminal_id: String,
+        generation: u64,
+    },
     /// Pointer entry (right-click or a ⋯ button) that opens the context menu
     /// for the explicitly captured object and position.
     ContextMenu {
@@ -1487,6 +1500,15 @@ impl TermPierApp {
                 }
                 return;
             }
+            Some(ActionEntryTarget::ButtonRealNewTerminal {
+                host_id,
+                generation,
+            }) => {
+                // Captured host + connection generation: never guess from the
+                // active tab, and reject a stale generation inside the kernel.
+                self.real_ssh_new_terminal_for_generation(ctx, host_id, *generation);
+                return;
+            }
             _ => {}
         }
         if let Some(host) = self.active_workspace_host().map(str::to_string) {
@@ -1505,6 +1527,17 @@ impl TermPierApp {
     }
 
     fn perform_close_tab(&mut self, entry: Option<&ActionEntryTarget>) {
+        if let Some(ActionEntryTarget::ButtonRealCloseTerminal {
+            host_id,
+            terminal_id,
+            generation,
+        }) = entry
+        {
+            // Close exactly the captured real-SSH terminal; a stale connection
+            // generation is rejected without touching the newer connection.
+            self.real_ssh_close_terminal_for_generation(host_id, terminal_id, *generation);
+            return;
+        }
         // The adapted menu entry and the tab × button captured an explicit
         // tab; the keyboard shortcut (`entry == None`) closes the active one.
         let explicit_tab = match entry {
@@ -2569,5 +2602,224 @@ mod m1_db_exit_tests {
             .unwrap();
         assert_eq!(reloaded, before);
         assert_eq!(reloaded.db_configs, vec![db]);
+    }
+}
+
+#[cfg(test)]
+mod m1_real_ssh_actions_tests {
+    use super::real_ssh::RealWorkspace;
+    use super::*;
+    use crate::cli::{CliOptions, RunConfig};
+    use crate::ssh::SshStatus;
+    use std::collections::{HashMap, HashSet};
+
+    fn test_app() -> (tempfile::TempDir, TermPierApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunConfig::from_options(&CliOptions {
+            demo: false,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let app = TermPierApp::new(&eframe::CreationContext::_new_kittest(ctx), run).unwrap();
+        (dir, app)
+    }
+
+    fn add_real_host(app: &mut TermPierApp, host: &str, generation: u64, terminals: &[&str]) {
+        app.real_ssh.workspaces.insert(
+            host.to_string(),
+            RealWorkspace {
+                config_host_id: format!("cfg-{host}"),
+                display_name: host.to_string(),
+                host: "192.0.2.1".to_string(),
+                port: 22,
+                username: "dev".to_string(),
+                generation,
+                status: SshStatus::Connected,
+                terminal_requests: HashMap::new(),
+                pending_opens: HashMap::new(),
+                read_only: HashSet::new(),
+                connecting_request: None,
+                open_failure: None,
+                last_sizes: HashMap::new(),
+                last_resize_sent: HashMap::new(),
+                scrollback: HashMap::new(),
+            },
+        );
+        app.runtime
+            .add_remote_workspace(host, "/home/dev", "dev", host);
+        if let Some(ws) = app.runtime.workspace_mut(host) {
+            ws.generation = generation;
+        }
+        for (index, terminal) in terminals.iter().enumerate() {
+            app.runtime
+                .add_remote_terminal(host, terminal, 80, 24)
+                .expect("remote terminal inserted");
+            app.real_ssh
+                .workspaces
+                .get_mut(host)
+                .unwrap()
+                .terminal_requests
+                .insert((*terminal).to_string(), 7 + index as u64);
+            app.real_ssh.screens.insert(
+                (*terminal).to_string(),
+                vt100::Parser::new(
+                    std::num::NonZeroU16::new(24).unwrap(),
+                    std::num::NonZeroU16::new(80).unwrap(),
+                    0,
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn real_ssh_button_targets_use_captured_host_terminal_and_generation() {
+        let (_dir, mut app) = test_app();
+        let ctx = app.egui_ctx.clone();
+        app.active_host = Some("host-a".to_string());
+        add_real_host(&mut app, "host-a", 11, &["a1"]);
+        add_real_host(&mut app, "host-b", 22, &["b1", "b2"]);
+        let new_action = static_action_id(action_ids::TERMINAL_NEW);
+        let close_action = static_action_id(action_ids::TERMINAL_CLOSE);
+
+        // Stale generation: the action is dispatched, but the kernel rejects it
+        // before staging anything on the newer connection.
+        let stale = app.dispatch_button_action(
+            &new_action,
+            Some(ActionEntryTarget::ButtonRealNewTerminal {
+                host_id: "host-b".into(),
+                generation: 21,
+            }),
+            &ctx,
+        );
+        assert_eq!(stale.kind(), ActionResultKind::Executed);
+        assert!(app.real_ssh.workspaces["host-a"].pending_opens.is_empty());
+        assert!(app.real_ssh.workspaces["host-b"].pending_opens.is_empty());
+        assert_eq!(app.action_executor_runs(&new_action), 1);
+
+        // Explicit target host-b wins although active_host is host-a: never
+        // guess the target from the active tab.
+        let out = app.dispatch_button_action(
+            &new_action,
+            Some(ActionEntryTarget::ButtonRealNewTerminal {
+                host_id: "host-b".into(),
+                generation: 22,
+            }),
+            &ctx,
+        );
+        assert_eq!(out.kind(), ActionResultKind::Executed);
+        assert_eq!(app.real_ssh.workspaces["host-b"].pending_opens.len(), 1);
+        assert!(app.real_ssh.workspaces["host-a"].pending_opens.is_empty());
+        {
+            let last = app.action_dispatch_log().last().unwrap();
+            assert_eq!(last.action, new_action);
+            assert_eq!(last.trigger, ActionTrigger::Button);
+            assert_eq!(last.result, ActionResultKind::Executed);
+        }
+
+        // A different host's captured target does not inherit host-b's pending guard.
+        app.dispatch_button_action(
+            &new_action,
+            Some(ActionEntryTarget::ButtonRealNewTerminal {
+                host_id: "host-a".into(),
+                generation: 11,
+            }),
+            &ctx,
+        );
+        assert_eq!(app.real_ssh.workspaces["host-a"].pending_opens.len(), 1);
+        assert_eq!(app.action_executor_runs(&new_action), 3);
+
+        // Close: a stale generation does not touch the terminal.
+        app.real_ssh.focus = Some(("host-b".into(), "b1".into()));
+        app.dispatch_button_action(
+            &close_action,
+            Some(ActionEntryTarget::ButtonRealCloseTerminal {
+                host_id: "host-b".into(),
+                terminal_id: "b1".into(),
+                generation: 21,
+            }),
+            &ctx,
+        );
+        assert!(app
+            .runtime
+            .workspace("host-b")
+            .unwrap()
+            .terminal("b1")
+            .is_some());
+        assert!(app.real_ssh.workspaces["host-b"]
+            .terminal_requests
+            .contains_key("b1"));
+        assert!(app.real_ssh.screens.contains_key("b1"));
+        assert!(app.real_ssh.focus.is_some());
+        assert_eq!(app.action_executor_runs(&close_action), 1);
+
+        // Exact captured tab on captured host/generation closes only b1.
+        let out = app.dispatch_button_action(
+            &close_action,
+            Some(ActionEntryTarget::ButtonRealCloseTerminal {
+                host_id: "host-b".into(),
+                terminal_id: "b1".into(),
+                generation: 22,
+            }),
+            &ctx,
+        );
+        assert_eq!(out.kind(), ActionResultKind::Executed);
+        assert!(app
+            .runtime
+            .workspace("host-b")
+            .unwrap()
+            .terminal("b1")
+            .is_none());
+        assert!(app
+            .runtime
+            .workspace("host-b")
+            .unwrap()
+            .terminal("b2")
+            .is_some());
+        assert!(app
+            .runtime
+            .workspace("host-a")
+            .unwrap()
+            .terminal("a1")
+            .is_some());
+        let rb = &app.real_ssh.workspaces["host-b"];
+        assert!(!rb.terminal_requests.contains_key("b1"));
+        assert!(rb.terminal_requests.contains_key("b2"));
+        assert!(!app.real_ssh.screens.contains_key("b1"));
+        assert!(app.real_ssh.screens.contains_key("b2"));
+        assert!(app.real_ssh.focus.is_none());
+        {
+            let last = app.action_dispatch_log().last().unwrap();
+            assert_eq!(last.action, close_action);
+            assert_eq!(last.trigger, ActionTrigger::Button);
+            assert_eq!(last.result, ActionResultKind::Executed);
+        }
+        assert_eq!(app.action_executor_runs(&close_action), 2);
+
+        // "Not the active tab": active host is host-b while the close target is
+        // the captured host-a terminal; only a1 is closed.
+        app.active_host = Some("host-b".to_string());
+        app.dispatch_button_action(
+            &close_action,
+            Some(ActionEntryTarget::ButtonRealCloseTerminal {
+                host_id: "host-a".into(),
+                terminal_id: "a1".into(),
+                generation: 11,
+            }),
+            &ctx,
+        );
+        assert!(app
+            .runtime
+            .workspace("host-a")
+            .unwrap()
+            .terminal("a1")
+            .is_none());
+        assert!(app
+            .runtime
+            .workspace("host-b")
+            .unwrap()
+            .terminal("b2")
+            .is_some());
+        assert_eq!(app.action_executor_runs(&close_action), 3);
     }
 }

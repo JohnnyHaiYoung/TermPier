@@ -6,10 +6,14 @@
 //! the real visible result and the registry dispatch observability
 //! (`action_dispatch_log` / `action_executor_runs`).
 
+mod b02_support;
+
+use b02_support::{ServerConfig, TestSshServer};
 use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
@@ -140,6 +144,47 @@ impl Ui {
     fn left_exact(&mut self, name: &str) {
         let pos = self.find_exact(name);
         self.click(pos, Btn::Primary);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.tick(vec![Event::Text(text.into())]);
+        self.settle();
+    }
+
+    fn replace_text(&mut self, text: &str) {
+        self.key(Key::A, ctrl_command());
+        self.text(text);
+    }
+
+    fn pump(&mut self, seconds: u64, mut predicate: impl FnMut(&Ui) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.tick(vec![]);
+            if predicate(self) {
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!(
+                    "UI did not reach expected state in {seconds}s; visible tail: {:?}",
+                    self.labels.iter().rev().take(20).collect::<Vec<_>>()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn pump_server(&mut self, seconds: u64, mut predicate: impl FnMut() -> bool) {
+        let started = Instant::now();
+        loop {
+            self.tick(vec![]);
+            if predicate() {
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!("server did not reach expected state in {seconds}s");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 
     fn key(&mut self, key: Key, modifiers: Mods) {
@@ -1408,4 +1453,85 @@ fn pointer_context_menu_openers_dispatch_the_registered_action_and_follow_the_im
     assert_eq!(last.action, context_menu);
     assert_eq!(last.trigger, ActionTrigger::Button);
     assert_eq!(last.result, ActionResultKind::Executed);
+}
+
+#[test]
+fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab() {
+    let server = TestSshServer::start(ServerConfig::default());
+    let mut ui = Ui::new(false);
+    let new_action = id(action_ids::TERMINAL_NEW);
+    let close_action = id(action_ids::TERMINAL_CLOSE);
+
+    // Connect a real (in-process test-double) SSH workspace through the real dialogs.
+    ui.left_exact("＋ 添加 SSH 主机");
+    ui.text("qa-real");
+    ui.left_exact("例如：192.0.2.10 或 api.internal");
+    ui.text("127.0.0.1");
+    let port_pos = ui.find_exact("22");
+    ui.click(port_pos, Btn::Primary);
+    ui.replace_text(&server.port.to_string());
+    ui.left_exact("例如：dev");
+    ui.text("dev");
+    ui.left_exact("保存主机");
+    ui.pump(5, |ui| ui.visible("连接…"));
+    ui.left_exact("连接…");
+    assert!(ui.has("SSH 登录"), "password prompt should open");
+    ui.left_exact("输入 SSH 口令");
+    ui.text("test-secret");
+    ui.left_exact("连接");
+    ui.pump(5, |ui| ui.visible("首次连接：确认主机密钥"));
+    ui.left_exact("接受并继续");
+    ui.pump_server(6, || server.snapshot().shell_requests == 1);
+    ui.pump(5, |ui| ui.visible("终端 1"));
+    ui.settle();
+    assert_eq!(
+        ui.app.action_executor_runs(&new_action),
+        0,
+        "the automatic initial terminal is not a terminal.new button entry"
+    );
+    assert_eq!(ui.app.action_executor_runs(&close_action), 0);
+
+    // The real SSH tab-bar "＋" button dispatches the registered terminal.new
+    // action (Button trigger) and opens exactly one new channel/PTY/shell.
+    ui.left_exact("＋");
+    ui.pump_server(6, || server.snapshot().channel_opens == 2);
+    ui.pump(5, |ui| ui.visible("终端 2"));
+    ui.settle();
+    assert_eq!(ui.app.action_executor_runs(&new_action), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_action);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(
+        server.snapshot().auth_successes,
+        1,
+        "duplicating a real SSH terminal reuses the same authenticated connection"
+    );
+
+    // The real SSH tab "×" button dispatches terminal.close and closes only the
+    // captured terminal (the last rendered tab is 终端 2).
+    let close_pos = ui
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "×")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing real SSH tab close button; tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1;
+    ui.click(close_pos, Btn::Primary);
+    ui.pump(5, |ui| !ui.visible("终端 2") && ui.visible("终端 1"));
+    ui.settle();
+    assert_eq!(ui.app.action_executor_runs(&close_action), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, close_action);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
 }
