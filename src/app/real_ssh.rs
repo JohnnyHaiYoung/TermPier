@@ -1195,6 +1195,16 @@ impl TermPierApp {
         {
             self.real_ssh.transfer_dialog = None;
         }
+        let conflict_tokens: Vec<ConfirmToken> = self
+            .real_ssh
+            .transfer_conflicts
+            .iter()
+            .filter(|conflict| conflict.host_id == host_id)
+            .filter_map(|conflict| conflict.confirmation.clone())
+            .collect();
+        for token in conflict_tokens {
+            self.confirm_gate.cancel(&token);
+        }
         self.real_ssh
             .transfer_conflicts
             .retain(|conflict| conflict.host_id != host_id);
@@ -1223,7 +1233,11 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|conflict| conflict.host_id == host_id)
         {
-            self.real_ssh.edit_conflict = None;
+            if let Some(conflict) = self.real_ssh.edit_conflict.take() {
+                if let Some(token) = &conflict.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
         }
         if self
             .real_ssh
@@ -1239,7 +1253,11 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|dialog| dialog.host_id == host_id)
         {
-            self.real_ssh.fs_dialog = None;
+            if let Some(dialog) = self.real_ssh.fs_dialog.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
         }
         self.real_ssh.deletes.retain(|task| task.host_id != host_id);
         self.real_ssh.monitor_hosts.remove(host_id);
@@ -1250,7 +1268,11 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|dialog| dialog.host_id == host_id)
         {
-            self.real_ssh.monitor_signal_dialog = None;
+            if let Some(dialog) = self.real_ssh.monitor_signal_dialog.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
         }
         self.runtime.close_workspace(host_id);
         if self.active_host.as_deref() == Some(host_id) {
@@ -2024,8 +2046,11 @@ impl TermPierApp {
             return true;
         }
         if let Some(conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
+            if let Some(token) = &conflict.confirmation {
+                self.confirm_gate.cancel(token);
+            }
             self.real_ssh.transfer_conflicts.remove(0);
-            self.real_transfer_decide(
+            let _ = self.real_transfer_decide(
                 conflict.transfer_id,
                 crate::sftp_transfer::SftpConflictResolution::Skip,
             );

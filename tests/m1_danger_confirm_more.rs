@@ -653,3 +653,122 @@ fn monitor_signal_confirmation_is_bound_and_gated_once() {
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
     }
 }
+
+#[test]
+fn transfer_conflict_escape_skip_revokes_confirmation_token() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/remote 文件.txt", b"REMOTE-DATA", 0o644);
+    let server = TestSshServer::start(ServerConfig {
+        write_fs: Some(Arc::clone(&fs)),
+        ..Default::default()
+    });
+    let local = tempfile::tempdir().unwrap();
+    let upload = local.path().join("remote 文件.txt");
+    std::fs::write(&upload, b"UPLOAD-NEW\n").unwrap();
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "m1-transfer-conflict-esc");
+    login_host_and_accept_host_key(&mut u, &server);
+    open_sftp_browser(&mut u);
+    u.pump(8, |ui| ui.has("/home/dev") && ui.visible("remote 文件.txt"));
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("上传文件…"));
+    u.left("上传文件…");
+    u.pump(3, |ui| {
+        ui.visible("确认上传") && ui.has("远端目标目录：/home/dev")
+    });
+    u.left("本地文件或目录路径");
+    u.text(&upload.display().to_string());
+    u.left("确认上传");
+    u.pump(8, |ui| ui.has("同名冲突") && ui.visible("覆盖"));
+    let binding = u
+        .app
+        .pending_transfer_conflict_binding()
+        .expect("transfer conflict binding");
+    assert!(u.app.active_confirmation_count() >= 1);
+
+    // real_ssh.rs external dismissal path: remove conflict + Skip must also
+    // cancel the token, leaving no stale gate token.
+    u.key(egui::Key::Escape, Mods::default());
+    u.pump(10, |ui| {
+        !ui.has("同名冲突") && ui.has("上传 · 已完成") && ui.has("跳过")
+    });
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert_eq!(u.app.transfer_conflict_submission_state(&binding), None);
+    assert!(u.app.pending_transfer_conflict_binding().is_none());
+    assert_eq!(
+        fs.lock()
+            .unwrap()
+            .file_data("/home/dev/remote 文件.txt")
+            .as_deref(),
+        Some(b"REMOTE-DATA".as_slice()),
+        "Esc/Skip must never overwrite the target"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn monitor_signal_workspace_close_cleanup_revokes_confirmation_token() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
+    let server = TestSshServer::start(ServerConfig {
+        exec_responder: Some(monitor_fixture_responder(Arc::new(AtomicUsize::new(0)))),
+        ..Default::default()
+    });
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "m1-monitor-signal-close");
+    login_host_and_accept_host_key(&mut u, &server);
+    u.pump(10, |ui| ui.has("实时 Linux 监控"));
+    u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
+    u.left("进程");
+    u.pump(9, |ui| ui.has("进程 CPU 口径") && ui.has("sleep"));
+    left_contains(&mut u, "sleep");
+    u.pump(4, |ui| ui.visible("结束进程…"));
+    u.left("结束进程…");
+    u.pump(3, |ui| {
+        ui.visible("确认发送 TERM") && ui.visible("结束进程确认（TERM）")
+    });
+    let binding = u
+        .app
+        .pending_monitor_signal_binding()
+        .expect("signal binding");
+    assert!(u.app.active_confirmation_count() >= 1);
+    let signals_before = server
+        .snapshot()
+        .exec_commands
+        .iter()
+        .filter(|c| c.contains("pidfd_send_signal"))
+        .count();
+
+    // The real workspace-close cleanup path in real_ssh.rs must cancel the
+    // signal token while removing the dialog.
+    u.app.shutdown_real_background_work();
+    u.settle();
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert_eq!(u.app.monitor_signal_submission_state(&binding), None);
+    assert!(u.app.pending_monitor_signal_binding().is_none());
+    assert_eq!(
+        server
+            .snapshot()
+            .exec_commands
+            .iter()
+            .filter(|c| c.contains("pidfd_send_signal"))
+            .count(),
+        signals_before,
+        "closing the workspace must not send a signal"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
