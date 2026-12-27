@@ -22,6 +22,13 @@ pub enum ConfigError {
         group: String,
         conflicts: Vec<String>,
     },
+    TagNotFound(String),
+    DuplicateTagName(String),
+    DuplicateHostTag(TagId),
+    HostInUse {
+        host_name: String,
+        workspaces: Vec<String>,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -46,6 +53,19 @@ impl fmt::Display for ConfigError {
                 "无法删除分组「{group}」：上移后「{}」会与目标层级的已有分组重名。请先重命名或移动冲突的子组。",
                 conflicts.join("」、「")
             ),
+            ConfigError::TagNotFound(id) => write!(f, "标签不存在或已被删除：{id}"),
+            ConfigError::DuplicateTagName(name) => {
+                write!(f, "已存在同名标签「{name}」，请换一个名称")
+            }
+            ConfigError::DuplicateHostTag(id) => write!(f, "主机标签引用重复：{id}"),
+            ConfigError::HostInUse {
+                host_name,
+                workspaces,
+            } => write!(
+                f,
+                "主机配置「{host_name}」仍被工作区使用（{}），不能删除；请先关闭这些工作区",
+                workspaces.join("、")
+            ),
         }
     }
 }
@@ -64,6 +84,46 @@ pub struct GroupDeleteReport {
     pub moved_db_configs: usize,
 }
 
+/// Summary returned by deleting a tag definition. Hosts are kept; only the
+/// now-invalid tag references are removed from them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagDeleteReport {
+    pub tag_id: TagId,
+    pub tag_name: String,
+    pub removed_host_refs: usize,
+}
+
+/// What a delete-host confirmation would show: the exact host snapshot and
+/// every open workspace that still uses it. M1 currently exposes no delete-host
+/// UI entry; this scope is the model contract that any future entry must use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDeleteScope {
+    pub host: SshHostConfig,
+    /// Sorted workspace IDs (Runtime::workspace_ids) using this host config.
+    pub using_workspaces: Vec<String>,
+}
+
+impl HostDeleteScope {
+    pub fn is_in_use(&self) -> bool {
+        !self.using_workspaces.is_empty()
+    }
+}
+
+/// Result of deleting a host configuration that was not in use. Tag
+/// definitions and independent known-host trust records are not deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDeleteReport {
+    pub host_id: String,
+    pub host_name: String,
+    pub removed_tag_refs: usize,
+}
+
+/// Longest tag display name kept by the M1 tag CRUD (matching the legacy
+/// comma-separated tag editor's 32-character limit).
+pub const MAX_TAG_NAME_CHARS: usize = 32;
+/// A host may reference at most this many distinct tags (legacy editor limit).
+pub const MAX_TAGS_PER_HOST: usize = 20;
+
 /// All persistent configuration in one value: the exact data plus the
 /// persisted revision it was loaded from (or last saved at).
 ///
@@ -73,6 +133,9 @@ pub struct GroupDeleteReport {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigState {
     pub groups: Vec<Group>,
+    /// Reusable tag definitions with stable `TagId`s. Hosts reference these
+    /// IDs; renaming a tag never rewrites host rows.
+    pub tags: Vec<Tag>,
     pub ssh_hosts: Vec<SshHostConfig>,
     pub db_configs: Vec<DbConfig>,
     /// Revision this snapshot is based on. 0 for a fresh/default state.
@@ -82,6 +145,7 @@ pub struct ConfigState {
 impl PartialEq for ConfigState {
     fn eq(&self, other: &Self) -> bool {
         self.groups == other.groups
+            && self.tags == other.tags
             && self.ssh_hosts == other.ssh_hosts
             && self.db_configs == other.db_configs
     }
@@ -166,6 +230,17 @@ fn required(raw: &str, field: &'static str) -> Result<String, ConfigError> {
     } else {
         Ok(v)
     }
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn normalize_tag_name(raw: &str) -> Result<String, ConfigError> {
+    let name = required(raw, "标签名称")?;
+    Ok(name.chars().take(MAX_TAG_NAME_CHARS).collect())
 }
 
 impl ConfigState {
@@ -561,6 +636,334 @@ impl ConfigState {
         Ok(())
     }
 
+    // ------------------------------------------------------------ M1 tags
+
+    /// Finds a tag definition by its stable identifier.
+    pub fn tag(&self, id: &str) -> Option<&Tag> {
+        self.tags.iter().find(|t| t.id.as_str() == id)
+    }
+
+    /// Finds a tag definition by display name (trimmed, ASCII case-insensitive).
+    pub fn tag_by_name(&self, name: &str) -> Option<&Tag> {
+        let wanted = name.trim();
+        self.tags
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(wanted))
+    }
+
+    fn tag_name_taken(&self, name: &str, exclude_id: Option<&str>) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name) && Some(t.id.as_str()) != exclude_id)
+    }
+
+    /// Resolves stable host tag references to their current display names, in
+    /// the host's assignment order. Dangling references are skipped on read
+    /// (validation rejects them before any write).
+    pub fn host_tag_names(&self, host: &SshHostConfig) -> Vec<String> {
+        host.tags
+            .iter()
+            .filter_map(|id| self.tag(id.as_str()).map(|tag| tag.name.clone()))
+            .collect()
+    }
+
+    /// Creates a reusable tag definition. The name is trimmed, truncated to
+    /// [`MAX_TAG_NAME_CHARS`] characters and unique case-insensitively. The
+    /// generated [`TagId`] is stable across every later rename.
+    pub fn add_tag(&mut self, raw_name: &str) -> Result<Tag, ConfigError> {
+        let name = normalize_tag_name(raw_name)?;
+        if self.tag_name_taken(&name, None) {
+            return Err(ConfigError::DuplicateTagName(name));
+        }
+        let tag = Tag {
+            id: TagId::generate(),
+            name,
+        };
+        self.tags.push(tag.clone());
+        Ok(tag)
+    }
+
+    /// Renames a tag. Only the display name changes: its `TagId` and every
+    /// host reference to it stay untouched.
+    pub fn rename_tag(&mut self, id: &str, raw_name: &str) -> Result<(), ConfigError> {
+        let name = normalize_tag_name(raw_name)?;
+        if self.tag(id).is_none() {
+            return Err(ConfigError::TagNotFound(id.to_string()));
+        }
+        if self.tag_name_taken(&name, Some(id)) {
+            return Err(ConfigError::DuplicateTagName(name));
+        }
+        if let Some(tag) = self.tags.iter_mut().find(|t| t.id.as_str() == id) {
+            tag.name = name;
+        }
+        Ok(())
+    }
+
+    /// Deletes a tag definition. Hosts stay; each host reference to the tag is
+    /// removed and reported. Invalid references therefore never survive.
+    pub fn delete_tag(&mut self, id: &str) -> Result<TagDeleteReport, ConfigError> {
+        let Some(pos) = self.tags.iter().position(|t| t.id.as_str() == id) else {
+            return Err(ConfigError::TagNotFound(id.to_string()));
+        };
+        let tag = self.tags.remove(pos);
+        let mut removed_host_refs = 0usize;
+        for host in &mut self.ssh_hosts {
+            let before = host.tags.len();
+            host.tags.retain(|tag_id| tag_id != &tag.id);
+            removed_host_refs += before - host.tags.len();
+        }
+        Ok(TagDeleteReport {
+            tag_id: tag.id,
+            tag_name: tag.name,
+            removed_host_refs,
+        })
+    }
+
+    /// Validates host tag references: every ID must name an existing tag and
+    /// no ID may appear twice. Nothing is modified on error.
+    pub fn validate_host_tag_refs(&self, tag_ids: &[TagId]) -> Result<(), ConfigError> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for id in tag_ids {
+            if self.tags.iter().all(|tag| &tag.id != id) {
+                return Err(ConfigError::TagNotFound(id.to_string()));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(ConfigError::DuplicateHostTag(id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces a host's tag assignments using stable tag IDs. Unknown or
+    /// duplicate references are rejected without changing any host.
+    pub fn set_ssh_host_tags(
+        &mut self,
+        host_id: &str,
+        tag_ids: &[TagId],
+    ) -> Result<(), ConfigError> {
+        if self.host(host_id).is_none() {
+            return Err(ConfigError::HostNotFound);
+        }
+        self.validate_host_tag_refs(tag_ids)?;
+        if let Some(host) = self.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
+            host.tags = tag_ids.to_vec();
+        }
+        Ok(())
+    }
+
+    /// Replaces a host's tag assignments by display names: existing tags are
+    /// reused (stable IDs preserved) and only genuinely new names create a new
+    /// tag definition. This is the legacy comma-separated tag editor path made
+    /// stable-ID safe. Empty names are ignored and at most
+    /// [`MAX_TAGS_PER_HOST`] distinct names are kept.
+    pub fn set_ssh_host_tag_names(
+        &mut self,
+        host_id: &str,
+        names: &[String],
+    ) -> Result<Vec<TagId>, ConfigError> {
+        if self.host(host_id).is_none() {
+            return Err(ConfigError::HostNotFound);
+        }
+        let mut normalized: Vec<String> = Vec::new();
+        for raw in names {
+            let name = normalize_tag_name(raw)?;
+            if normalized
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            normalized.push(name);
+            if normalized.len() >= MAX_TAGS_PER_HOST {
+                break;
+            }
+        }
+        let mut ids: Vec<TagId> = Vec::new();
+        for name in normalized {
+            let existing_id = self.tag_by_name(&name).map(|tag| tag.id.clone());
+            match existing_id {
+                Some(id) => ids.push(id),
+                None => ids.push(self.add_tag(&name)?.id),
+            }
+        }
+        self.validate_host_tag_refs(&ids)?;
+        if let Some(host) = self.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
+            host.tags = ids.clone();
+        }
+        Ok(ids)
+    }
+
+    /// Validates the whole tag graph: unique tag IDs and names, and every host
+    /// reference pointing to an existing tag with no duplicates. Store::save
+    /// invokes this before writing a snapshot so a hand-mutated ConfigState
+    /// cannot persist dangling or duplicate tag references.
+    pub fn validate_tags(&self) -> Result<(), ConfigError> {
+        let mut ids: BTreeSet<&str> = BTreeSet::new();
+        let mut names: Vec<&str> = Vec::new();
+        for tag in &self.tags {
+            if !ids.insert(tag.id.as_str()) {
+                return Err(ConfigError::DuplicateHostTag(tag.id.clone()));
+            }
+            if names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&tag.name))
+            {
+                return Err(ConfigError::DuplicateTagName(tag.name.clone()));
+            }
+            names.push(&tag.name);
+        }
+        for host in &self.ssh_hosts {
+            self.validate_host_tag_refs(&host.tags)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------- M1 full-field host CRUD
+
+    fn validate_ssh_host_details(
+        &self,
+        details: SshHostDetails,
+    ) -> Result<SshHostDetails, ConfigError> {
+        let core = self.normalize_ssh_draft(SshHostDraft {
+            name: details.name,
+            address: details.address,
+            port: details.port,
+            username: details.username,
+            env: details.env,
+            group_id: details.group_id,
+        })?;
+        self.validate_host_tag_refs(&details.tags)?;
+        Ok(SshHostDetails {
+            name: core.name,
+            address: core.address,
+            port: core.port,
+            username: core.username,
+            env: core.env,
+            group_id: core.group_id,
+            auth_method: details.auth_method,
+            identity_file: trim_optional(details.identity_file),
+            credential_ref: trim_optional(details.credential_ref),
+            favorite: details.favorite,
+            notes: details.notes.trim().to_string(),
+            proxy_jump: trim_optional(details.proxy_jump),
+            initial_directory: trim_optional(details.initial_directory),
+            connection_overrides: details.connection_overrides,
+            tags: details.tags,
+        })
+    }
+
+    /// Creates a host with every editable M1 field validated and stored.
+    pub fn add_ssh_host_with_details(
+        &mut self,
+        details: SshHostDetails,
+    ) -> Result<SshHostConfig, ConfigError> {
+        let details = self.validate_ssh_host_details(details)?;
+        let host = SshHostConfig {
+            id: new_id("host"),
+            name: details.name,
+            address: details.address,
+            port: details.port,
+            username: details.username,
+            env: details.env,
+            group_id: details.group_id,
+            auth_method: details.auth_method,
+            identity_file: details.identity_file,
+            credential_ref: details.credential_ref,
+            favorite: details.favorite,
+            last_used_at: None,
+            tags: details.tags,
+            notes: details.notes,
+            proxy_jump: details.proxy_jump,
+            initial_directory: details.initial_directory,
+            connection_overrides: details.connection_overrides,
+        };
+        self.ssh_hosts.push(host.clone());
+        Ok(host)
+    }
+
+    /// Replaces every editable field of an existing host. Identity and
+    /// `last_used_at` stay intact; unknown/duplicate tag references are
+    /// rejected before any field is changed.
+    pub fn update_ssh_host_details(
+        &mut self,
+        id: &str,
+        details: SshHostDetails,
+    ) -> Result<(), ConfigError> {
+        if self.host(id).is_none() {
+            return Err(ConfigError::HostNotFound);
+        }
+        let details = self.validate_ssh_host_details(details)?;
+        if let Some(host) = self.ssh_hosts.iter_mut().find(|h| h.id == id) {
+            host.name = details.name;
+            host.address = details.address;
+            host.port = details.port;
+            host.username = details.username;
+            host.env = details.env;
+            host.group_id = details.group_id;
+            host.auth_method = details.auth_method;
+            host.identity_file = details.identity_file;
+            host.credential_ref = details.credential_ref;
+            host.favorite = details.favorite;
+            host.notes = details.notes;
+            host.proxy_jump = details.proxy_jump;
+            host.initial_directory = details.initial_directory;
+            host.connection_overrides = details.connection_overrides;
+            host.tags = details.tags;
+        }
+        Ok(())
+    }
+
+    /// What a delete-host confirmation would show, including every open
+    /// workspace that still uses this host config. `open_workspace_ids` is the
+    /// list returned by the workspace runtime (M1 workspace IDs equal host IDs).
+    pub fn ssh_host_delete_scope(
+        &self,
+        id: &str,
+        open_workspace_ids: &[String],
+    ) -> Option<HostDeleteScope> {
+        let host = self.host(id)?.clone();
+        let mut using_workspaces: Vec<String> = open_workspace_ids
+            .iter()
+            .filter(|workspace| workspace.as_str() == id)
+            .cloned()
+            .collect();
+        using_workspaces.sort();
+        using_workspaces.dedup();
+        Some(HostDeleteScope {
+            host,
+            using_workspaces,
+        })
+    }
+
+    /// Deletes a host configuration only when no open workspace still uses it.
+    /// An in-use host returns [`ConfigError::HostInUse`] naming the workspaces.
+    /// Tag definitions, groups and independent host-key trust records are never
+    /// deleted by this operation.
+    pub fn delete_ssh_host(
+        &mut self,
+        id: &str,
+        open_workspace_ids: &[String],
+    ) -> Result<HostDeleteReport, ConfigError> {
+        let scope = self
+            .ssh_host_delete_scope(id, open_workspace_ids)
+            .ok_or(ConfigError::HostNotFound)?;
+        if scope.is_in_use() {
+            return Err(ConfigError::HostInUse {
+                host_name: scope.host.name,
+                workspaces: scope.using_workspaces,
+            });
+        }
+        let Some(pos) = self.ssh_hosts.iter().position(|h| h.id == id) else {
+            return Err(ConfigError::HostNotFound);
+        };
+        let host = self.ssh_hosts.remove(pos);
+        Ok(HostDeleteReport {
+            host_id: host.id,
+            host_name: host.name,
+            removed_tag_refs: host.tags.len(),
+        })
+    }
+
     fn normalize_db_draft(&self, draft: DbConfigDraft) -> Result<DbConfigDraft, ConfigError> {
         let name = required(&draft.name, "连接名称")?;
         let group_id = self.validate_group_ref(GroupKind::Database, draft.group_id.as_deref())?;
@@ -652,6 +1055,7 @@ impl ConfigState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigChangeSet {
     pub groups: BTreeSet<String>,
+    pub tags: BTreeSet<String>,
     pub ssh_hosts: BTreeSet<String>,
     pub db_configs: BTreeSet<String>,
 }
@@ -659,12 +1063,16 @@ pub struct ConfigChangeSet {
 impl ConfigChangeSet {
     pub fn overlaps(&self, other: &Self) -> bool {
         !self.groups.is_disjoint(&other.groups)
+            || !self.tags.is_disjoint(&other.tags)
             || !self.ssh_hosts.is_disjoint(&other.ssh_hosts)
             || !self.db_configs.is_disjoint(&other.db_configs)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.ssh_hosts.is_empty() && self.db_configs.is_empty()
+        self.groups.is_empty()
+            && self.tags.is_empty()
+            && self.ssh_hosts.is_empty()
+            && self.db_configs.is_empty()
     }
 }
 
@@ -734,6 +1142,12 @@ pub fn config_changes(before: &ConfigState, after: &ConfigState) -> ConfigChange
         &after.groups,
         |g| g.id.as_str(),
         &mut changes.groups,
+    );
+    collect_changed_ids(
+        &before.tags,
+        &after.tags,
+        |t| t.id.as_str(),
+        &mut changes.tags,
     );
     collect_changed_ids(
         &before.ssh_hosts,

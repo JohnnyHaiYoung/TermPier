@@ -1,8 +1,8 @@
 //! M1-05A 数据保护：备份收据、受保护恢复、schema 支持与迁移前备份前置。
 //!
 //! 所有测试只在 tempfile 临时目录里创建/修改 SQLite 文件，不读取真实用户数据。
-//! v1/v2/v3 旧库样本在当前进程内用 `store::MIGRATIONS` 的对应前缀 SQL 构造，
-//! 只放入文档保留地址、虚构指纹和脱敏中文名称；当前 v4 库通过真实 Store 创建。
+//! v1/v2/v3/v4 旧库样本在当前进程内用 `store::MIGRATIONS` 的对应前缀 SQL 构造，
+//! 只放入文档保留地址、虚构指纹和脱敏中文名称；当前 v5 库通过真实 Store 创建。
 
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -117,9 +117,12 @@ fn create_current_db(path: &Path, settings: &Settings, layout: &LayoutPrefs) {
     store.save_layout("host-alpha", layout).unwrap();
 }
 
-/// Builds a sanitized v1/v2/v3 sample using the frozen production migration SQL.
+/// Builds a sanitized v1/v2/v3/v4 sample using the frozen production migration SQL.
 fn create_legacy_db(path: &Path, version: usize) {
-    assert!((1..=3).contains(&version), "legacy sample is v1, v2 or v3");
+    assert!(
+        (1..=4).contains(&version),
+        "legacy sample is v1, v2, v3 or v4"
+    );
     let connection = Connection::open(path).unwrap();
     for sql in &MIGRATIONS[..version] {
         connection.execute_batch(sql).unwrap();
@@ -152,10 +155,13 @@ fn create_legacy_db(path: &Path, version: usize) {
 #[test]
 fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
     assert_eq!(MIN_SUPPORTED_SCHEMA_VERSION, 1);
-    assert_eq!(MAX_SUPPORTED_SCHEMA_VERSION, 4);
+    assert_eq!(MAX_SUPPORTED_SCHEMA_VERSION, 5);
     assert_eq!(SCHEMA_VERSION, MAX_SUPPORTED_SCHEMA_VERSION);
-    assert_eq!(SchemaVersion::CURRENT, SchemaVersion::V4);
-    assert_eq!(SchemaVersion::ALL.map(SchemaVersion::number), [1, 2, 3, 4]);
+    assert_eq!(SchemaVersion::CURRENT, SchemaVersion::V5);
+    assert_eq!(
+        SchemaVersion::ALL.map(SchemaVersion::number),
+        [1, 2, 3, 4, 5]
+    );
 
     assert_eq!(
         schema_support(1),
@@ -174,6 +180,10 @@ fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
         SchemaSupport::Supported(SchemaVersion::V4)
     );
     assert_eq!(
+        schema_support(5),
+        SchemaSupport::Supported(SchemaVersion::V5)
+    );
+    assert_eq!(
         schema_support(0),
         SchemaSupport::UnsupportedOld {
             found: 0,
@@ -188,28 +198,30 @@ fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
         }
     );
     assert_eq!(
-        schema_support(5),
+        schema_support(6),
         SchemaSupport::TooNew {
-            found: 5,
-            max_supported: 4
+            found: 6,
+            max_supported: 5
         }
     );
     assert_eq!(
         schema_support(99),
         SchemaSupport::TooNew {
             found: 99,
-            max_supported: 4
+            max_supported: 5
         }
     );
     assert!(schema_support(2).is_supported());
     assert!(schema_support(4).is_supported());
-    assert!(!schema_support(5).is_supported());
+    assert!(schema_support(5).is_supported());
+    assert!(!schema_support(6).is_supported());
     assert_eq!(schema_support(1).supported(), Some(SchemaVersion::V1));
-    assert_eq!(schema_support(5).supported(), None);
+    assert_eq!(schema_support(6).supported(), None);
     assert_eq!(SchemaVersion::from_number(3), Some(SchemaVersion::V3));
     assert_eq!(SchemaVersion::from_number(4), Some(SchemaVersion::V4));
+    assert_eq!(SchemaVersion::from_number(5), Some(SchemaVersion::V5));
     assert_eq!(SchemaVersion::from_number(0), None);
-    assert_eq!(SchemaVersion::from_number(5), None);
+    assert_eq!(SchemaVersion::from_number(6), None);
 
     let dir = tempdir();
     let v1 = dir.path().join("v1.sqlite3");
@@ -218,9 +230,11 @@ fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
     create_legacy_db(&v2, 2);
     let v3 = dir.path().join("v3.sqlite3");
     create_legacy_db(&v3, 3);
-    let v4 = dir.path().join(DB_FILE_NAME);
+    let v4 = dir.path().join("v4.sqlite3");
+    create_legacy_db(&v4, 4);
+    let v5 = dir.path().join(DB_FILE_NAME);
     create_current_db(
-        &v4,
+        &v5,
         &sample_settings(ThemeSetting::Dark, 18),
         &sample_layout(),
     );
@@ -228,13 +242,15 @@ fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
     assert_eq!(check_schema_support(&v2).unwrap(), SchemaVersion::V2);
     assert_eq!(check_schema_support(&v3).unwrap(), SchemaVersion::V3);
     assert_eq!(check_schema_support(&v4).unwrap(), SchemaVersion::V4);
+    assert_eq!(check_schema_support(&v5).unwrap(), SchemaVersion::V5);
     assert_eq!(inspect_database(&v1).unwrap().schema_version, 1);
     assert_eq!(inspect_database(&v2).unwrap().schema_version, 2);
     assert_eq!(inspect_database(&v3).unwrap().schema_version, 3);
     assert_eq!(inspect_database(&v4).unwrap().schema_version, 4);
+    assert_eq!(inspect_database(&v5).unwrap().schema_version, 5);
     assert_eq!(
-        inspect_database(&v4).unwrap().supported_version(),
-        Some(SchemaVersion::V4)
+        inspect_database(&v5).unwrap().supported_version(),
+        Some(SchemaVersion::V5)
     );
 
     let future = dir.path().join("future.sqlite3");
@@ -255,7 +271,7 @@ fn schema_support_matrix_matches_the_store_and_inspects_real_sqlite_files() {
         future_inspection.support,
         SchemaSupport::TooNew {
             found: 42,
-            max_supported: 4
+            max_supported: 5
         }
     );
     match check_schema_support(&future).unwrap_err() {
@@ -320,7 +336,7 @@ fn backup_is_byte_identical_with_a_receipt_and_restores_to_a_new_path() {
     assert_eq!(receipt.byte_len, original_bytes.len() as u64);
     assert_eq!(receipt.schema_version, SCHEMA_VERSION);
     assert!(receipt.created_at_unix_ms > 0);
-    assert_eq!(receipt.validate().unwrap(), SchemaVersion::V4);
+    assert_eq!(receipt.validate().unwrap(), SchemaVersion::V5);
 
     let backup_path = receipt.backup_path(&backup_dir).unwrap();
     let receipt_path = receipt.receipt_path(&backup_dir).unwrap();
@@ -337,7 +353,7 @@ fn backup_is_byte_identical_with_a_receipt_and_restores_to_a_new_path() {
     let raw_receipt = fs::read_to_string(&receipt_path).unwrap();
     assert!(raw_receipt.contains(DB_FILE_NAME));
     assert!(raw_receipt.contains(&original_hash));
-    assert!(raw_receipt.contains("\"schema_version\": 4"));
+    assert!(raw_receipt.contains("\"schema_version\": 5"));
     assert!(
         !raw_receipt.contains(&dir.path().to_string_lossy().replace('\\', "\\\\")),
         "receipt must contain file names only, not the absolute directory"
@@ -349,7 +365,7 @@ fn backup_is_byte_identical_with_a_receipt_and_restores_to_a_new_path() {
     assert_eq!(verified.backup_path, backup_path);
     assert_eq!(verified.sha256, original_hash);
     assert_eq!(verified.byte_len, original_bytes.len() as u64);
-    assert_eq!(verified.schema_version, SchemaVersion::V4);
+    assert_eq!(verified.schema_version, SchemaVersion::V5);
 
     // A second backup gets a distinct name; both stay independently verifiable.
     let second = backup_sqlite_file(&db, &backup_dir).unwrap();
@@ -370,7 +386,7 @@ fn backup_is_byte_identical_with_a_receipt_and_restores_to_a_new_path() {
     assert_eq!(report.target, restored_path);
     assert_eq!(report.sha256, original_hash);
     assert_eq!(report.byte_len, original_bytes.len() as u64);
-    assert_eq!(report.schema_version, SchemaVersion::V4);
+    assert_eq!(report.schema_version, SchemaVersion::V5);
     assert!(!report.replaced_valid_database);
     assert_eq!(fs::read(&restored_path).unwrap(), original_bytes);
     assert!(partial_files(restored_path.parent().unwrap()).is_empty());
@@ -399,7 +415,7 @@ fn restore_refuses_a_valid_target_until_overwrite_is_explicitly_allowed() {
     let backup_bytes = fs::read(&db).unwrap();
     let receipt = backup_sqlite_file(&db, &backup_dir).unwrap();
 
-    // Mutate the original into a different valid v4 database after the backup.
+    // Mutate the original into a different valid v5 database after the backup.
     let after = sample_settings(ThemeSetting::Light, 22);
     {
         let mut store = Store::open(&db, Profile::Normal).unwrap();
@@ -440,7 +456,7 @@ fn restore_refuses_a_valid_target_until_overwrite_is_explicitly_allowed() {
     )
     .unwrap();
     assert!(report.replaced_valid_database);
-    assert_eq!(report.schema_version, SchemaVersion::V4);
+    assert_eq!(report.schema_version, SchemaVersion::V5);
     assert_eq!(report.sha256, receipt.backup_sha256);
     assert_eq!(fs::read(&db).unwrap(), backup_bytes);
     {
@@ -492,8 +508,8 @@ fn restore_refuses_a_valid_target_until_overwrite_is_explicitly_allowed() {
 }
 
 #[test]
-fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
-    for source_version in [1_usize, 2_usize, 3_usize] {
+fn pre_migration_backup_rolls_back_v1_to_v4_and_migration_can_run_again() {
+    for source_version in [1_usize, 2_usize, 3_usize, 4_usize] {
         let dir = tempdir();
         let db = dir.path().join(DB_FILE_NAME);
         let backup_dir = dir.path().join("backups");
@@ -507,7 +523,7 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
         let receipt = match preparation {
             MigrationPreparation::BackupCreated { from, to, receipt } => {
                 assert_eq!(from, expected_version);
-                assert_eq!(to, SchemaVersion::V4);
+                assert_eq!(to, SchemaVersion::V5);
                 assert_eq!(receipt.schema_version, source_version as i64);
                 assert_eq!(receipt.source_sha256, legacy_hash);
                 assert_eq!(receipt.backup_sha256, legacy_hash);
@@ -558,7 +574,7 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
             "unexpected: {error}"
         );
 
-        // Real migration through the existing Store (v1/v2/v3 -> v4).
+        // Real migration through the existing Store (v1/v2/v3/v4 -> v5).
         let migrated_settings = sample_settings(ThemeSetting::Dark, 21);
         {
             let mut store = Store::open(&db, Profile::Normal).unwrap();
@@ -587,7 +603,7 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
         assert_ne!(migrated_bytes, legacy_bytes);
         assert_eq!(
             inspect_database(&db).unwrap().supported_version(),
-            Some(SchemaVersion::V4)
+            Some(SchemaVersion::V5)
         );
         assert!(table_columns(&db, "ssh_hosts")
             .iter()
@@ -595,6 +611,22 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
         assert!(table_columns(&db, "ssh_hosts")
             .iter()
             .any(|column| column == "notes"));
+        let migrated_columns = table_columns(&db, "ssh_hosts");
+        assert!(
+            !migrated_columns.iter().any(|column| column == "tags"),
+            "the legacy JSON tags column must be replaced by stable tag tables"
+        );
+        {
+            let connection = open_read_only(&db);
+            let tag_tables: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tags', 'ssh_host_tags')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tag_tables, 2, "v5 tag tables must exist after migration");
+        }
 
         let error = expect_err(verify_migration_precondition(&backup_dir, &receipt, &db));
         assert!(
@@ -649,9 +681,8 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
             Some(expected_version)
         );
         let columns = table_columns(&db, "ssh_hosts");
-        // A v1/v2 rollback must remove the v3 columns; a v3 source keeps them
-        // (they were already part of the old row). v4 columns must be gone in
-        // every case because no old source version had them.
+        // Older rollbacks keep exactly the columns their source version had.
+        // v5 tag tables must be gone in every case because no old source had them.
         if source_version < 3 {
             assert!(
                 !columns.iter().any(|column| column == "auth_method"),
@@ -665,14 +696,32 @@ fn pre_migration_backup_rolls_back_v1_and_v2_and_migration_can_run_again() {
             assert!(columns.iter().any(|column| column == "auth_method"));
             assert!(columns.iter().any(|column| column == "favorite"));
         }
-        assert!(
-            !columns
+        if source_version < 4 {
+            assert!(
+                !columns
+                    .iter()
+                    .any(|column| column == "notes" || column == "connection_overrides"),
+                "v4 column leaked after rollback: {columns:?}"
+            );
+        } else {
+            assert!(columns.iter().any(|column| column == "notes"));
+            assert!(columns
                 .iter()
-                .any(|column| column == "notes" || column == "connection_overrides"),
-            "v4 column leaked after rollback: {columns:?}"
-        );
+                .any(|column| column == "connection_overrides"));
+        }
         {
             let connection = open_read_only(&db);
+            let stale_tag_tables: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tags', 'ssh_host_tags')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stale_tag_tables, 0,
+                "v5 tag tables leaked after rollback to v{source_version}"
+            );
             let groups: i64 = connection
                 .query_row(
                     "SELECT COUNT(*) FROM groups WHERE name = '脱敏旧分组'",
@@ -1011,7 +1060,7 @@ fn newer_schema_databases_are_rejected_and_never_downgraded_or_overwritten() {
         inspection.support,
         SchemaSupport::TooNew {
             found: 99,
-            max_supported: 4
+            max_supported: 5
         }
     );
     assert_eq!(inspection.supported_version(), None);
@@ -1312,7 +1361,7 @@ fn receipts_with_unsafe_paths_or_invalid_fields_are_rejected_on_load_and_use() {
 }
 
 #[test]
-fn current_v4_database_needs_no_migration_backup_but_can_still_be_backed_up() {
+fn current_v5_database_needs_no_migration_backup_but_can_still_be_backed_up() {
     let dir = tempdir();
     let db = dir.path().join(DB_FILE_NAME);
     let backup_dir = dir.path().join("backups");
@@ -1325,7 +1374,7 @@ fn current_v4_database_needs_no_migration_backup_but_can_still_be_backed_up() {
     assert_eq!(
         preparation,
         MigrationPreparation::AlreadyCurrent {
-            schema_version: SchemaVersion::V4
+            schema_version: SchemaVersion::V5
         }
     );
     assert!(
@@ -1335,7 +1384,7 @@ fn current_v4_database_needs_no_migration_backup_but_can_still_be_backed_up() {
 
     let receipt = backup_sqlite_file(&db, &backup_dir).unwrap();
     let precondition = verify_migration_precondition(&backup_dir, &receipt, &db).unwrap();
-    assert_eq!(precondition.schema_version, SchemaVersion::V4);
+    assert_eq!(precondition.schema_version, SchemaVersion::V5);
     assert!(!precondition.migration_pending);
-    assert_eq!(precondition.backup.schema_version, SchemaVersion::V4);
+    assert_eq!(precondition.backup.schema_version, SchemaVersion::V5);
 }

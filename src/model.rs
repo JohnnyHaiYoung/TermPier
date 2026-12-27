@@ -4,7 +4,12 @@
 //! workspace runtime and local configuration storage. They contain no
 //! credentials: B01 only stores non-sensitive connection metadata.
 
-use serde::{Deserialize, Serialize};
+use crate::m1::ids::{IdError, MAX_ID_LEN};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Borrow;
+use std::fmt;
+use std::ops::Deref;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -172,6 +177,131 @@ impl AuthMethod {
     }
 }
 
+/// Stable, opaque identifier for a reusable tag definition (M1-T06).
+///
+/// A tag's display name can be renamed at any time without changing this
+/// token, so host references and filters survive renames. The token is a
+/// validated non-empty string (no whitespace/control characters, <= 256 bytes)
+/// and can never be derived from the mutable display name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TagId(String);
+
+impl TagId {
+    /// Creates a tag identifier from `value`, rejecting empty, padded,
+    /// whitespace-containing or over-long tokens.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(IdError::Empty { kind: "tag" });
+        }
+        if value.len() > MAX_ID_LEN {
+            return Err(IdError::TooLong { kind: "tag" });
+        }
+        if value.trim() != value {
+            return Err(IdError::SurroundingWhitespace { kind: "tag" });
+        }
+        if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(IdError::InvalidCharacter { kind: "tag" });
+        }
+        Ok(Self(value))
+    }
+
+    /// Generates a fresh opaque tag identifier. It is stable once stored;
+    /// only its uniqueness and validity are part of the contract.
+    pub fn generate() -> Self {
+        Self(new_id("tag"))
+    }
+
+    /// Borrows the token as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the identifier and returns its owned token.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for TagId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Deref for TagId {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for TagId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for TagId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for TagId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for TagId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl FromStr for TagId {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s.to_string())
+    }
+}
+
+impl TryFrom<String> for TagId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<TagId> for String {
+    fn from(value: TagId) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for TagId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        TagId::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A reusable non-sensitive tag definition. Hosts reference [`Tag::id`], not
+/// the mutable display name, so renaming never breaks host assignments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tag {
+    pub id: TagId,
+    pub name: String,
+}
+
 /// Terminal grid size for one server, in character cells. This is a
 /// configuration value only: M1 never resizes or opens a terminal with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,8 +360,10 @@ pub struct SshHostConfig {
     /// Unix seconds of the last successful connection, for the local Recents view.
     #[serde(default)]
     pub last_used_at: Option<u64>,
+    /// Stable tag references, never display names. A renamed tag keeps the
+    /// same [`TagId`], so these references remain valid.
     #[serde(default)]
-    pub tags: Vec<String>,
+    pub tags: Vec<TagId>,
     /// Local free-form note. Never a credential store: do not put passwords,
     /// passphrases or private-key text here.
     #[serde(default)]
@@ -265,6 +397,55 @@ pub struct SshHostDraft {
     pub username: String,
     pub env: EnvTag,
     pub group_id: Option<String>,
+}
+
+/// Every editable non-sensitive SSH host field (M1-T06 full-field CRUD).
+///
+/// `SshHostDraft` is intentionally kept as the minimal legacy form used by
+/// import/tests; this richer value is what the M1 edit dialog submits so
+/// notes, ProxyJump, initial directory, connection overrides, tags and the
+/// authentication preference can all be created and updated through one
+/// validated `ConfigState` call. `last_used_at` stays runtime-managed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshHostDetails {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub env: EnvTag,
+    pub group_id: Option<String>,
+    pub auth_method: AuthMethod,
+    pub identity_file: Option<String>,
+    pub credential_ref: Option<String>,
+    pub favorite: bool,
+    pub notes: String,
+    pub proxy_jump: Option<String>,
+    pub initial_directory: Option<String>,
+    pub connection_overrides: ConnectionOverrides,
+    pub tags: Vec<TagId>,
+}
+
+impl SshHostDetails {
+    /// Captures every editable field of an existing host for re-saving.
+    pub fn from_host(host: &SshHostConfig) -> Self {
+        Self {
+            name: host.name.clone(),
+            address: host.address.clone(),
+            port: host.port,
+            username: host.username.clone(),
+            env: host.env,
+            group_id: host.group_id.clone(),
+            auth_method: host.auth_method,
+            identity_file: host.identity_file.clone(),
+            credential_ref: host.credential_ref.clone(),
+            favorite: host.favorite,
+            notes: host.notes.clone(),
+            proxy_jump: host.proxy_jump.clone(),
+            initial_directory: host.initial_directory.clone(),
+            connection_overrides: host.connection_overrides,
+            tags: host.tags.clone(),
+        }
+    }
 }
 
 /// The seven database engines planned for 1.0. Engines only appear in the

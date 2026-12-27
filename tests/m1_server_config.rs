@@ -14,8 +14,8 @@ use tempfile::tempdir;
 use termpier::config::ConfigState;
 use termpier::m1::data_protection::{load_receipt, verify_backup, SchemaVersion};
 use termpier::model::{
-    AuthMethod, ConnectionOverrides, EnvTag, GroupKind, SshHostConfig, SshHostDraft, TerminalSize,
-    PROXY_JUMP_ROUTING_SUPPORTED,
+    AuthMethod, ConnectionOverrides, EnvTag, GroupKind, SshHostConfig, SshHostDraft, TagId,
+    TerminalSize, PROXY_JUMP_ROUTING_SUPPORTED,
 };
 use termpier::store::{
     Profile, Store, DB_FILE_NAME, MIGRATIONS, MIGRATION_BACKUP_DIR_NAME, SCHEMA_VERSION,
@@ -160,7 +160,13 @@ fn old_json_without_new_fields_deserializes_with_defaults_and_roundtrips() {
     );
     assert!(host.favorite);
     assert_eq!(host.last_used_at, Some(1_700_000_000));
-    assert_eq!(host.tags, vec!["prod".to_string(), "订单".to_string()]);
+    // Tag references are opaque validated tokens. Raw host JSON from before the
+    // tag-ID schema still decodes; persisted legacy rows get real migrated tag
+    // definitions via the v5 database migration (not via this JSON path).
+    assert_eq!(
+        host.tags,
+        vec![TagId::new("prod").unwrap(), TagId::new("订单").unwrap()]
+    );
 
     // New fields are absent from that JSON, so serde(default) supplies only
     // inert empty/default values and nothing is invented.
@@ -218,7 +224,9 @@ fn new_fields_save_and_reload_roundtrip_preserving_id_tags_group_and_env() {
     assert_eq!(created.connection_overrides, ConnectionOverrides::default());
 
     let mut extended = created.clone();
-    extended.tags = vec!["核心".into(), "orders".into()];
+    let core_tag = config.add_tag("核心").unwrap();
+    let orders_tag = config.add_tag("orders").unwrap();
+    extended.tags = vec![core_tag.id.clone(), orders_tag.id.clone()];
     extended.favorite = true;
     extended.last_used_at = Some(1_700_000_000);
     extended.auth_method = AuthMethod::PublicKey;
@@ -261,7 +269,16 @@ fn new_fields_save_and_reload_roundtrip_preserving_id_tags_group_and_env() {
         loaded_host.initial_directory.as_deref(),
         Some("/srv/orders")
     );
-    assert_eq!(loaded_host.tags, vec!["核心".to_string(), "orders".into()]);
+    assert_eq!(
+        loaded_host.tags,
+        vec![core_tag.id.clone(), orders_tag.id.clone()]
+    );
+    assert_eq!(
+        loaded.host_tag_names(loaded_host),
+        vec!["核心".to_string(), "orders".to_string()]
+    );
+    assert_eq!(loaded.tags.len(), 2);
+    assert_eq!(loaded.tag(core_tag.id.as_str()).unwrap().name, "核心");
     assert_eq!(
         loaded_host.group_id.as_deref(),
         Some(source_group.id.as_str())
@@ -389,9 +406,9 @@ fn new_fields_save_and_reload_roundtrip_preserving_id_tags_group_and_env() {
 }
 
 #[test]
-fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
+fn v3_database_is_backed_up_then_migrated_to_v5_keeping_every_old_row() {
     assert_eq!(MIGRATIONS.len() as i64, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
     let dir = tempdir().unwrap();
     let path = dir.path().join("normal").join(DB_FILE_NAME);
     create_v3_database(&path);
@@ -413,9 +430,9 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
     assert!(receipt_files(&backup_dir).is_empty());
 
     let mut store = Store::open(&path, Profile::Normal).unwrap();
-    assert_eq!(SCHEMA_VERSION, 4);
-    assert_eq!(store.schema_version().unwrap(), 4);
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(user_version(&path), 5);
 
     // M1-05A gate: a verified closed-file backup of the v3 bytes is made first
     // by Store::open; this matches data_protection's supported-version constants.
@@ -459,7 +476,17 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
     );
     assert!(host.favorite);
     assert_eq!(host.last_used_at, Some(1_700_000_000));
-    assert_eq!(host.tags, vec!["旧标签".to_string(), "legacy".to_string()]);
+    let legacy_tag_ids = host.tags.clone();
+    assert_eq!(legacy_tag_ids.len(), 2);
+    assert_eq!(
+        config.host_tag_names(host),
+        vec!["旧标签".to_string(), "legacy".to_string()]
+    );
+    assert_eq!(config.tags.len(), 2);
+    assert!(config
+        .tags
+        .iter()
+        .all(|tag| legacy_tag_ids.contains(&tag.id)));
     // v4 defaults for rows that predate the new columns.
     assert_eq!(host.notes, "");
     assert_eq!(host.proxy_jump, None);
@@ -478,7 +505,7 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].fingerprint, "SHA256:legacy-v3");
 
-    let v4_columns = table_columns(&path, "ssh_hosts");
+    let v5_columns = table_columns(&path, "ssh_hosts");
     for expected in [
         "notes",
         "proxy_jump",
@@ -486,13 +513,28 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
         "connection_overrides",
     ] {
         assert!(
-            v4_columns.iter().any(|column| column == expected),
-            "v4 column missing after migration: {expected}"
+            v5_columns.iter().any(|column| column == expected),
+            "v4 column missing after v5 migration: {expected}"
         );
+    }
+    assert!(
+        !v5_columns.iter().any(|column| column == "tags"),
+        "legacy string tags column must be dropped by v5"
+    );
+    {
+        let connection = Connection::open(&path).unwrap();
+        let tag_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tags', 'ssh_host_tags')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_tables, 2, "v5 tag tables must be created");
     }
 
     // The migrated old row can now persist the new fields, and reopening an
-    // already-v4 database is idempotent: no new backup, no further migration.
+    // already-v5 database is idempotent: no new backup, no further migration.
     let mut extended = config.clone();
     let migrated_host = extended
         .ssh_hosts
@@ -514,17 +556,21 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
     drop(store);
 
     let store = Store::open(&path, Profile::Normal).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     assert_eq!(
         receipt_files(&backup_dir).len(),
         1,
-        "an already-v4 database must not be backed up again"
+        "an already-v5 database must not be backed up again"
     );
     let reloaded = store.load_config().unwrap();
     assert_eq!(reloaded, extended);
     let host = reloaded.host("host-legacy").unwrap();
     assert_eq!(host.name, "旧主机");
-    assert_eq!(host.tags, vec!["旧标签".to_string(), "legacy".to_string()]);
+    assert_eq!(host.tags, legacy_tag_ids);
+    assert_eq!(
+        reloaded.host_tag_names(host),
+        vec!["旧标签".to_string(), "legacy".to_string()]
+    );
     assert_eq!(host.notes, "迁移后添加的备注");
     assert_eq!(host.proxy_jump.as_deref(), Some("ops@bastion.example"));
     assert_eq!(host.initial_directory.as_deref(), Some("/srv/legacy"));
@@ -541,8 +587,8 @@ fn v3_database_is_backed_up_then_migrated_to_v4_keeping_every_old_row() {
 }
 
 #[test]
-fn v1_and_v2_databases_also_migrate_to_v4_with_default_new_fields() {
-    for source_version in [1_usize, 2_usize] {
+fn v1_to_v4_databases_also_migrate_to_v5_with_default_new_fields() {
+    for source_version in [1_usize, 2_usize, 3_usize, 4_usize] {
         let dir = tempdir().unwrap();
         let path = dir.path().join(DB_FILE_NAME);
         {
@@ -569,7 +615,7 @@ fn v1_and_v2_databases_also_migrate_to_v4_with_default_new_fields() {
         let backup_dir = path.parent().unwrap().join(MIGRATION_BACKUP_DIR_NAME);
         let store = Store::open(&path, Profile::Normal).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         assert_eq!(
             receipt_files(&backup_dir).len(),
             1,
@@ -588,9 +634,19 @@ fn v1_and_v2_databases_also_migrate_to_v4_with_default_new_fields() {
         assert_eq!(host.proxy_jump, None);
         assert_eq!(host.initial_directory, None);
         assert_eq!(host.connection_overrides, ConnectionOverrides::default());
+        assert!(host.tags.is_empty());
         assert!(table_columns(&path, "ssh_hosts")
             .iter()
             .any(|column| column == "connection_overrides"));
+        let tag_tables: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tags', 'ssh_host_tags')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_tables, 2);
     }
 }
 

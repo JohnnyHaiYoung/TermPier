@@ -40,6 +40,21 @@ pub(super) struct SshDialog {
     username: String,
     env: EnvTag,
     group_id: Option<String>,
+    auth_method: AuthMethod,
+    identity_file: String,
+    credential_ref: String,
+    favorite: bool,
+    notes: String,
+    proxy_jump: String,
+    initial_directory: String,
+    /// Empty means inherit the global keepalive; otherwise 0..=3600 seconds.
+    keepalive_secs: String,
+    /// Empty pair means the default terminal size; both must be set together.
+    terminal_cols: String,
+    terminal_rows: String,
+    /// Stable tag references are carried through an edit unchanged; the
+    /// separate tag editor modal is the tag-assignment UI.
+    tags: Vec<TagId>,
     error: Option<String>,
 }
 
@@ -218,6 +233,29 @@ impl TermPierApp {
                     username: host.username.clone(),
                     env: host.env,
                     group_id: host.group_id.clone(),
+                    auth_method: host.auth_method,
+                    identity_file: host.identity_file.clone().unwrap_or_default(),
+                    credential_ref: host.credential_ref.clone().unwrap_or_default(),
+                    favorite: host.favorite,
+                    notes: host.notes.clone(),
+                    proxy_jump: host.proxy_jump.clone().unwrap_or_default(),
+                    initial_directory: host.initial_directory.clone().unwrap_or_default(),
+                    keepalive_secs: host
+                        .connection_overrides
+                        .keepalive_secs
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                    terminal_cols: host
+                        .connection_overrides
+                        .terminal_size
+                        .map(|s| s.cols.to_string())
+                        .unwrap_or_default(),
+                    terminal_rows: host
+                        .connection_overrides
+                        .terminal_size
+                        .map(|s| s.rows.to_string())
+                        .unwrap_or_default(),
+                    tags: host.tags.clone(),
                     error: None,
                 }
             }
@@ -231,6 +269,17 @@ impl TermPierApp {
                 username: String::new(),
                 env: EnvTag::Unmarked,
                 group_id,
+                auth_method: AuthMethod::default(),
+                identity_file: String::new(),
+                credential_ref: String::new(),
+                favorite: false,
+                notes: String::new(),
+                proxy_jump: String::new(),
+                initial_directory: String::new(),
+                keepalive_secs: String::new(),
+                terminal_cols: String::new(),
+                terminal_rows: String::new(),
+                tags: Vec::new(),
                 error: None,
             },
         };
@@ -600,7 +649,7 @@ impl TermPierApp {
             ui,
             p,
             if is_edit { "编辑 SSH 主机" } else { "添加 SSH 主机" },
-            "只保存非敏感连接信息。密码、私钥、口令与 Agent 信息不会在本批次收集；保存不会连接或测试。",
+            "只保存非敏感连接信息；密码、私钥正文、口令不会写入配置。认证偏好、备注、ProxyJump 与连接级覆盖仅保存，保存不会连接或测试。",
             width,
         );
         let scroll_h = (screen_h - 300.0).clamp(180.0, 470.0);
@@ -641,7 +690,82 @@ impl TermPierApp {
                     .collect();
                 group_combo(ui, p, "tp_ssh_dialog_group", &options, &mut d.group_id);
                 ui.add_space(6.0);
-                note_box(ui, p, "认证方式（密码 / 密钥 / Agent / 交互认证）将在 B02/B03 批次接入；B01 不保存任何凭据。");
+                form_label(ui, p, "认证方式（仅偏好，不含凭据）");
+                auth_selector(ui, p, &mut d.auth_method);
+                form_label(ui, p, "私钥文件路径（只存路径，不存私钥正文）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.identity_file,
+                    "可选，例如：C:/Users/me/.ssh/id_ed25519",
+                    needs_focus,
+                );
+                form_label(ui, p, "凭据引用（只存系统凭据库引用，不存凭据内容）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.credential_ref,
+                    "可选，例如：keyring:termpier:normal:host-id:password",
+                    needs_focus,
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut d.favorite, "收藏此主机");
+                form_label(ui, p, "备注");
+                ui.add(
+                    egui::TextEdit::multiline(&mut d.notes)
+                        .font(font_ui(13.0))
+                        .text_color(p.text)
+                        .background_color(p.input_bg)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(8, 7))
+                        .hint_text(
+                            RichText::new("本地备注（不要填写密码、私钥等秘密）")
+                                .font(font_ui(12.2))
+                                .color(p.text_faint),
+                        ),
+                );
+                form_label(ui, p, "ProxyJump（仅保存配置；M1 不建立跳板路由）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.proxy_jump,
+                    "可选，例如：ops@bastion.example:2222",
+                    needs_focus,
+                );
+                form_label(ui, p, "初始目录（仅保存配置，下次连接由 M2 使用）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.initial_directory,
+                    "可选，例如：/srv/app",
+                    needs_focus,
+                );
+                form_label(ui, p, "连接级覆盖（留空 = 继承全局或默认值）");
+                form_label(ui, p, "保活秒数覆盖（留空继承全局，0=关闭）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.keepalive_secs,
+                    "可选，0–3600，例如：45",
+                    needs_focus,
+                );
+                form_label(ui, p, "终端列数覆盖（留空使用默认尺寸）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.terminal_cols,
+                    "可选，例如：120",
+                    needs_focus,
+                );
+                form_label(ui, p, "终端行数覆盖（留空使用默认尺寸）");
+                form_input(
+                    ui,
+                    p,
+                    &mut d.terminal_rows,
+                    "可选，例如：40",
+                    needs_focus,
+                );
             });
         if let Some(err) = &d.error {
             ui.add_space(4.0);
@@ -670,40 +794,98 @@ impl TermPierApp {
             if parsed_port.is_none() {
                 d.error = Some("端口必须是 1–65535 的整数".to_string());
             } else {
-                let draft = SshHostDraft {
-                    name: d.name.clone(),
-                    address: d.address.clone(),
-                    port: parsed_port.unwrap_or(22),
-                    username: d.username.clone(),
-                    env: d.env,
-                    group_id: d.group_id.clone(),
-                };
-                let editing = d.editing.clone();
-                let original = d.original.clone();
-                let result = self.apply_config_checked(original.as_ref(), |cfg| {
-                    if let Some(id) = editing.clone() {
-                        cfg.update_ssh_host(&id, draft.clone())?;
-                        Ok(id)
-                    } else {
-                        Ok(cfg.add_ssh_host(draft.clone())?.id)
-                    }
-                });
-                match result {
-                    Ok(id) => {
-                        if editing.is_none() || self.active_host.is_none() {
-                            self.active_host = None;
-                            self.selected_ssh_host = Some(id);
+                let mut override_error: Option<String> = None;
+                let keepalive_secs = if d.keepalive_secs.trim().is_empty() {
+                    None
+                } else {
+                    match d.keepalive_secs.trim().parse::<u32>() {
+                        Ok(value) if value <= 3600 => Some(value),
+                        _ => {
+                            override_error = Some(
+                                "连接覆盖：保活秒数需为 0–3600 的整数，或留空继承全局".to_string(),
+                            );
+                            None
                         }
-                        self.set_notice(
-                            NoticeKind::Success,
-                            format!(
-                                "已保存 SSH 主机「{}」（未连接）；本批次不会发起网络连接。",
-                                draft.name.trim()
-                            ),
-                        );
-                        *close = true;
                     }
-                    Err(e) => d.error = Some(e),
+                };
+                let terminal_size = match (d.terminal_cols.trim(), d.terminal_rows.trim()) {
+                    ("", "") => None,
+                    (cols, rows) if !cols.is_empty() && !rows.is_empty() => {
+                        let parsed = cols
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|value| (1..=1000).contains(value))
+                            .zip(
+                                rows.parse::<u16>()
+                                    .ok()
+                                    .filter(|value| (1..=1000).contains(value)),
+                            );
+                        match parsed {
+                            Some((cols, rows)) => Some(TerminalSize { cols, rows }),
+                            None => {
+                                override_error =
+                                    Some("连接覆盖：终端列数与行数需为 1–1000 的整数".to_string());
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        override_error = Some(
+                            "连接覆盖：终端列数与行数需同时填写，或都留空使用默认尺寸".to_string(),
+                        );
+                        None
+                    }
+                };
+                if let Some(error) = override_error {
+                    d.error = Some(error);
+                } else {
+                    let details = SshHostDetails {
+                        name: d.name.clone(),
+                        address: d.address.clone(),
+                        port: parsed_port.unwrap_or(22),
+                        username: d.username.clone(),
+                        env: d.env,
+                        group_id: d.group_id.clone(),
+                        auth_method: d.auth_method,
+                        identity_file: non_empty_text(&d.identity_file),
+                        credential_ref: non_empty_text(&d.credential_ref),
+                        favorite: d.favorite,
+                        notes: d.notes.clone(),
+                        proxy_jump: non_empty_text(&d.proxy_jump),
+                        initial_directory: non_empty_text(&d.initial_directory),
+                        connection_overrides: ConnectionOverrides {
+                            keepalive_secs,
+                            terminal_size,
+                        },
+                        tags: d.tags.clone(),
+                    };
+                    let editing = d.editing.clone();
+                    let original = d.original.clone();
+                    let result = self.apply_config_checked(original.as_ref(), |cfg| {
+                        if let Some(id) = editing.clone() {
+                            cfg.update_ssh_host_details(&id, details.clone())?;
+                            Ok(id)
+                        } else {
+                            Ok(cfg.add_ssh_host_with_details(details.clone())?.id)
+                        }
+                    });
+                    match result {
+                        Ok(id) => {
+                            if editing.is_none() || self.active_host.is_none() {
+                                self.active_host = None;
+                                self.selected_ssh_host = Some(id);
+                            }
+                            self.set_notice(
+                                NoticeKind::Success,
+                                format!(
+                                    "已保存 SSH 主机「{}」（未连接）；本批次不会发起网络连接。",
+                                    details.name.trim()
+                                ),
+                            );
+                            *close = true;
+                        }
+                        Err(e) => d.error = Some(e),
+                    }
                 }
             }
         }
@@ -1565,6 +1747,48 @@ fn group_combo(
                 );
             }
         });
+}
+
+fn auth_selector(ui: &mut Ui, p: &Palette, auth: &mut AuthMethod) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for option in AuthMethod::ALL {
+            let selected = *auth == option;
+            let button = egui::Button::new(
+                RichText::new(option.label())
+                    .font(if selected {
+                        font_bold(12.0)
+                    } else {
+                        font_ui(12.0)
+                    })
+                    .color(if selected {
+                        p.accent_text
+                    } else {
+                        p.text_muted
+                    }),
+            )
+            .fill(if selected { p.accent_soft } else { p.button })
+            .stroke(if selected {
+                Stroke::new(1.0, p.accent)
+            } else {
+                Stroke::new(1.0, p.border)
+            })
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 28.0));
+            if ui.add(button).clicked() {
+                *auth = option;
+            }
+        }
+    });
+}
+
+fn non_empty_text(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 fn note_box(ui: &mut Ui, p: &Palette, text: &str) {

@@ -24,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 /// Migration backups live next to the profile database, never inside the source file.
 pub const MIGRATION_BACKUP_DIR_NAME: &str = "m1-migration-backups";
@@ -265,8 +265,52 @@ ALTER TABLE ssh_hosts ADD COLUMN initial_directory TEXT;
 ALTER TABLE ssh_hosts ADD COLUMN connection_overrides TEXT NOT NULL DEFAULT '{}';
 ";
 
+/// M1-T06: turn the legacy JSON string-array `ssh_hosts.tags` column into
+/// stable tag definitions plus host references. Existing names are migrated
+/// once, de-duplicated case-insensitively, and each host keeps its original
+/// tag order. The legacy column is then dropped; no host row is deleted.
+const MIGRATION_V5: &str = r#"
+CREATE TABLE tags (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    CHECK (length(trim(name)) > 0)
+);
+CREATE UNIQUE INDEX idx_tags_name_nocase ON tags(name COLLATE NOCASE);
+
+CREATE TABLE ssh_host_tags (
+    host_id TEXT NOT NULL REFERENCES ssh_hosts(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (host_id, tag_id)
+);
+CREATE INDEX idx_ssh_host_tags_tag ON ssh_host_tags(tag_id);
+
+INSERT INTO tags (id, name)
+SELECT 'tag-' || lower(hex(randomblob(12))), MIN(substr(trim(je.value), 1, 32))
+FROM ssh_hosts h,
+     json_each(CASE WHEN json_valid(h.tags) AND json_type(h.tags) = 'array' THEN h.tags ELSE '[]' END) AS je
+WHERE je.type = 'text' AND trim(je.value) <> ''
+GROUP BY substr(trim(je.value), 1, 32) COLLATE NOCASE;
+
+INSERT OR IGNORE INTO ssh_host_tags (host_id, tag_id, position)
+SELECT h.id, t.id, je.key
+FROM ssh_hosts h,
+     json_each(CASE WHEN json_valid(h.tags) AND json_type(h.tags) = 'array' THEN h.tags ELSE '[]' END) AS je
+JOIN tags t ON t.name = substr(trim(je.value), 1, 32) COLLATE NOCASE
+WHERE je.type = 'text' AND trim(je.value) <> ''
+ORDER BY h.rowid, je.key;
+
+ALTER TABLE ssh_hosts DROP COLUMN tags;
+"#;
+
 /// Ordered migrations. Version N is applied when PRAGMA user_version < N.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
+pub const MIGRATIONS: &[&str] = &[
+    MIGRATION_V1,
+    MIGRATION_V2,
+    MIGRATION_V3,
+    MIGRATION_V4,
+    MIGRATION_V5,
+];
 
 /// Computes the isolated directory for a run profile below a base data root.
 pub fn profile_dir(base_root: &Path, profile: Profile) -> PathBuf {
@@ -384,8 +428,39 @@ impl Store {
             });
         }
 
+        // Tags are definitions with stable IDs; hosts reference them only by
+        // ID through ssh_host_tags. Definition order and host assignment order
+        // are both preserved.
+        let mut stmt = tx.prepare("SELECT id, name FROM tags ORDER BY rowid")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, name) = row?;
+            let id = TagId::new(id)
+                .map_err(|error| StoreError::Data(format!("无效标签 ID：{error}")))?;
+            config.tags.push(Tag { id, name });
+        }
+
+        let mut host_tags: HashMap<String, Vec<TagId>> = HashMap::new();
+        let mut stmt = tx.prepare("SELECT host_id, tag_id FROM ssh_host_tags ORDER BY rowid")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (host_id, tag_id) = row?;
+            let tag_id = TagId::new(tag_id)
+                .map_err(|error| StoreError::Data(format!("无效标签 ID：{error}")))?;
+            if !config.tags.iter().any(|tag| tag.id == tag_id) {
+                return Err(StoreError::Data(format!(
+                    "主机 {host_id} 引用了不存在的标签 {tag_id}"
+                )));
+            }
+            host_tags.entry(host_id).or_default().push(tag_id);
+        }
+
         let mut stmt = tx.prepare(
-            "SELECT id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags, notes, proxy_jump, initial_directory, connection_overrides FROM ssh_hosts ORDER BY rowid",
+            "SELECT id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, notes, proxy_jump, initial_directory, connection_overrides FROM ssh_hosts ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -402,10 +477,9 @@ impl Store {
                 row.get::<_, i64>(10)?,
                 row.get::<_, Option<i64>>(11)?,
                 row.get::<_, String>(12)?,
-                row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(13)?,
                 row.get::<_, Option<String>>(14)?,
-                row.get::<_, Option<String>>(15)?,
-                row.get::<_, String>(16)?,
+                row.get::<_, String>(15)?,
             ))
         })?;
         for row in rows {
@@ -422,7 +496,6 @@ impl Store {
                 credential_ref,
                 favorite,
                 last_used_at,
-                tags,
                 notes,
                 proxy_jump,
                 initial_directory,
@@ -432,9 +505,9 @@ impl Store {
                 .ok_or_else(|| StoreError::Data(format!("未知环境标记：{env}")))?;
             let port =
                 u16::try_from(port).map_err(|_| StoreError::Data(format!("无效端口：{port}")))?;
-            let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
             let connection_overrides: ConnectionOverrides =
                 serde_json::from_str(&connection_overrides).unwrap_or_default();
+            let tags = host_tags.remove(&id).unwrap_or_default();
             config.ssh_hosts.push(SshHostConfig {
                 id,
                 name,
@@ -553,6 +626,11 @@ impl Store {
     }
 
     pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<ConfigState> {
+        // Reject dangling/duplicate tag references before touching the database
+        // (the v5 foreign keys and composite primary key are the final guard).
+        config
+            .validate_tags()
+            .map_err(|error| StoreError::Data(format!("标签配置无效：{error}")))?;
         let expected = config.revision();
         // IMMEDIATE takes the write lock before reading the revision, so two
         // instances racing with the same snapshot cannot both succeed.
@@ -563,9 +641,11 @@ impl Store {
         if actual != expected {
             return Err(StoreError::Conflict { expected, actual });
         }
+        tx.execute("DELETE FROM ssh_host_tags", [])?;
         tx.execute("DELETE FROM ssh_hosts", [])?;
         tx.execute("DELETE FROM db_configs", [])?;
         tx.execute("DELETE FROM groups", [])?;
+        tx.execute("DELETE FROM tags", [])?;
         for g in &config.groups {
             tx.execute(
                 "INSERT INTO groups (id, kind, parent_id, name) VALUES (?1, ?2, NULL, ?3)",
@@ -580,12 +660,17 @@ impl Store {
                 )?;
             }
         }
+        for tag in &config.tags {
+            tx.execute(
+                "INSERT INTO tags (id, name) VALUES (?1, ?2)",
+                params![tag.id.as_str(), tag.name],
+            )?;
+        }
         for h in &config.ssh_hosts {
-            let tags_json = serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".to_string());
             let overrides_json =
                 serde_json::to_string(&h.connection_overrides).unwrap_or_else(|_| "{}".to_string());
             tx.execute(
-                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags, notes, proxy_jump, initial_directory, connection_overrides) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, notes, proxy_jump, initial_directory, connection_overrides) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     h.id,
                     h.name,
@@ -599,13 +684,20 @@ impl Store {
                     h.credential_ref,
                     i64::from(h.favorite),
                     h.last_used_at.and_then(|v| i64::try_from(v).ok()),
-                    tags_json,
                     h.notes,
                     h.proxy_jump,
                     h.initial_directory,
                     overrides_json
                 ],
             )?;
+        }
+        for h in &config.ssh_hosts {
+            for (position, tag_id) in h.tags.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO ssh_host_tags (host_id, tag_id, position) VALUES (?1, ?2, ?3)",
+                    params![h.id, tag_id.as_str(), position as i64],
+                )?;
+            }
         }
         for c in &config.db_configs {
             tx.execute(

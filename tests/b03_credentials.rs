@@ -150,7 +150,8 @@ fn export_and_working_config_never_contain_secret_or_credential_reference() {
         "password",
     ));
     config.ssh_hosts[0].favorite = true;
-    config.ssh_hosts[0].tags = vec!["prod".into()];
+    let prod_tag = config.add_tag("prod").unwrap();
+    config.ssh_hosts[0].tags = vec![prod_tag.id];
     let exported = export_safe_config(&config).unwrap();
     assert!(exported.contains("\"format\": \"termpier-safe-export\""));
     assert!(exported.contains("host-export"));

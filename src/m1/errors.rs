@@ -327,11 +327,12 @@ impl SecretScan {
 
 /// Redact secrets from text using the shared M1 redaction mapping.
 ///
-/// Supported shapes include PEM/OpenSSH/PGP private key blocks, connection URIs
-/// with userinfo, bare user:password@host forms, Authorization/Proxy-Authorization
-/// and Cookie headers, password/passphrase/secret/token/api-key assignments
-/// (including JSON, query strings, DSN fields, command-line flags and Chinese
-/// labels), standalone Bearer tokens and common API token shapes.
+/// Supported shapes include PEM/OpenSSH/PGP private key blocks, PuTTY
+/// user-key blocks, connection URIs with userinfo, bare user:password@host
+/// forms, Authorization/Proxy-Authorization and Cookie headers,
+/// password/passphrase/secret/token/api-key assignments (including JSON, query
+/// strings, DSN fields, command-line flags, sshpass -p and Chinese labels),
+/// standalone Bearer tokens and common API token shapes.
 pub fn sanitize_text(input: &str) -> String {
     scan_for_secrets(input).into_sanitized_text()
 }
@@ -349,12 +350,14 @@ pub fn contains_secret_material(input: &str) -> bool {
 pub fn scan_for_secrets(input: &str) -> SecretScan {
     let mut text = input.to_string();
     let mut findings: Vec<SecretKind> = Vec::new();
-    let passes: [(SecretKind, fn(&str, usize) -> Option<RedactMatch>); 7] = [
+    let passes: [(SecretKind, fn(&str, usize) -> Option<RedactMatch>); 9] = [
         (SecretKind::PrivateKey, find_private_key),
+        (SecretKind::PrivateKey, find_putty_private_key),
         (SecretKind::ConnectionString, find_connection_uri),
         (SecretKind::ConnectionString, find_bare_userinfo),
         (SecretKind::AuthorizationHeader, find_authorization_header),
         (SecretKind::CredentialAssignment, find_assignment),
+        (SecretKind::CredentialAssignment, find_sshpass_password),
         (SecretKind::BearerToken, find_bearer_token),
         (SecretKind::ApiToken, find_known_token),
     ];
@@ -897,8 +900,11 @@ fn find_authorization_header(input: &str, from: usize) -> Option<RedactMatch> {
                         }
                         let mut end = position;
                         while end < bytes.len()
-                            && !matches!(bytes[end], b'\r' | b'\n' | b'"' | b'\'')
+                            && !matches!(bytes[end], b'\r' | b'\n' | b'"' | b'\'' | b'\\')
                         {
+                            // A backslash boundary also stops before a JSON-escaped
+                            // newline in a serialized multiline log/error string, so
+                            // redacted headers stay idempotent there.
                             end += 1;
                         }
                         while end > position && matches!(bytes[end - 1], b' ' | b'\t') {
@@ -1016,6 +1022,16 @@ fn looks_like_api_token(chunk: &str) -> bool {
     {
         return true;
     }
+    for prefix in [&b"glpat-"[..], &b"npm_"[..], &b"hf_"[..]] {
+        if bytes.len() >= prefix.len() + 20
+            && bytes.starts_with(prefix)
+            && bytes[prefix.len()..]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return true;
+        }
+    }
     for prefix in [
         &b"xoxb-"[..],
         &b"xoxp-"[..],
@@ -1033,7 +1049,7 @@ fn looks_like_api_token(chunk: &str) -> bool {
         }
     }
     if bytes.len() == 20
-        && bytes.starts_with(b"AKIA")
+        && (bytes.starts_with(b"AKIA") || bytes.starts_with(b"ASIA"))
         && bytes[4..]
             .iter()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
@@ -1138,6 +1154,87 @@ fn find_private_key(input: &str, from: usize) -> Option<RedactMatch> {
                     end,
                     replacement: REDACTED_PRIVATE_KEY,
                 });
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Redact a PuTTY-User-Key-File block. The block ends at a blank line; when
+/// no blank line is present (or newlines were escaped in a single-line log),
+/// redact conservatively through the end of the text.
+fn find_putty_private_key(input: &str, from: usize) -> Option<RedactMatch> {
+    let bytes = input.as_bytes();
+    let marker = b"PuTTY-User-Key-File-";
+    let mut index = from;
+    while index + marker.len() <= bytes.len() {
+        if &bytes[index..index + marker.len()] == marker
+            && bytes
+                .get(index + marker.len())
+                .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            let mut end = bytes.len();
+            let mut cursor = index;
+            while let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'\n') {
+                let newline = cursor + relative;
+                let next = newline + 1;
+                if next >= bytes.len() {
+                    break;
+                }
+                if bytes[next] == b'\n'
+                    || (bytes[next] == b'\r' && next + 1 < bytes.len() && bytes[next + 1] == b'\n')
+                {
+                    end = next;
+                    break;
+                }
+                cursor = next;
+            }
+            return Some(RedactMatch {
+                start: index,
+                end,
+                replacement: REDACTED_PRIVATE_KEY,
+            });
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Redact the password argument of a command-line sshpass invocation such as
+/// sshpass -p secret or sshpass -psecret. Only the password token is replaced;
+/// the command and surrounding log context remain readable.
+fn find_sshpass_password(input: &str, from: usize) -> Option<RedactMatch> {
+    let bytes = input.as_bytes();
+    let word = b"sshpass";
+    let mut index = from;
+    while index + word.len() <= bytes.len() {
+        if bytes[index..index + word.len()].eq_ignore_ascii_case(word) {
+            let boundary_before = index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric()
+                    || bytes[index - 1] == b'_'
+                    || bytes[index - 1] == b'-');
+            let after = index + word.len();
+            let boundary_after = after >= bytes.len()
+                || !(bytes[after].is_ascii_alphanumeric()
+                    || bytes[after] == b'_'
+                    || bytes[after] == b'-');
+            if boundary_before && boundary_after {
+                let position = skip_hspace(bytes, after);
+                if position + 1 < bytes.len()
+                    && bytes[position] == b'-'
+                    && matches!(bytes[position + 1], b'p' | b'P')
+                {
+                    let mut value_start = position + 2;
+                    if value_start < bytes.len() && matches!(bytes[value_start], b' ' | b'\t') {
+                        value_start = skip_hspace(bytes, value_start);
+                    }
+                    if value_start < bytes.len() && !matches!(bytes[value_start], b'\r' | b'\n') {
+                        if let Some(found) = redact_value_at(bytes, value_start) {
+                            return Some(found);
+                        }
+                    }
+                }
             }
         }
         index += 1;

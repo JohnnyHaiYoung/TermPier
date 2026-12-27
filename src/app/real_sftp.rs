@@ -531,10 +531,26 @@ impl TermPierApp {
                         copy_clicked = true;
                     }
                     let hidden_label = if show_hidden { "隐藏点文件" } else { "显示隐藏文件" };
-                    if ui.button(hidden_label).clicked() {
-                        self.settings.show_hidden_files = !self.settings.show_hidden_files;
-                        self.save_settings();
-                        hidden_toggled = true;
+                    let target_hidden = !show_hidden;
+                    if ui
+                        .button(hidden_label)
+                        .on_hover_text("点击后自动以设置草稿保存并应用；也可在设置中修改")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        if self.apply_single_setting_change(&ctx, |snapshot| {
+                            snapshot.ssh.show_hidden_files = target_hidden;
+                        }) {
+                            hidden_toggled = true;
+                            self.set_notice(
+                                NoticeKind::Info,
+                                if target_hidden {
+                                    "已显示隐藏文件（点文件）。"
+                                } else {
+                                    "已隐藏点文件。"
+                                },
+                            );
+                        }
                     }
                 });
                 ui.add_space(4.0);

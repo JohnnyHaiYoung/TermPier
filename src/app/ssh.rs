@@ -519,9 +519,24 @@ impl TermPierApp {
             ui.add_space(12.0);
             ui.checkbox(&mut self.real_ssh.host_favorites_only, "仅收藏");
             let mut recent = self.settings.hosts_recent_first;
-            if ui.checkbox(&mut recent, "最近优先").changed() {
-                self.settings.hosts_recent_first = recent;
-                self.save_settings();
+            if ui
+                .checkbox(&mut recent, "最近优先")
+                .on_hover_text("点击后自动以设置草稿保存并应用；也可在设置中修改")
+                .changed()
+            {
+                let ctx = ui.ctx().clone();
+                if self.apply_single_setting_change(&ctx, |snapshot| {
+                    snapshot.ssh.hosts_recent_first = recent;
+                }) {
+                    self.set_notice(
+                        super::NoticeKind::Info,
+                        if recent {
+                            "已保存并应用：主机列表最近优先。"
+                        } else {
+                            "已保存并应用：主机列表恢复默认排序。"
+                        },
+                    );
+                }
             }
             ui.add(
                 egui::TextEdit::singleline(&mut self.real_ssh.host_tag_filter)
@@ -870,9 +885,10 @@ impl TermPierApp {
                                 self.real_ssh_forget_credential(&host.id);
                             }
                         });
-                        if !host.tags.is_empty() {
+                        let tag_names = self.config.host_tag_names(host);
+                        if !tag_names.is_empty() {
                             ui.label(
-                                RichText::new(format!("标签：{}", host.tags.join(" · ")))
+                                RichText::new(format!("标签：{}", tag_names.join(" · ")))
                                     .font(font_ui(11.6))
                                     .color(p.text_muted),
                             );

@@ -25,14 +25,28 @@ fn search_favorites_tags_recent_and_metadata_persist() {
     let b = host(&mut config, "Beta Web", "198.51.100.20", "bob");
     let c = host(&mut config, "Chinese Box", "203.0.113.30", "王小明");
     config.ssh_hosts[0].favorite = true;
-    config.ssh_hosts[0].tags = normalize_tags("生产, 华东, 生产, api");
-    config.ssh_hosts[1].tags = normalize_tags("测试，api");
+    let a_tags = config
+        .set_ssh_host_tag_names(&a, &normalize_tags("生产, 华东, 生产, api"))
+        .unwrap();
+    let b_tags = config
+        .set_ssh_host_tag_names(&b, &normalize_tags("测试，api"))
+        .unwrap();
     config.ssh_hosts[1].last_used_at = Some(200);
     config.ssh_hosts[2].last_used_at = Some(100);
-    assert_eq!(config.ssh_hosts[0].tags, vec!["生产", "华东", "api"]);
+    assert_eq!(config.ssh_hosts[0].tags, a_tags);
+    assert_eq!(config.ssh_hosts[1].tags, b_tags);
+    assert_eq!(
+        config.host_tag_names(&config.ssh_hosts[0]),
+        vec!["生产", "华东", "api"]
+    );
+    assert_eq!(config.tags.len(), 4, "api is reused, not duplicated");
+    assert_eq!(
+        a_tags[2], b_tags[1],
+        "the shared tag name must resolve to one stable ID"
+    );
 
     let matches = |host: &SshHostConfig, q: &str, fav: bool, tag: Option<&str>| {
-        host_matches_filter(host, q, fav, tag)
+        host_matches_filter(&config, host, q, fav, tag)
     };
     assert!(matches(&config.ssh_hosts[0], "alpha", false, None));
     assert!(matches(&config.ssh_hosts[0], "192.0.2", false, None));
@@ -89,7 +103,11 @@ fn search_favorites_tags_recent_and_metadata_persist() {
         Some("keyring:termpier:normal:test-ref")
     );
     assert!(loaded.ssh_hosts[0].favorite);
-    assert_eq!(loaded.ssh_hosts[0].tags, vec!["生产", "华东", "api"]);
+    assert_eq!(loaded.ssh_hosts[0].tags, a_tags);
+    assert_eq!(
+        loaded.host_tag_names(&loaded.ssh_hosts[0]),
+        vec!["生产", "华东", "api"]
+    );
     assert_eq!(loaded.ssh_hosts[1].auth_method, AuthMethod::Agent);
     assert_eq!(loaded.ssh_hosts[1].last_used_at, Some(200));
     assert_eq!(loaded.ssh_hosts[2].last_used_at, Some(mark));
@@ -97,7 +115,11 @@ fn search_favorites_tags_recent_and_metadata_persist() {
         loaded.ssh_hosts[2].auth_method,
         AuthMethod::KeyboardInteractive
     );
-    assert_eq!(loaded.ssh_hosts[1].tags, vec!["测试", "api"]);
+    assert_eq!(loaded.ssh_hosts[1].tags, b_tags);
+    assert_eq!(
+        loaded.host_tag_names(&loaded.ssh_hosts[1]),
+        vec!["测试", "api"]
+    );
 }
 
 #[test]
@@ -229,7 +251,8 @@ fn export_defaults_to_non_secret_fields_and_warns_about_address_sensitivity() {
     config.ssh_hosts[0].identity_file = Some("/local/path/id_ed25519".into());
     config.ssh_hosts[0].credential_ref = Some("keyring:termpier:normal:should-not-export".into());
     config.ssh_hosts[0].favorite = true;
-    config.ssh_hosts[0].tags = vec!["导入".into()];
+    let imported_tag = config.add_tag("导入").unwrap();
+    config.ssh_hosts[0].tags = vec![imported_tag.id];
     config.ssh_hosts[0].last_used_at = Some(12345);
     let exported = export_safe_config(&config).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&exported).unwrap();

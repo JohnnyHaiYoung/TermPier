@@ -6,5 +6,6 @@ pub mod data_protection;
 pub mod errors;
 pub mod ids;
 pub mod lifecycle;
+pub mod secret_audit;
 pub mod settings;
 pub mod target;

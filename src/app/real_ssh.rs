@@ -657,6 +657,7 @@ impl TermPierApp {
 
     pub(super) fn ssh_host_visible(&self, host: &SshHostConfig) -> bool {
         host_tools::host_matches_filter(
+            &self.config,
             host,
             &self.real_ssh.host_search,
             self.real_ssh.host_favorites_only,
@@ -706,10 +707,9 @@ impl TermPierApp {
         let Some(host) = self.config.host(host_id) else {
             return;
         };
-        self.real_ssh.tag_editor = Some(TagEditorUi {
-            host_id: host.id.clone(),
-            text: host.tags.join(", "),
-        });
+        let text = self.config.host_tag_names(host).join(", ");
+        let host_id = host.id.clone();
+        self.real_ssh.tag_editor = Some(TagEditorUi { host_id, text });
     }
 
     pub(super) fn real_ssh_open_import(&mut self) {
@@ -2144,11 +2144,16 @@ impl TermPierApp {
                 let tags = host_tools::normalize_tags(&editor.text);
                 let host_id = editor.host_id.clone();
                 let mut updated = self.config.clone();
-                if let Some(host) = updated.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
-                    host.tags = tags;
-                    if self.real_ssh_commit_config(updated, "标签") {
-                        self.set_notice(NoticeKind::Success, "主机标签已保存。".to_string());
-                    } else {
+                match updated.set_ssh_host_tag_names(&host_id, &tags) {
+                    Ok(_) => {
+                        if self.real_ssh_commit_config(updated, "标签") {
+                            self.set_notice(NoticeKind::Success, "主机标签已保存。".to_string());
+                        } else {
+                            self.real_ssh.tag_editor = Some(editor);
+                        }
+                    }
+                    Err(err) => {
+                        self.set_notice(NoticeKind::Warn, format!("标签保存失败：{err}"));
                         self.real_ssh.tag_editor = Some(editor);
                     }
                 }

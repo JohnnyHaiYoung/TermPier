@@ -138,12 +138,24 @@ impl TermPierApp {
                     } else {
                         "显示隐藏文件"
                     };
+                    let target_hidden = !show_hidden;
                     if tiny_button(ui, p, hide_label, true)
-                        .on_hover_text("在设置中也可修改；仅影响演示文件列表，不修改远端文件")
+                        .on_hover_text("点击后自动以设置草稿保存并应用；在设置中也可修改；仅影响演示文件列表，不修改远端文件")
                         .clicked()
                     {
-                        self.settings.show_hidden_files = !self.settings.show_hidden_files;
-                        self.save_settings();
+                        let ctx = ui.ctx().clone();
+                        if self.apply_single_setting_change(&ctx, |snapshot| {
+                            snapshot.ssh.show_hidden_files = target_hidden;
+                        }) {
+                            self.set_notice(
+                                super::NoticeKind::Info,
+                                if target_hidden {
+                                    "已显示隐藏文件（点文件）。"
+                                } else {
+                                    "已隐藏点文件。"
+                                },
+                            );
+                        }
                     }
                     let copy = tiny_button(ui, p, "复制路径", true)
                         .on_hover_text("复制当前演示目录路径（不访问文件）");

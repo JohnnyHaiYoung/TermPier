@@ -390,7 +390,7 @@ fn latest_verified_backup_skips_newer_invalid_entries_and_picks_newest_verified(
     assert_eq!(candidate.created_at_unix_ms(), 2_000);
     assert_eq!(candidate.backup_dir, backup_dir);
     assert_eq!(candidate.verified.sha256, newer.backup_sha256);
-    assert_eq!(candidate.schema_version(), SchemaVersion::V4);
+    assert_eq!(candidate.schema_version(), SchemaVersion::V5);
     assert_eq!(candidate.backup_file_name(), newer.backup_file_name);
     assert_eq!(candidate.sha256(), newer.backup_sha256);
     verify_backup(&backup_dir, &candidate.receipt).unwrap();

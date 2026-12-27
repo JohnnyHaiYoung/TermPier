@@ -120,10 +120,100 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
     }
 }
 
+/// 一次统一设置保存尝试：保留核心 outcome 和已分类的 AppError，供窗口保存
+/// 与设置窗外的单项设置开关共用。
+struct SettingsDraftAttempt {
+    outcome: SettingsSaveOutcome,
+    error: Option<AppError>,
+}
+
 impl TermPierApp {
     fn ensure_settings_draft(&mut self) {
         if self.settings_draft.is_none() {
             self.settings_draft = Some(SettingsDraft::new(self.effective_settings_snapshot()));
+        }
+    }
+
+    /// 统一提交入口：设置窗口“保存”和设置窗外单项设置开关都走这里。
+    /// 校验（通用快照 + 快捷键注册表）通过后才调用真正的 `SettingsDraft::save`；
+    /// 持久化、运行时应用、回滚/恢复与已保存事件全部由核心管线执行。
+    fn commit_settings_draft(
+        &mut self,
+        draft: &mut SettingsDraft,
+        ctx: &Context,
+    ) -> SettingsDraftAttempt {
+        // The generic SettingsSnapshot validation runs first so its located,
+        // redacted messages stay the single source of truth. Only when it
+        // passes do we add application-level checks: every shortcut must name
+        // a registered shortcut action and be platform-legal. No persistence
+        // happens before these checks pass.
+        if draft.validate() {
+            let registry_issues = validate_application_shortcut_settings(
+                self.action_registry(),
+                self.platform,
+                &draft.draft().shortcuts,
+            );
+            if !registry_issues.is_empty() {
+                let failure = SettingsSaveFailure::Validation {
+                    stage: registry_issues[0].stage,
+                    issues: registry_issues,
+                };
+                let error = app_error_from_settings_failure(&failure);
+                return SettingsDraftAttempt {
+                    outcome: SettingsSaveOutcome::Failed(failure),
+                    error: Some(error),
+                };
+            }
+        }
+        let mut classified_error: Option<AppError> = None;
+        let outcome = {
+            let mut adapter = SettingsSaveAdapter {
+                store: &mut self.store,
+                effective: &mut self.settings,
+                shortcut_settings: &mut self.shortcut_settings,
+                ctx,
+                saved_event: &mut self.settings_saved_event,
+                classified_error: &mut classified_error,
+            };
+            draft.save(&mut adapter)
+        };
+        let error = match &outcome {
+            SettingsSaveOutcome::Failed(failure) => {
+                Some(classified_error.unwrap_or_else(|| app_error_from_settings_failure(failure)))
+            }
+            SettingsSaveOutcome::Saved(_) | SettingsSaveOutcome::NoChanges => None,
+        };
+        SettingsDraftAttempt { outcome, error }
+    }
+
+    /// 真实开关在设置窗口之外触发的单项设置变更：从当前有效快照建立临时
+    /// `SettingsDraft`，只改这一项后立即调用同一个 `commit_settings_draft`。
+    /// 成功才更新有效设置/Store 并返回 true；失败时由统一管线完成补偿，
+    /// 保留原状态、分类错误并显示警告 toast，返回 false 供调用方避免假成功提示。
+    pub fn apply_single_setting_change(
+        &mut self,
+        ctx: &Context,
+        change: impl FnOnce(&mut SettingsSnapshot),
+    ) -> bool {
+        // 设置窗口打开时这些控件不可操作；绝不让临时草稿绕过正在编辑的
+        // 窗口草稿或替换其失败状态。
+        if self.settings_open || self.settings_draft.is_some() {
+            return false;
+        }
+        let mut draft = SettingsDraft::new(self.effective_settings_snapshot());
+        change(draft.draft_mut());
+        let SettingsDraftAttempt { outcome, error } = self.commit_settings_draft(&mut draft, ctx);
+        match outcome {
+            SettingsSaveOutcome::Saved(_) | SettingsSaveOutcome::NoChanges => {
+                self.settings_error = None;
+                true
+            }
+            SettingsSaveOutcome::Failed(_) => {
+                let error = error.expect("failed settings commit must classify an AppError");
+                self.settings_error = Some(error.clone());
+                self.set_app_error_notice(error);
+                false
+            }
         }
     }
 
@@ -211,8 +301,8 @@ impl TermPierApp {
         self.leave_settings_modal();
     }
 
-    /// 唯一从设置窗口触发保存的入口：先让 `SettingsDraft` 完成统一校验和
-    /// 固定顺序的保存管线，再根据真实 outcome 决定关闭窗口或保留草稿。
+    /// 从设置窗口触发“保存”：让同一份 SettingsDraft 走统一提交管线，再根据
+    /// 真实 outcome 决定关闭窗口还是保留草稿与分类错误。
     pub(super) fn save_settings_draft(&mut self, ctx: &Context) {
         let Some(mut draft) = self.settings_draft.take() else {
             return;
@@ -220,40 +310,7 @@ impl TermPierApp {
         // 点击“保存”明确以当前草稿为准：先收起仍在等待的恢复默认确认
         // 与旧提示，成功/无改动后 leave_settings_modal 还会再次统一清理。
         self.clear_restore_defaults_ui();
-        // The generic SettingsSnapshot validation runs first so its located,
-        // redacted messages stay the single source of truth. Only when it
-        // passes do we add application-level checks: every shortcut must name
-        // a registered shortcut action and be platform-legal. No persistence
-        // happens before these checks pass.
-        if draft.validate() {
-            let registry_issues = validate_application_shortcut_settings(
-                self.action_registry(),
-                self.platform,
-                &draft.draft().shortcuts,
-            );
-            if !registry_issues.is_empty() {
-                let failure = SettingsSaveFailure::Validation {
-                    stage: registry_issues[0].stage,
-                    issues: registry_issues,
-                };
-                self.settings_error = Some(app_error_from_settings_failure(&failure));
-                self.notice = None;
-                self.settings_draft = Some(draft);
-                return;
-            }
-        }
-        let mut classified_error: Option<AppError> = None;
-        let outcome = {
-            let mut adapter = SettingsSaveAdapter {
-                store: &mut self.store,
-                effective: &mut self.settings,
-                shortcut_settings: &mut self.shortcut_settings,
-                ctx,
-                saved_event: &mut self.settings_saved_event,
-                classified_error: &mut classified_error,
-            };
-            draft.save(&mut adapter)
-        };
+        let SettingsDraftAttempt { outcome, error } = self.commit_settings_draft(&mut draft, ctx);
         match outcome {
             SettingsSaveOutcome::Saved(_) => {
                 self.settings_error = None;
@@ -265,14 +322,12 @@ impl TermPierApp {
                 self.leave_settings_modal();
                 self.set_notice(NoticeKind::Info, "没有需要保存的更改。");
             }
-            SettingsSaveOutcome::Failed(failure) => {
+            SettingsSaveOutcome::Failed(_) => {
                 // Keep the complete draft, located issues and failure visible.
                 // No success notice and no saved event are produced in this arm.
                 // Also clear any older success toast so it cannot be mistaken
                 // for a result of this failed attempt.
-                self.settings_error = Some(
-                    classified_error.unwrap_or_else(|| app_error_from_settings_failure(&failure)),
-                );
+                self.settings_error = error;
                 self.notice = None;
                 self.settings_draft = Some(draft);
             }

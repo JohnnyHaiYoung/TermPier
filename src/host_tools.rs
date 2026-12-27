@@ -10,8 +10,11 @@ use serde_json::{json, Value};
 pub const SAFE_EXPORT_FORMAT: &str = "termpier-safe-export";
 pub const SAFE_EXPORT_VERSION: u32 = 1;
 
-/// Case-insensitive local view filter over name, address, user, tags, env.
+/// Case-insensitive local view filter over name, address, user, tag names and
+/// env. `tag` matches the current display name of a stable-ID tag reference
+/// (resolved through `config`), never the opaque tag identifier.
 pub fn host_matches_filter(
+    config: &ConfigState,
     host: &SshHostConfig,
     query: &str,
     favorites_only: bool,
@@ -20,8 +23,9 @@ pub fn host_matches_filter(
     if favorites_only && !host.favorite {
         return false;
     }
+    let tag_names = config.host_tag_names(host);
     if let Some(tag) = tag.map(str::trim).filter(|t| !t.is_empty()) {
-        if !host.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        if !tag_names.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             return false;
         }
     }
@@ -35,7 +39,7 @@ pub fn host_matches_filter(
         host.address,
         host.username,
         host.env.label(),
-        host.tags.join(" ")
+        tag_names.join(" ")
     )
     .to_lowercase();
     query
@@ -114,7 +118,9 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
                 "identity_file": h.identity_file,
                 "favorite": h.favorite,
                 "last_used_at": h.last_used_at,
-                "tags": h.tags,
+                // Stable IDs are internal references; the human-readable export
+                // keeps the accepted tag names resolved from the tag table.
+                "tags": config.host_tag_names(h),
                 "notes": h.notes,
                 "proxy_jump": h.proxy_jump,
                 "initial_directory": h.initial_directory,

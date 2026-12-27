@@ -846,13 +846,17 @@ impl TermPierApp {
         let pending_focus_terminal = active_host.is_some();
         let platform = Platform::current();
         let actions = AppActionRuntime::new();
-        let shortcut_settings = match store.load_shortcut_settings() {
-            Ok(Some(shortcuts)) => shortcuts,
-            // No saved key -> fresh/legacy profile uses the registry defaults.
-            // A corrupt shortcuts row falls back to the same safe defaults.
-            Ok(None) | Err(_) => default_shortcut_settings(&actions.registry, platform),
+        let default_shortcuts = default_shortcut_settings(&actions.registry, platform);
+        // No saved key -> fresh/legacy profile uses the registry defaults.
+        // A corrupt/unreadable shortcuts row must fall back to safe defaults in
+        // memory, but unlike a normal fallback it gets an explicit warning notice
+        // below; the original row is left untouched until the user saves again.
+        let (shortcut_settings, shortcut_load_error) = match store.load_shortcut_settings() {
+            Ok(Some(shortcuts)) => (shortcuts, None),
+            Ok(None) => (default_shortcuts, None),
+            Err(error) => (default_shortcuts, Some(error)),
         };
-        let app = Self {
+        let mut app = Self {
             brand_mark: egui_ctx.load_texture(
                 "TermPier",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -926,6 +930,15 @@ impl TermPierApp {
             },
             screenshot_counter: 0,
         };
+        if let Some(error) = shortcut_load_error {
+            app.notice = Some(Notice {
+                text: "无法读取已保存的快捷键设置，本次启动已回退为默认快捷键（原记录未覆盖）；请在“设置”中核对并重新保存。"
+                    .to_string(),
+                kind: NoticeKind::Warn,
+                expires_at: Instant::now() + Duration::from_millis(10_000),
+                error: Some(app_error_from_store(&error)),
+            });
+        }
         #[cfg(debug_assertions)]
         let app = {
             let mut app = app;
@@ -1120,6 +1133,8 @@ impl TermPierApp {
     }
 
     pub(super) fn save_settings(&mut self) {
+        // Legacy debug-fixture helper only (selftest). Real product controls use
+        // the unified SettingsDraft commit in settings_ui.rs; do not add new callers.
         if let Err(e) = self.store.save_settings(&self.settings) {
             self.set_app_error_notice(app_error_from_store(&e));
         }
@@ -2064,17 +2079,20 @@ impl TermPierApp {
                 );
             }
             MenuAction::ToggleHiddenFiles => {
-                self.settings.show_hidden_files = !self.settings.show_hidden_files;
-                self.save_settings();
-                self.real_sftp_reconcile_selection();
-                self.set_notice(
-                    NoticeKind::Info,
-                    if self.settings.show_hidden_files {
-                        "已显示隐藏文件（点文件）。"
-                    } else {
-                        "已隐藏点文件。"
-                    },
-                );
+                let target_hidden = !self.settings.show_hidden_files;
+                if self.apply_single_setting_change(ctx, |snapshot| {
+                    snapshot.ssh.show_hidden_files = target_hidden;
+                }) {
+                    self.real_sftp_reconcile_selection();
+                    self.set_notice(
+                        NoticeKind::Info,
+                        if target_hidden {
+                            "已显示隐藏文件（点文件）。"
+                        } else {
+                            "已隐藏点文件。"
+                        },
+                    );
+                }
             }
             MenuAction::ClearTerminal {
                 host_id,
