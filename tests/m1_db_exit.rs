@@ -449,6 +449,13 @@ fn cold_start_normal_profile_is_empty_not_demo_and_private_by_default() {
     );
     assert!(no_database_ui(&u), "cold start shows no database entry");
 
+    for forbidden_entry in ["登录", "注册", "云端同步", "遥测"] {
+        assert!(
+            !u.visible(forbidden_entry),
+            "unexpected visible login/telemetry entry: {forbidden_entry}"
+        );
+    }
+
     let store = Store::open(&db_path, stored_profile).unwrap();
     let config = store.load_config().unwrap();
     assert!(config.ssh_hosts.is_empty(), "no real/demo host preloaded");
