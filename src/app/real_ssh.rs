@@ -12,7 +12,10 @@ use super::real_transfer::{
 };
 use super::widgets::ink_on_accent;
 use super::*;
-use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
+use crate::credentials::{
+    credential_ref, unavailable_fallback_notice, unavailable_notice, CredentialCommand,
+    CredentialResult, CredentialWorker,
+};
 use crate::host_tools::{self, ImportPreview};
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
@@ -402,9 +405,7 @@ impl TermPierApp {
             if can_save_kind && key_ready {
                 match &self.real_ssh.cred_status {
                     Some(Err(reason)) => {
-                        prompt.error = Some(format!(
-                            "系统凭据库不可用：{reason}。已退回「仅本次使用」；请输入凭据后登录，其他入口照常可用。"
-                        ));
+                        prompt.error = Some(unavailable_fallback_notice(&reason));
                         prompt.save_secret = false;
                     }
                     _ => {
@@ -547,9 +548,7 @@ impl TermPierApp {
                     }
                     Err(reason) => {
                         self.real_ssh.cred_status = Some(Err(reason.clone()));
-                        prompt.error = Some(format!(
-                            "系统凭据库不可用：{reason}。已退回「仅本次使用」；请输入凭据后登录，其他入口照常可用。"
-                        ));
+                        prompt.error = Some(unavailable_fallback_notice(&reason));
                         prompt.save_secret = false;
                         self.real_ssh.auth_prompt = Some(prompt);
                     }
@@ -2125,7 +2124,8 @@ impl TermPierApp {
                                     prompt.save_secret = false;
                                     ui.label(
                                         RichText::new(format!(
-                                            "⚠ 系统凭据库不可用：{reason}。当前仅可使用「仅本次」；不会写入任何明文凭据文件，其他入口照常可用。"
+                                            "⚠ {}",
+                                            unavailable_notice(&reason)
                                         ))
                                         .font(font_ui(11.8))
                                         .color(p.warn),

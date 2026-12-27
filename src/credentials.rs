@@ -13,6 +13,23 @@ use zeroize::Zeroizing;
 
 pub const CREDENTIAL_SERVICE: &str = "termpier";
 
+/// User-facing notice while the OS credential store is unavailable. It must
+/// always state that only-this-time remains available and that no plaintext
+/// credential file is written. Used by the real auth modal.
+pub fn unavailable_notice(reason: &str) -> String {
+    format!(
+        "系统凭据库不可用：{reason}。当前仅可使用「仅本次」；不会写入任何明文凭据文件，其他入口照常可用。"
+    )
+}
+
+/// User-facing notice when a saved credential reference cannot be read because
+/// the OS store is unavailable: fall back to an in-memory prompt only.
+pub fn unavailable_fallback_notice(reason: &str) -> String {
+    format!(
+        "系统凭据库不可用：{reason}。已退回「仅本次使用」；请输入凭据后登录，其他入口照常可用。"
+    )
+}
+
 /// Local diagnostic/test switch: force the keyring unavailable and prove the
 /// in-memory fallback. Never used as a plaintext storage switch.
 pub fn forced_unavailable_reason() -> Option<String> {

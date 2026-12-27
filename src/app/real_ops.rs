@@ -2,6 +2,8 @@
 //! and a UTF-8 text editor with baseline conflict protection and Save As.
 
 use super::*;
+use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::ids::{ConnectionGeneration, OperationId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_ops::{
     RemoteTextDocument, RemoteTextSnapshot, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
@@ -96,6 +98,10 @@ pub(super) struct FsDialogUi {
     pub recursive: bool,
     pub error: Option<String>,
     pub pending_request: Option<u64>,
+    /// One-shot confirmation token for a prepared SFTP delete snapshot.
+    pub confirmation: Option<ConfirmToken>,
+    /// Last real submission OperationId started from this dialog.
+    pub operation_id: Option<OperationId>,
 }
 
 impl FsDialogUi {
@@ -121,6 +127,8 @@ pub(super) struct DeleteTaskUi {
     pub total: u64,
     pub current: String,
     pub summary: Option<SftpDeleteSummary>,
+    /// SubmissionGate operation started for this task; settled on SftpDeleteFinished.
+    pub submission_operation: Option<OperationId>,
 }
 
 fn snapshot_sha_short(snapshot: &RemoteTextSnapshot) -> String {
@@ -138,7 +146,10 @@ impl TermPierApp {
         if self.real_ssh.edit_save_as.take().is_some() {
             return true;
         }
-        if self.real_ssh.fs_dialog.take().is_some() {
+        if let Some(dialog) = self.real_ssh.fs_dialog.take() {
+            if let Some(token) = &dialog.confirmation {
+                self.confirm_gate.cancel(token);
+            }
             return true;
         }
         if self.real_ssh.editor.is_some() || self.real_ssh.editor_loading.is_some() {
@@ -166,6 +177,52 @@ impl TermPierApp {
             .sftp
             .get(host_id)
             .and_then(|state| state.current_path.clone())
+    }
+
+    /// Stable identity/version binding for a prepared single-target SFTP delete.
+    /// The version is a hash of the prepared subtree fingerprint; the target
+    /// includes the host and path; the generation is the connection generation
+    /// captured when the delete snapshot was prepared. Recursive is a separate
+    /// explicit checkbox and is still sent with the delete request.
+    fn sftp_delete_binding(dialog: &FsDialogUi) -> Option<ConfirmBinding> {
+        let FsDialogKind::Delete {
+            paths,
+            expectations,
+            ..
+        } = &dialog.kind
+        else {
+            return None;
+        };
+        if expectations.len() != 1 || paths.len() != 1 || paths[0] != expectations[0].path {
+            return None;
+        }
+        let expected = &expectations[0];
+        let fingerprint = expected
+            .fingerprint
+            .as_deref()
+            .filter(|value| !value.is_empty())?;
+        let generation = ConnectionGeneration::new(dialog.generation).ok()?;
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(fingerprint.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "sftp.delete",
+            format!("sftp.delete:{}:{}", dialog.host_id, expected.path),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the currently open SFTP delete confirmation, if any.
+    pub fn pending_sftp_delete_binding(&self) -> Option<ConfirmBinding> {
+        Self::sftp_delete_binding(self.real_ssh.fs_dialog.as_ref()?)
+    }
+
+    /// SubmissionGate state for an SFTP delete binding (None if never started).
+    pub fn sftp_delete_submission_state(&self, binding: &ConfirmBinding) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
     }
 
     fn real_ops_send(
@@ -257,6 +314,8 @@ impl TermPierApp {
             recursive: false,
             error: None,
             pending_request: None,
+            confirmation: None,
+            operation_id: None,
         });
     }
 
@@ -276,6 +335,8 @@ impl TermPierApp {
             recursive: false,
             error: None,
             pending_request: None,
+            confirmation: None,
+            operation_id: None,
         });
     }
 
@@ -304,6 +365,8 @@ impl TermPierApp {
                 recursive: false,
                 error: None,
                 pending_request: Some(request_id),
+                confirmation: None,
+                operation_id: None,
             });
         } else {
             self.set_notice(
@@ -331,6 +394,8 @@ impl TermPierApp {
             recursive: false,
             error: None,
             pending_request: None,
+            confirmation: None,
+            operation_id: None,
         });
     }
 
@@ -352,6 +417,8 @@ impl TermPierApp {
             recursive: false,
             error: None,
             pending_request: None,
+            confirmation: None,
+            operation_id: None,
         });
     }
 
@@ -366,7 +433,11 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|dialog| Some(dialog.host_id.as_str()) != new_host);
         if stale_dialog {
-            self.real_ssh.fs_dialog = None;
+            if let Some(dialog) = self.real_ssh.fs_dialog.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
             self.set_notice(
                 NoticeKind::Warn,
                 "主机已切换：未提交的操作确认已作废，未发送任何请求。".to_string(),
@@ -400,14 +471,15 @@ impl TermPierApp {
 
     pub(super) fn real_ops_on_unavailable(&mut self, host_id: &str, reason: &str) {
         let mut invalidated = false;
-        if self
-            .real_ssh
-            .fs_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.host_id == host_id)
-        {
-            self.real_ssh.fs_dialog = None;
-            invalidated = true;
+        if let Some(dialog) = self.real_ssh.fs_dialog.take() {
+            if dialog.host_id == host_id {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+                invalidated = true;
+            } else {
+                self.real_ssh.fs_dialog = Some(dialog);
+            }
         }
         if self
             .real_ssh
@@ -541,7 +613,7 @@ impl TermPierApp {
                         );
                     }
                 }
-                if let Some(task) = self
+                let submission_operation = if let Some(task) = self
                     .real_ssh
                     .deletes
                     .iter_mut()
@@ -550,6 +622,7 @@ impl TermPierApp {
                 {
                     task.done = task.total.max(task.done);
                     task.summary = Some(result.clone());
+                    task.submission_operation.clone()
                 } else {
                     self.real_ssh.deletes.push(DeleteTaskUi {
                         task_id,
@@ -560,7 +633,24 @@ impl TermPierApp {
                         total: 0,
                         current: String::new(),
                         summary: Some(result.clone()),
+                        submission_operation: None,
                     });
+                    None
+                };
+                if let Some(operation_id) = submission_operation {
+                    if result.cancelled {
+                        let _ = self
+                            .submission_gate
+                            .settle_failure(&operation_id, ErrorCategory::UserCancelled);
+                    } else if result.failures.is_empty() && result.skipped.is_empty() {
+                        let _ = self.submission_gate.settle_success(&operation_id);
+                    } else {
+                        // Known partial/complete failure: definite, non-applied
+                        // remainder; a new explicit confirmation is required.
+                        let _ = self
+                            .submission_gate
+                            .settle_failure(&operation_id, ErrorCategory::TargetConflict);
+                    }
                 }
                 let kind = if result.cancelled {
                     NoticeKind::Info
@@ -781,6 +871,21 @@ impl TermPierApp {
                         dialog.pending_request = None;
                         dialog.error = None;
                         dialog.recursive = false;
+                        dialog.operation_id = None;
+                        dialog.confirmation = Self::sftp_delete_binding(&dialog).map(|binding| {
+                            self.confirm_gate.open(
+                                binding.action,
+                                binding.target,
+                                binding.generation,
+                                binding.version,
+                            )
+                        });
+                        if dialog.confirmation.is_none() {
+                            dialog.error = Some(
+                                "删除确认快照缺少完整指纹或代际信息，已拒绝确认；请关闭后重新打开。"
+                                    .to_string(),
+                            );
+                        }
                     } else {
                         dialog.error =
                             Some("删除确认准备返回了意外顺序的结果；未执行删除".to_string());
@@ -1342,6 +1447,9 @@ impl TermPierApp {
                 .get(&dialog.host_id)
                 .is_some_and(|ws| ws.generation == dialog.generation);
             if !host_current || !generation_current {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
                 self.set_notice(
                     NoticeKind::Warn,
                     "主机或连接代际已切换；原操作确认已作废，未发送任何请求。".to_string(),
@@ -1450,8 +1558,15 @@ impl TermPierApp {
                     });
                 });
             if cancel {
-                // modal closed; draft editor if any untouched
-                if dialog.pending_request.is_none() {}
+                // modal closed; draft editor if any untouched. Revoke only this
+                // dialog's own confirmation token and OperationId.
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+                if let Some(operation_id) = &dialog.operation_id {
+                    let _ = self.submission_gate.cancel(operation_id);
+                }
+                return;
             } else if confirm {
                 let host_id = dialog.host_id.clone();
                 let generation = dialog.generation;
@@ -1554,54 +1669,107 @@ impl TermPierApp {
                         } else {
                             None
                         };
-                        if expected.is_none() {
+                        let binding = Self::sftp_delete_binding(&dialog);
+                        if expected.is_none() || binding.is_none() {
+                            if let Some(token) = dialog.confirmation.take() {
+                                self.confirm_gate.cancel(&token);
+                            }
                             dialog.error = Some(
                                 "删除确认快照缺失或与目标不一致，已作废；请关闭后重新打开确认。"
                                     .to_string(),
                             );
-                        } else if !self.real_ops_connected(&host_id) {
-                            dialog.error = Some("SSH 当前未连接，无法删除。".to_string());
-                        } else {
-                            let task_id = self.next_ssh_request_id();
-                            if let Some(worker) = self.real_ssh.worker.as_ref() {
-                                let sent = worker.send(SshCommand::SftpDeleteStart {
-                                    host_id: host_id.clone(),
-                                    generation,
-                                    task_id,
-                                    paths: paths.clone(),
-                                    recursive: dialog.recursive,
-                                    expected,
-                                });
-                                if sent {
-                                    if let Some(key) =
-                                        OperationKey::request(&host_id, generation, task_id)
-                                    {
-                                        self.runtime.operation_ledger_mut().begin(
-                                            key,
-                                            BackgroundOperationKind::SftpDelete,
-                                            None,
+                        } else if let Some(token) = dialog.confirmation.clone() {
+                            let binding = binding.expect("checked above");
+                            match self.confirm_gate.validate(&token, &binding) {
+                                Err(_) => {
+                                    if let Some(token) = dialog.confirmation.take() {
+                                        self.confirm_gate.cancel(&token);
+                                    }
+                                    dialog.error = Some(
+                                        "删除确认已失效（目标、连接代际或快照版本已变化），未发送删除请求；请取消后重新打开确认。"
+                                            .to_string(),
+                                    );
+                                }
+                                Ok(()) if !self.real_ops_connected(&host_id) => {
+                                    dialog.error = Some("SSH 当前未连接，无法删除。".to_string());
+                                }
+                                Ok(()) => match self.submission_gate.begin(&binding) {
+                                    SubmissionDecision::Started(operation_id) => {
+                                        dialog.operation_id = Some(operation_id.clone());
+                                        let task_id = self.next_ssh_request_id();
+                                        let sent =
+                                            self.real_ssh.worker.as_ref().is_some_and(|worker| {
+                                                worker.send(SshCommand::SftpDeleteStart {
+                                                    host_id: host_id.clone(),
+                                                    generation,
+                                                    task_id,
+                                                    paths: paths.clone(),
+                                                    recursive: dialog.recursive,
+                                                    expected: expected.clone(),
+                                                })
+                                            });
+                                        if sent {
+                                            if let Some(token) = dialog.confirmation.take() {
+                                                self.confirm_gate.cancel(&token);
+                                            }
+                                            if let Some(key) =
+                                                OperationKey::request(&host_id, generation, task_id)
+                                            {
+                                                self.runtime.operation_ledger_mut().begin(
+                                                    key,
+                                                    BackgroundOperationKind::SftpDelete,
+                                                    None,
+                                                );
+                                            }
+                                            self.real_ssh.deletes.push(DeleteTaskUi {
+                                                task_id,
+                                                host_id: host_id.clone(),
+                                                generation,
+                                                recursive: dialog.recursive,
+                                                done: 0,
+                                                total: 0,
+                                                current: String::new(),
+                                                summary: None,
+                                                submission_operation: Some(operation_id),
+                                            });
+                                            // dialog intentionally closes, task panel shows progress.
+                                            return;
+                                        } else {
+                                            let _ = self.submission_gate.settle_failure(
+                                                &operation_id,
+                                                ErrorCategory::ConfigError,
+                                            );
+                                            dialog.operation_id = None;
+                                            dialog.error = Some(
+                                                "无法发送删除请求：SSH worker 不可用。".to_string(),
+                                            );
+                                        }
+                                    }
+                                    SubmissionDecision::AlreadyInFlight(_) => {
+                                        dialog.error = Some(
+                                            "该删除提交仍在进行中，本次不会重复发送；请等待任务结果。"
+                                                .to_string(),
                                         );
                                     }
-                                    self.real_ssh.deletes.push(DeleteTaskUi {
-                                        task_id,
-                                        host_id: host_id.clone(),
-                                        generation,
-                                        recursive: dialog.recursive,
-                                        done: 0,
-                                        total: 0,
-                                        current: String::new(),
-                                        summary: None,
-                                    });
-                                    // dialog intentionally closes, task panel shows progress.
-                                    return;
-                                } else {
-                                    dialog.error =
-                                        Some("无法发送删除请求：SSH worker 不可用。".to_string());
-                                }
-                            } else {
-                                dialog.error =
-                                    Some("无法发送删除请求：SSH worker 不可用。".to_string());
+                                    SubmissionDecision::AlreadySucceeded(_) => {
+                                        dialog.error = Some(
+                                            "该删除提交已经成功，本次不会重复发送；请关闭此确认。"
+                                                .to_string(),
+                                        );
+                                    }
+                                    SubmissionDecision::OutcomeUnknown(_) => {
+                                        dialog.error = Some(
+                                            "该删除上次结果未知，请先核对远端目标；本次不会自动重发。"
+                                                .to_string(),
+                                        );
+                                    }
+                                },
                             }
+                        } else {
+                            dialog.error = Some(
+                                "确认令牌缺失或已失效，未发送删除请求；请取消后重新打开确认。"
+                                    .to_string(),
+                            );
                         }
                     }
                 }
