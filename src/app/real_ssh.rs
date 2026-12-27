@@ -17,7 +17,9 @@ use crate::credentials::{
     CredentialResult, CredentialWorker,
 };
 use crate::host_tools::{self, ImportPreview};
-use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::errors::{
+    ConfirmBinding, ConfirmToken, ErrorCategory, OperationState, SubmissionDecision,
+};
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
@@ -61,6 +63,23 @@ pub(super) struct RealWorkspace {
 }
 
 #[derive(Clone)]
+pub(super) struct CredentialForgetUi {
+    pub host_id: String,
+    pub host_label: String,
+    pub host_address: String,
+    pub credential_ref: String,
+    pub config_revision: u64,
+    pub error: Option<String>,
+    pub confirmation: Option<ConfirmToken>,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingCredentialDeleteUi {
+    pub host_id: String,
+    pub credential_ref: String,
+    pub operation_id: OperationId,
+}
+
 pub(super) struct AuthPromptUi {
     pub workspace_id: String,
     pub config_host_id: String,
@@ -171,6 +190,8 @@ pub(super) struct RealSshUi {
     pub monitor_hosts: HashMap<String, HostMonitorUi>,
     pub monitor_configs: HashMap<String, MonitorUiConfig>,
     pub monitor_signal_dialog: Option<ProcessSignalDialogUi>,
+    pub credential_forget: Option<CredentialForgetUi>,
+    pub pending_credential_deletes: Vec<PendingCredentialDeleteUi>,
 }
 
 impl Default for RealSshUi {
@@ -208,6 +229,8 @@ impl Default for RealSshUi {
             monitor_hosts: HashMap::new(),
             monitor_configs: HashMap::new(),
             monitor_signal_dialog: None,
+            credential_forget: None,
+            pending_credential_deletes: Vec::new(),
         }
     }
 }
@@ -231,6 +254,7 @@ impl RealSshUi {
             || self.edit_save_as.is_some()
             || self.fs_dialog.is_some()
             || self.monitor_signal_dialog.is_some()
+            || self.credential_forget.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -615,63 +639,137 @@ impl TermPierApp {
                 host_id,
                 reference,
                 result,
-            } => match result {
-                Ok(()) => {
-                    let mut cfg_err = None;
-                    let should_clear = self.config.ssh_hosts.iter().any(|h| {
-                        h.id == host_id && h.credential_ref.as_deref() == Some(reference.as_str())
-                    });
-                    if should_clear {
-                        let mut updated = self.config.clone();
-                        if let Some(host) = updated.ssh_hosts.iter_mut().find(|h| h.id == host_id) {
-                            host.credential_ref = None;
+            } => {
+                let pending_delete = self
+                    .real_ssh
+                    .pending_credential_deletes
+                    .iter()
+                    .position(|p| p.host_id == host_id && p.credential_ref == reference)
+                    .map(|index| self.real_ssh.pending_credential_deletes.remove(index));
+                if let Some(pending) = pending_delete {
+                    if result.is_ok() {
+                        let _ = self.submission_gate.settle_success(&pending.operation_id);
+                    } else {
+                        let _ = self
+                            .submission_gate
+                            .settle_failure(&pending.operation_id, ErrorCategory::ServerFailure);
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        let mut cfg_err = None;
+                        let should_clear = self.config.ssh_hosts.iter().any(|h| {
+                            h.id == host_id
+                                && h.credential_ref.as_deref() == Some(reference.as_str())
+                        });
+                        if should_clear {
+                            let mut updated = self.config.clone();
+                            if let Some(host) =
+                                updated.ssh_hosts.iter_mut().find(|h| h.id == host_id)
+                            {
+                                host.credential_ref = None;
+                            }
+                            match self.store.save_config(&updated) {
+                                Ok(new_config) => self.config = new_config,
+                                Err(err) => cfg_err = Some(err.to_string()),
+                            }
                         }
-                        match self.store.save_config(&updated) {
-                            Ok(new_config) => self.config = new_config,
-                            Err(err) => cfg_err = Some(err.to_string()),
+                        if let Some(err) = cfg_err {
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                format!("凭据已删除，但更新配置引用失败：{err}"),
+                            );
+                        } else {
+                            self.set_notice(
+                                NoticeKind::Success,
+                                "已从系统凭据库删除保存的凭据。".to_string(),
+                            );
                         }
                     }
-                    if let Some(err) = cfg_err {
+                    Err(reason) => {
                         self.set_notice(
                             NoticeKind::Warn,
-                            format!("凭据已删除，但更新配置引用失败：{err}"),
-                        );
-                    } else {
-                        self.set_notice(
-                            NoticeKind::Success,
-                            "已从系统凭据库删除保存的凭据。".to_string(),
+                            format!("删除系统凭据库中的凭据失败：{reason}。配置引用保持不变。"),
                         );
                     }
                 }
-                Err(reason) => {
-                    self.set_notice(
-                        NoticeKind::Warn,
-                        format!("删除系统凭据库中的凭据失败：{reason}。配置引用保持不变。"),
-                    );
-                }
-            },
+            }
         }
     }
 
+    fn credential_forget_binding(
+        host_id: &str,
+        credential_ref: &str,
+        revision: u64,
+    ) -> Option<ConfirmBinding> {
+        let generation = ConnectionGeneration::new(revision.max(1)).ok()?;
+        use sha2::{Digest, Sha256};
+        let material = format!("credentials.delete|{host_id}|{credential_ref}|{revision}");
+        let digest = Sha256::digest(material.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "credentials.delete",
+            format!("credential.delete:{host_id}:{credential_ref}"),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the currently open "forget saved credential" confirmation.
+    pub fn pending_credential_forget_binding(&self) -> Option<ConfirmBinding> {
+        let dialog = self.real_ssh.credential_forget.as_ref()?;
+        Self::credential_forget_binding(
+            &dialog.host_id,
+            &dialog.credential_ref,
+            dialog.config_revision,
+        )
+    }
+
+    /// SubmissionGate state for a saved-credential deletion.
+    pub fn credential_forget_submission_state(
+        &self,
+        binding: &ConfirmBinding,
+    ) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
     pub(super) fn real_ssh_forget_credential(&mut self, config_host_id: &str) {
-        let Some(reference) = self
-            .config
-            .host(config_host_id)
-            .and_then(|host| host.credential_ref.clone())
-        else {
+        let Some(host) = self.config.host(config_host_id).cloned() else {
             return;
         };
-        self.real_ssh_ensure_cred_worker();
-        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
-            worker.send(CredentialCommand::Delete {
-                host_id: config_host_id.to_string(),
-                reference,
-            });
-            self.set_notice(
-                NoticeKind::Info,
-                "正在后台删除系统凭据库中的凭据…".to_string(),
-            );
+        let Some(reference) = host.credential_ref.clone() else {
+            return;
+        };
+        if let Some(old) = self.real_ssh.credential_forget.take() {
+            if let Some(token) = &old.confirmation {
+                self.confirm_gate.cancel(token);
+            }
         }
+        let mut dialog = CredentialForgetUi {
+            host_id: host.id.clone(),
+            host_label: host.name.clone(),
+            host_address: host.address.clone(),
+            credential_ref: reference,
+            config_revision: self.config.revision() as u64,
+            error: None,
+            confirmation: None,
+        };
+        dialog.confirmation = Self::credential_forget_binding(
+            &dialog.host_id,
+            &dialog.credential_ref,
+            dialog.config_revision,
+        )
+        .map(|binding| {
+            self.confirm_gate.open(
+                binding.action,
+                binding.target,
+                binding.generation,
+                binding.version,
+            )
+        });
+        self.real_ssh.credential_forget = Some(dialog);
     }
 
     fn real_ssh_persist_auth_prefs(
@@ -2036,6 +2134,12 @@ impl TermPierApp {
         if self.real_ssh.auth_prompt.take().is_some() {
             return true;
         }
+        if let Some(dialog) = self.real_ssh.credential_forget.take() {
+            if let Some(token) = &dialog.confirmation {
+                self.confirm_gate.cancel(token);
+            }
+            return true;
+        }
         if self.real_ssh.tag_editor.take().is_some()
             || self.real_ssh.import_dialog.take().is_some()
             || self.real_ssh.export_dialog.take().is_some()
@@ -2072,6 +2176,172 @@ impl TermPierApp {
                 egui::Id::new("tp_real_ssh_scrim"),
             ))
             .rect_filled(ctx.screen_rect(), 0.0, p.scrim);
+        }
+        if let Some(mut dialog) = self.real_ssh.credential_forget.take() {
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("删除已保存的凭据？")
+                .id(Id::new("tp_ssh_credential_forget_modal"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(
+                        RichText::new("系统凭据库中的已保存凭据")
+                            .font(font_bold(19.0))
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "主机：{}（{}）",
+                            dialog.host_label, dialog.host_address
+                        ))
+                        .font(font_ui(12.2)),
+                    );
+                    ui.label(
+                        RichText::new(format!("主机 ID：{}", dialog.host_id))
+                            .font(font_mono(10.6))
+                            .color(p.text_muted),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("凭据引用：{}", dialog.credential_ref))
+                                .font(font_mono(10.6)),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "仅删除该系统凭据库条目及配置中的凭据引用；不会显示、读取或写入密码/密钥内容。此操作需明确确认，其他入口照常可用。",
+                        )
+                        .font(font_ui(11.0))
+                        .color(p.warn),
+                    );
+                    if let Some(error) = dialog.error.clone() {
+                        ui.add(
+                            egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("确认删除已保存凭据").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if cancel {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            } else if confirm {
+                let current_matches = self
+                    .config
+                    .host(&dialog.host_id)
+                    .and_then(|host| host.credential_ref.as_deref())
+                    == Some(dialog.credential_ref.as_str());
+                let current_binding = if current_matches {
+                    Self::credential_forget_binding(
+                        &dialog.host_id,
+                        &dialog.credential_ref,
+                        self.config.revision() as u64,
+                    )
+                } else {
+                    None
+                };
+                let token = dialog.confirmation.clone();
+                let mut keep_dialog = true;
+                if let (Some(binding), Some(token)) = (current_binding, token) {
+                    match self.confirm_gate.validate(&token, &binding) {
+                        Ok(()) => match self.submission_gate.begin(&binding) {
+                            SubmissionDecision::Started(operation_id) => {
+                                self.real_ssh_ensure_cred_worker();
+                                let sent =
+                                    self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
+                                        worker.send(CredentialCommand::Delete {
+                                            host_id: dialog.host_id.clone(),
+                                            reference: dialog.credential_ref.clone(),
+                                        })
+                                    });
+                                if sent {
+                                    self.confirm_gate.cancel(&token);
+                                    self.real_ssh.pending_credential_deletes.push(
+                                        PendingCredentialDeleteUi {
+                                            host_id: dialog.host_id.clone(),
+                                            credential_ref: dialog.credential_ref.clone(),
+                                            operation_id,
+                                        },
+                                    );
+                                    self.set_notice(
+                                        NoticeKind::Info,
+                                        "正在后台删除系统凭据库中的凭据…".to_string(),
+                                    );
+                                    keep_dialog = false;
+                                } else {
+                                    let _ = self
+                                        .submission_gate
+                                        .settle_failure(&operation_id, ErrorCategory::ConfigError);
+                                    self.confirm_gate.cancel(&token);
+                                    dialog.confirmation = Self::credential_forget_binding(
+                                        &dialog.host_id,
+                                        &dialog.credential_ref,
+                                        self.config.revision() as u64,
+                                    )
+                                    .map(|binding| {
+                                        self.confirm_gate.open(
+                                            binding.action,
+                                            binding.target,
+                                            binding.generation,
+                                            binding.version,
+                                        )
+                                    });
+                                    dialog.error = Some(
+                                        "无法发送删除请求：系统凭据服务不可用，未删除任何凭据。"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            _ => {
+                                self.confirm_gate.cancel(&token);
+                                dialog.confirmation = None;
+                                dialog.error = Some(
+                                    "该删除请求已提交或结果未确认，本次不会重复发送；请取消后查看通知。"
+                                        .to_string(),
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            self.confirm_gate.cancel(&token);
+                            dialog.confirmation = None;
+                            dialog.error = Some(
+                                "删除确认已失效（主机、凭据引用或配置版本已变化），未删除任何凭据；请取消后重新打开确认。"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(token) = &dialog.confirmation {
+                        self.confirm_gate.cancel(token);
+                    }
+                    dialog.confirmation = None;
+                    dialog.error = Some(
+                        "已保存凭据引用已变化或确认令牌缺失，未删除任何凭据；请取消后刷新重试。"
+                            .to_string(),
+                    );
+                }
+                if keep_dialog {
+                    self.real_ssh.credential_forget = Some(dialog);
+                }
+            } else {
+                self.real_ssh.credential_forget = Some(dialog);
+            }
         }
         if let Some(mut prompt) = self.real_ssh.auth_prompt.take() {
             let mut submit = false;
