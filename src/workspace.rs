@@ -8,6 +8,7 @@
 
 use crate::demo;
 use crate::m1::ids::{ConnectionGeneration, RequestId, WorkspaceId};
+use crate::m1::lifecycle::TaskRegistry;
 use crate::m1::target::{GenerationRegistry, TargetOutcome, TargetSnapshot};
 use crate::model::new_id;
 use std::collections::HashMap;
@@ -203,6 +204,8 @@ pub struct Runtime {
     /// legacy string id, while all event validation and reconnect advancement
     /// now pass through the strong-typed M1 target snapshot.
     target_registry: GenerationRegistry,
+    /// M1-04 in-memory task ownership. Deliberately never persisted/replayed.
+    task_registry: TaskRegistry,
 }
 
 impl Default for Runtime {
@@ -219,6 +222,7 @@ impl Runtime {
             pending: Vec::new(),
             next_request_id: 1,
             target_registry: GenerationRegistry::new(),
+            task_registry: TaskRegistry::new(),
         }
     }
 
@@ -456,6 +460,10 @@ impl Runtime {
                 generation
             }
         };
+        // M1-04: reconnect invalidates only old-generation work records; it
+        // never replays their results and other workspaces are untouched.
+        self.task_registry
+            .invalidate_generations_before(&wid, generation);
         let ws = self.workspaces.get_mut(host_id)?;
         ws.generation = generation.get();
         let hostname = ws.hostname.clone();
@@ -489,6 +497,16 @@ impl Runtime {
     /// Read-only view of the M1 generation registry for isolation tests.
     pub fn target_registry(&self) -> &GenerationRegistry {
         &self.target_registry
+    }
+
+    /// Read-only view of M1-04 in-memory task ownership.
+    pub fn task_registry(&self) -> &TaskRegistry {
+        &self.task_registry
+    }
+
+    /// Mutable task entry point for real runtime operations/tests.
+    pub fn task_registry_mut(&mut self) -> &mut TaskRegistry {
+        &mut self.task_registry
     }
 
     fn next_request(&mut self) -> u64 {
