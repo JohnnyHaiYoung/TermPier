@@ -28,6 +28,8 @@ pub(super) struct EditorUi {
     pub sent_content: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
+    /// SubmissionGate operation for an explicit overwrite-save target submit.
+    pub overwrite_operation: Option<OperationId>,
 }
 
 impl EditorUi {
@@ -49,11 +51,14 @@ pub(super) struct EditorLoadingUi {
 pub(super) struct EditConflictUi {
     pub host_id: String,
     pub host_label: String,
+    pub generation: u64,
     pub source_path: String,
     pub target_path: String,
     pub kind: SftpSaveConflictKind,
     pub reason: String,
     pub current: Option<RemoteTextSnapshot>,
+    /// One-shot confirmation token for overwriting this exact current target.
+    pub confirmation: Option<ConfirmToken>,
 }
 
 #[derive(Clone)]
@@ -140,7 +145,10 @@ impl TermPierApp {
         // Conflict/Save As dialogs cancel back to the editor without dropping
         // the draft. The editor itself is not dismissed by Escape so a draft
         // cannot be lost with a single stray key; use its close button.
-        if self.real_ssh.edit_conflict.take().is_some() {
+        if let Some(conflict) = self.real_ssh.edit_conflict.take() {
+            if let Some(token) = &conflict.confirmation {
+                self.confirm_gate.cancel(token);
+            }
             return true;
         }
         if self.real_ssh.edit_save_as.take().is_some() {
@@ -223,6 +231,66 @@ impl TermPierApp {
     /// SubmissionGate state for an SFTP delete binding (None if never started).
     pub fn sftp_delete_submission_state(&self, binding: &ConfirmBinding) -> Option<OperationState> {
         self.submission_gate.state_for(binding)
+    }
+
+    /// Bind an overwrite-save confirmation to the exact host/generation/target
+    /// and the full current target snapshot (including content hash and
+    /// metadata). Only the explicit TargetExists overwrite route can open it.
+    fn sftp_overwrite_binding(conflict: &EditConflictUi) -> Option<ConfirmBinding> {
+        if !matches!(conflict.kind, SftpSaveConflictKind::TargetExists) {
+            return None;
+        }
+        let snapshot = conflict.current.as_ref()?;
+        let generation = ConnectionGeneration::new(conflict.generation).ok()?;
+        use sha2::{Digest, Sha256};
+        let material = format!(
+            "sftp.overwrite_save|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+            conflict.host_id,
+            conflict.source_path,
+            conflict.target_path,
+            snapshot.path,
+            snapshot.size,
+            snapshot.modified,
+            snapshot.permissions,
+            snapshot.uid,
+            snapshot.gid,
+            snapshot.sha256,
+            conflict.generation,
+        );
+        let digest = Sha256::digest(material.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "sftp.overwrite_save",
+            format!(
+                "sftp.overwrite_save:{}:{}",
+                conflict.host_id, conflict.target_path
+            ),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the currently open overwrite-save confirmation, if any.
+    pub fn pending_sftp_overwrite_binding(&self) -> Option<ConfirmBinding> {
+        Self::sftp_overwrite_binding(self.real_ssh.edit_conflict.as_ref()?)
+    }
+
+    /// SubmissionGate state for an SFTP overwrite-save binding.
+    pub fn sftp_overwrite_submission_state(
+        &self,
+        binding: &ConfirmBinding,
+    ) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
+    fn discard_edit_conflict(&mut self) {
+        if let Some(conflict) = self.real_ssh.edit_conflict.take() {
+            if let Some(token) = &conflict.confirmation {
+                self.confirm_gate.cancel(token);
+            }
+        }
     }
 
     fn real_ops_send(
@@ -457,7 +525,7 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|conflict| Some(conflict.host_id.as_str()) != new_host);
         if stale_conflict {
-            self.real_ssh.edit_conflict = None;
+            self.discard_edit_conflict();
         }
         let stale_loading = self
             .real_ssh
@@ -496,7 +564,7 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|conflict| conflict.host_id == host_id)
         {
-            self.real_ssh.edit_conflict = None;
+            self.discard_edit_conflict();
             invalidated = true;
         }
         if self
@@ -713,9 +781,10 @@ impl TermPierApp {
                         sent_content: None,
                         error: None,
                         notice: Some("已加载远端文本；保存前会复核基线，不静默覆盖。".to_string()),
+                        overwrite_operation: None,
                     };
                     self.real_ssh.editor = Some(editor);
-                    self.real_ssh.edit_conflict = None;
+                    self.discard_edit_conflict();
                     self.real_ssh.edit_save_as = None;
                 }
                 SftpFsOutcome::Error { message, .. } => {
@@ -748,10 +817,17 @@ impl TermPierApp {
                 .as_ref()
                 .and_then(|editor| editor.sent_content.clone())
                 .unwrap_or_default();
+            let overwrite_operation = self
+                .real_ssh
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.overwrite_operation.clone());
+            let overwrite_saved = matches!(&outcome, SftpFsOutcome::TextSaved { .. });
             if let Some(editor) = self.real_ssh.editor.as_mut() {
                 editor.saving = false;
                 editor.saving_request_id = None;
                 editor.sent_content = None;
+                editor.overwrite_operation = None;
             }
             match outcome {
                 SftpFsOutcome::TextSaved {
@@ -779,7 +855,7 @@ impl TermPierApp {
                             notice.clone()
                         });
                     }
-                    self.real_ssh.edit_conflict = None;
+                    self.discard_edit_conflict();
                     self.real_ssh.edit_save_as = None;
                     self.set_notice(
                         NoticeKind::Success,
@@ -799,9 +875,10 @@ impl TermPierApp {
                     reason,
                     current,
                 } => {
-                    let conflict = EditConflictUi {
+                    let mut conflict = EditConflictUi {
                         host_id: host_id.to_string(),
                         host_label: self.real_transfer_host_label(host_id),
+                        generation,
                         source_path: self
                             .real_ssh
                             .editor
@@ -812,7 +889,17 @@ impl TermPierApp {
                         kind,
                         reason,
                         current,
+                        confirmation: None,
                     };
+                    conflict.confirmation =
+                        Self::sftp_overwrite_binding(&conflict).map(|binding| {
+                            self.confirm_gate.open(
+                                binding.action,
+                                binding.target,
+                                binding.generation,
+                                binding.version,
+                            )
+                        });
                     self.real_ssh.edit_conflict = Some(conflict);
                 }
                 SftpFsOutcome::Error { message, .. } => {
@@ -826,6 +913,17 @@ impl TermPierApp {
                     if let Some(editor) = self.real_ssh.editor.as_mut() {
                         editor.error = Some(message);
                     }
+                }
+            }
+            if let Some(operation_id) = overwrite_operation {
+                if overwrite_saved {
+                    let _ = self.submission_gate.settle_success(&operation_id);
+                } else {
+                    // Conflict, explicit error, or unexpected outcome: no success
+                    // was established; require a fresh explicit confirmation.
+                    let _ = self
+                        .submission_gate
+                        .settle_failure(&operation_id, ErrorCategory::TargetConflict);
                 }
             }
             return;
@@ -1332,7 +1430,7 @@ impl TermPierApp {
             }
         }
 
-        if let Some(conflict) = self.real_ssh.edit_conflict.take() {
+        if let Some(mut conflict) = self.real_ssh.edit_conflict.take() {
             let mut action: Option<&'static str> = None;
             egui::Window::new("保存冲突 / 服务端受限")
                 .id(egui::Id::new("tp_real_editor_conflict"))
@@ -1411,18 +1509,106 @@ impl TermPierApp {
                 }
                 Some("cancel") => {
                     // Draft remains on the editor; conflict dialog is dismissed.
+                    if let Some(token) = &conflict.confirmation {
+                        self.confirm_gate.cancel(token);
+                    }
                 }
                 Some("overwrite_target") => {
-                    if let Some(expected) = conflict.current.clone() {
-                        if !self.real_ops_send_overwrite_save(&conflict.target_path, expected) {
-                            self.real_ssh.edit_conflict = Some(conflict);
+                    let binding = Self::sftp_overwrite_binding(&conflict);
+                    let token = conflict.confirmation.clone();
+                    let mut keep_conflict = false;
+                    match (binding, token) {
+                        (Some(binding), Some(token)) => {
+                            match self.confirm_gate.validate(&token, &binding) {
+                                Ok(()) => match self.submission_gate.begin(&binding) {
+                                    SubmissionDecision::Started(operation_id) => {
+                                        let expected = conflict.current.clone();
+                                        let sent = expected.is_some_and(|expected| {
+                                            self.real_ops_send_overwrite_save(
+                                                &conflict.target_path,
+                                                expected,
+                                            )
+                                        });
+                                        if sent {
+                                            if let Some(editor) = self.real_ssh.editor.as_mut() {
+                                                editor.overwrite_operation = Some(operation_id);
+                                            }
+                                            self.confirm_gate.cancel(&token);
+                                        } else {
+                                            let _ = self.submission_gate.settle_failure(
+                                                &operation_id,
+                                                ErrorCategory::ConfigError,
+                                            );
+                                            self.confirm_gate.cancel(&token);
+                                            conflict.confirmation = Self::sftp_overwrite_binding(
+                                                &conflict,
+                                            )
+                                            .map(|binding| {
+                                                self.confirm_gate.open(
+                                                    binding.action,
+                                                    binding.target,
+                                                    binding.generation,
+                                                    binding.version,
+                                                )
+                                            });
+                                            self.set_notice(
+                                                NoticeKind::Warn,
+                                                "无法发送覆盖保存请求：SSH worker 不可用。"
+                                                    .to_string(),
+                                            );
+                                            keep_conflict = true;
+                                        }
+                                    }
+                                    _ => {
+                                        self.confirm_gate.cancel(&token);
+                                        conflict.confirmation = None;
+                                        self.set_notice(
+                                            NoticeKind::Warn,
+                                            "该覆盖保存已提交或结果未确认，本次不会重复发送；请选择取消/另存为，或等待结果。"
+                                                .to_string(),
+                                        );
+                                        keep_conflict = true;
+                                    }
+                                },
+                                Err(_) => {
+                                    self.confirm_gate.cancel(&token);
+                                    conflict.confirmation = None;
+                                    self.set_notice(
+                                        NoticeKind::Warn,
+                                        "覆盖保存确认已失效（目标、连接代际或远端版本变化），未发送请求；请重新保存。"
+                                            .to_string(),
+                                    );
+                                    keep_conflict = true;
+                                }
+                            }
                         }
+                        _ => {
+                            if let Some(token) = &conflict.confirmation {
+                                self.confirm_gate.cancel(token);
+                            }
+                            conflict.confirmation = None;
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                "覆盖确认令牌缺失或无效，未发送覆盖保存；请取消后重新保存。"
+                                    .to_string(),
+                            );
+                            keep_conflict = true;
+                        }
+                    }
+                    if keep_conflict {
+                        self.real_ssh.edit_conflict = Some(conflict);
                     }
                 }
                 Some("reload") => {
+                    if let Some(token) = &conflict.confirmation {
+                        self.confirm_gate.cancel(token);
+                    }
                     self.real_ops_open_editor(&conflict.host_id, &conflict.source_path, true);
                 }
                 Some("save_as") => {
+                    if let Some(token) = &conflict.confirmation {
+                        self.confirm_gate.cancel(token);
+                    }
                     let suggested = if matches!(
                         conflict.kind,
                         SftpSaveConflictKind::TargetExists

@@ -5,10 +5,10 @@
 
 mod b02_support;
 
-use b02_support::{ServerConfig, TestSshServer};
+use b02_support::{ServerConfig, TestSshServer, WriteSftpFs};
 use eframe::App;
 use egui::{vec2, Context, Event, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::app::TermPierApp;
@@ -224,6 +224,34 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.pump(5, |ui| ui.visible("连接…"));
 }
 
+fn left_contains(u: &mut Ui, needle: &str) {
+    let pos = u
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text.contains(needle))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing label containing {needle}; visible tail: {:?}",
+                u.labels.iter().rev().take(25).collect::<Vec<_>>()
+            )
+        })
+        .1;
+    u.click(pos, Btn::Primary);
+}
+
+fn login_host_and_accept_host_key(u: &mut Ui, server: &TestSshServer) {
+    open_first_connection_prompt(u, server);
+    u.left("接受并继续");
+    u.pump(8, |_| server.snapshot().shell_requests > 0);
+    u.pump(6, |ui| ui.visible("终端 1"));
+}
+
+fn open_sftp_browser(u: &mut Ui) {
+    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
+    u.left("打开 SFTP 浏览（只读）");
+}
+
 fn open_first_connection_prompt(u: &mut Ui, server: &TestSshServer) {
     u.left("连接…");
     u.pump(6, |ui| ui.has("SSH 登录"));
@@ -321,6 +349,107 @@ fn host_key_reject_cancels_only_its_token_and_never_writes_trust() {
             .unwrap()
             .is_empty(),
         "rejecting the prompt must not write a trust record"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("TERMPIER_DISABLE_KEYRING", value),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn sftp_overwrite_save_is_bound_to_target_snapshot_and_gated_once() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
+    let fs = Arc::new(Mutex::new(WriteSftpFs::default()));
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/source.txt", b"SOURCE-OLD", 0o640);
+    fs.lock()
+        .unwrap()
+        .add_file("/home/dev/target.txt", b"TARGET-OLD", 0o640);
+    let server = TestSshServer::start(ServerConfig {
+        write_fs: Some(Arc::clone(&fs)),
+        ..Default::default()
+    });
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "m1-overwrite-gate");
+    login_host_and_accept_host_key(&mut u, &server);
+    open_sftp_browser(&mut u);
+    u.pump(8, |ui| ui.has("/home/dev") && ui.visible("source.txt"));
+    u.left("source.txt");
+    u.settle();
+    u.left("更多");
+    u.pump(3, |ui| ui.visible("打开 / 预览文件"));
+    u.left("打开 / 预览文件");
+    u.pump(8, |ui| {
+        ui.visible("文本编辑（UTF-8）")
+            && ui.has("远端路径：/home/dev/source.txt")
+            && ui.visible("保存")
+    });
+    left_contains(&mut u, "SOURCE-OLD");
+    u.replace_text("OVERWRITE-NEW\n");
+    u.settle();
+    u.left("另存为…");
+    u.pump(3, |ui| ui.visible("另存为（远端）"));
+    u.left("新的远端完整路径，例如 /home/dev/另存.txt");
+    u.text("/home/dev/target.txt");
+    u.left("确认另存为");
+    u.pump(8, |ui| {
+        ui.visible("保存冲突 / 服务端受限") && ui.visible("覆盖另存目标")
+    });
+
+    let binding = u
+        .app
+        .pending_sftp_overwrite_binding()
+        .expect("overwrite confirmation must carry a ConfirmBinding");
+    assert_eq!(binding.action, "sftp.overwrite_save");
+    assert!(
+        binding.target.ends_with(":/home/dev/target.txt"),
+        "target must bind the exact overwrite path: {}",
+        binding.target
+    );
+    assert!(binding.generation.get() >= 1);
+    assert_ne!(
+        binding.version, 0,
+        "current target snapshot must yield a version"
+    );
+    assert_eq!(u.app.sftp_overwrite_submission_state(&binding), None);
+    assert!(u.app.active_confirmation_count() >= 1);
+    assert_eq!(
+        fs.lock()
+            .unwrap()
+            .file_data("/home/dev/target.txt")
+            .as_deref(),
+        Some(b"TARGET-OLD".as_slice())
+    );
+
+    // Same-frame double click must still send only one overwrite save; the
+    // backend's full snapshot check remains the final authority.
+    u.rapid_double_left("覆盖另存目标");
+    u.pump(8, |ui| {
+        fs.lock()
+            .unwrap()
+            .file_data("/home/dev/target.txt")
+            .as_deref()
+            == Some(b"OVERWRITE-NEW\n".as_slice())
+            && ui.has("已原子替换并复读校验")
+    });
+    assert_eq!(
+        u.app.sftp_overwrite_submission_state(&binding),
+        Some(OperationState::Succeeded),
+        "TextSaved for the overwritten target must settle the gate operation"
+    );
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert!(u.app.pending_sftp_overwrite_binding().is_none());
+    assert_eq!(
+        fs.lock()
+            .unwrap()
+            .file_data("/home/dev/source.txt")
+            .as_deref(),
+        Some(b"SOURCE-OLD".as_slice()),
+        "overwrite must affect only the confirmed target"
     );
 
     match previous {
