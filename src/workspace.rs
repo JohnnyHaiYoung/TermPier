@@ -7,6 +7,8 @@
 //! applied to the exact session that issued it.
 
 use crate::demo;
+use crate::m1::ids::{ConnectionGeneration, RequestId, WorkspaceId};
+use crate::m1::target::{GenerationRegistry, TargetOutcome, TargetSnapshot};
 use crate::model::new_id;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -197,6 +199,10 @@ pub struct Runtime {
     order: Vec<String>,
     pending: Vec<PendingEvent>,
     next_request_id: u64,
+    /// Product-level M1 generation registry. Workspace maps remain keyed by the
+    /// legacy string id, while all event validation and reconnect advancement
+    /// now pass through the strong-typed M1 target snapshot.
+    target_registry: GenerationRegistry,
 }
 
 impl Default for Runtime {
@@ -212,6 +218,7 @@ impl Runtime {
             order: Vec::new(),
             pending: Vec::new(),
             next_request_id: 1,
+            target_registry: GenerationRegistry::new(),
         }
     }
 
@@ -241,6 +248,11 @@ impl Runtime {
             discarded_events: 0,
             applied_events: 0,
         };
+        let wid = runtime_workspace_id(host_id);
+        self.target_registry.unregister(&wid);
+        self.target_registry
+            .register(&wid, ConnectionGeneration::FIRST)
+            .expect("fresh remote workspace target registration");
         self.workspaces.insert(host_id.to_string(), workspace);
         self.order.push(host_id.to_string());
         self.workspace_mut(host_id).expect("just inserted")
@@ -290,6 +302,12 @@ impl Runtime {
             self.order.push(host_id.clone());
             self.workspaces
                 .insert(host_id.clone(), Workspace::new(seed));
+            let wid = runtime_workspace_id(&host_id);
+            if !self.target_registry.contains(&wid) {
+                self.target_registry
+                    .register(&wid, ConnectionGeneration::FIRST)
+                    .expect("fresh workspace target registration");
+            }
         }
         self.workspaces
             .get_mut(&host_id)
@@ -425,9 +443,21 @@ impl Runtime {
     /// Simulates a reconnect: bumps the connection generation. Pending events
     /// from the old generation will be discarded when they arrive. No input is replayed.
     pub fn simulate_reconnect(&mut self, host_id: &str) -> Option<u64> {
+        let wid = runtime_workspace_id(host_id);
+        let generation = match self.target_registry.reconnect(&wid) {
+            Ok(generation) => generation,
+            Err(_) => {
+                // A legacy runtime path may have inserted a workspace before
+                // registry registration existed; seed it once and reconnect.
+                let current = self.workspaces.get(host_id)?.generation;
+                let next = current.checked_add(1)?;
+                let generation = ConnectionGeneration::new(next).ok()?;
+                let _ = self.target_registry.register(&wid, generation);
+                generation
+            }
+        };
         let ws = self.workspaces.get_mut(host_id)?;
-        ws.generation += 1;
-        let generation = ws.generation;
+        ws.generation = generation.get();
         let hostname = ws.hostname.clone();
         if let Some(term) = ws.active_terminal_mut() {
             term.lines.push(TerminalLine::new(
@@ -436,11 +466,29 @@ impl Runtime {
             ));
             term.scroll_to_bottom = true;
         }
-        Some(generation)
+        Some(generation.get())
     }
 
     pub fn generation(&self, host_id: &str) -> Option<u64> {
         self.workspaces.get(host_id).map(|w| w.generation)
+    }
+
+    /// Validate an immutable M1 snapshot against the runtime registry.
+    pub fn validate_target(&mut self, target: &TargetSnapshot) -> TargetOutcome {
+        self.target_registry.validate(target)
+    }
+
+    /// Product-level M1 snapshot for a request aimed at this workspace.
+    pub fn target_snapshot(&self, host_id: &str, request_id: RequestId) -> Option<TargetSnapshot> {
+        let ws = self.workspaces.get(host_id)?;
+        let wid = WorkspaceId::new(host_id).ok()?;
+        let generation = ConnectionGeneration::new(ws.generation).ok()?;
+        Some(TargetSnapshot::new(wid, generation, request_id))
+    }
+
+    /// Read-only view of the M1 generation registry for isolation tests.
+    pub fn target_registry(&self) -> &GenerationRegistry {
+        &self.target_registry
     }
 
     fn next_request(&mut self) -> u64 {
@@ -498,12 +546,33 @@ impl Runtime {
     /// Applies an event only to the workspace, generation and terminal that
     /// issued it. The active host or active tab is never consulted.
     pub fn apply_event(&mut self, event: WorkspaceEvent) -> EventOutcome {
+        // M1-02: validate the immutable typed target snapshot against the
+        // product generation registry; never infer the target from an active
+        // tab or the current UI host. Invalid (zero) ids are rejected.
+        let Ok(snapshot) =
+            TargetSnapshot::from_raw(&event.host_id, event.generation, event.request_id)
+        else {
+            return EventOutcome::UnknownWorkspace;
+        };
+        match self.target_registry.validate(&snapshot) {
+            TargetOutcome::UnknownWorkspace => return EventOutcome::UnknownWorkspace,
+            TargetOutcome::StaleGeneration { received, current } => {
+                if let Some(ws) = self.workspaces.get_mut(&event.host_id) {
+                    ws.discarded_events += 1;
+                }
+                return EventOutcome::StaleGeneration {
+                    received: received.get(),
+                    current: current.get(),
+                };
+            }
+            TargetOutcome::Current => {}
+        }
         let Some(ws) = self.workspaces.get_mut(&event.host_id) else {
             return EventOutcome::UnknownWorkspace;
         };
         if event.generation != ws.generation {
-            let current = ws.generation;
             ws.discarded_events += 1;
+            let current = ws.generation;
             return EventOutcome::StaleGeneration {
                 received: event.generation,
                 current,
@@ -1126,4 +1195,8 @@ mod tests {
             0
         );
     }
+}
+
+fn runtime_workspace_id(host_id: &str) -> WorkspaceId {
+    WorkspaceId::new(host_id).expect("runtime workspace id must be a valid M1 workspace id")
 }

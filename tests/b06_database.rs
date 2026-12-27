@@ -211,7 +211,7 @@ fn saved_query_library_persists_without_changing_config_schema_or_running_sql() 
     let mut store = Store::open(&db_path, Profile::Normal).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        3,
+        4,
         "existing schema version remains pinned"
     );
     assert!(store.load_config().unwrap().db_configs.is_empty());
@@ -230,7 +230,7 @@ fn saved_query_library_persists_without_changing_config_schema_or_running_sql() 
     store.upsert_saved_query(&q).unwrap();
     drop(store);
     let store = Store::open(&db_path, Profile::Normal).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     let loaded = store.load_saved_queries().unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0], q);

@@ -4,7 +4,7 @@
 //! `store::Store` 的内部状态，可以在迁移前后独立使用：
 //!
 //! 1. [`inspect_database`] / [`check_schema_support`]：确认 SQLite 完整性与
-//!    schema 版本（当前支持 v1、v2、v3）。
+//!    schema 版本（当前支持 v1、v2、v3、v4）。
 //! 2. [`backup_sqlite_file`]：在数据库文件已关闭的前提下做逐字节副本，同时写
 //!    入包含源文件名、SHA-256、大小和 schema 版本的可复核收据。
 //! 3. [`verify_backup`] / [`restore_backup`]：恢复前同时校验收据哈希与 SQLite
@@ -12,7 +12,7 @@
 //!    [`OverwritePermission::ExplicitlyAllowed`] 才能覆盖；高于支持版本的
 //!    schema 永远拒绝覆盖。
 //! 4. [`prepare_migration_backup`] / [`verify_migration_precondition`]：为
-//!    v1/v2→v3 迁移建立“先备份、再迁移”的前置，并绑定到备份时的确切字节。
+//!    v1/v2/v3→v4 迁移建立“先备份、再迁移”的前置，并绑定到备份时的确切字节。
 //!
 //! 典型迁移流程：
 //!
@@ -42,8 +42,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 本模块接受的最低 schema 版本（`PRAGMA user_version`）。
 pub const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 1;
-/// 本模块接受的最高 schema 版本，当前与 `store::SCHEMA_VERSION`（3）一致。
-pub const MAX_SUPPORTED_SCHEMA_VERSION: i64 = 3;
+/// 本模块接受的最高 schema 版本，当前与 `store::SCHEMA_VERSION`（4）一致。
+pub const MAX_SUPPORTED_SCHEMA_VERSION: i64 = 4;
 /// 当前写出的备份收据格式版本。
 pub const BACKUP_RECEIPT_VERSION: u32 = 1;
 /// 备份收据旁车文件后缀；完整文件名为 `<backup_file_name>.receipt.json`。
@@ -61,25 +61,27 @@ pub enum SchemaVersion {
     V1 = 1,
     V2 = 2,
     V3 = 3,
+    V4 = 4,
 }
 
 impl SchemaVersion {
     /// 当前程序支持的最新 schema 版本。
-    pub const CURRENT: Self = Self::V3;
+    pub const CURRENT: Self = Self::V4;
     /// 从旧到新的全部受支持版本。
-    pub const ALL: [Self; 3] = [Self::V1, Self::V2, Self::V3];
+    pub const ALL: [Self; 4] = [Self::V1, Self::V2, Self::V3, Self::V4];
 
     /// 对应 `PRAGMA user_version` 的整数值。
     pub const fn number(self) -> i64 {
         self as i64
     }
 
-    /// 仅把 1、2、3 映射为受支持版本，其余返回 `None`。
+    /// 仅把 1、2、3、4 映射为受支持版本，其余返回 `None`。
     pub const fn from_number(version: i64) -> Option<Self> {
         match version {
             1 => Some(Self::V1),
             2 => Some(Self::V2),
             3 => Some(Self::V3),
+            4 => Some(Self::V4),
             _ => None,
         }
     }
@@ -88,7 +90,7 @@ impl SchemaVersion {
 /// 对一个 schema 版本号的分类结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaSupport {
-    /// v1～v3：可由当前程序处理。
+    /// v1～v4：可由当前程序处理。
     Supported(SchemaVersion),
     /// 高于当前程序支持的最高版本：必须拒绝打开、备份或覆盖。
     TooNew { found: i64, max_supported: i64 },
@@ -111,7 +113,7 @@ impl SchemaSupport {
     }
 }
 
-/// 纯函数：把 `PRAGMA user_version` 的值分类为 v1/v2/v3、过新或过旧。
+/// 纯函数：把 `PRAGMA user_version` 的值分类为 v1～v4、过新或过旧。
 pub fn schema_support(version: i64) -> SchemaSupport {
     if version < MIN_SUPPORTED_SCHEMA_VERSION {
         SchemaSupport::UnsupportedOld {
@@ -139,7 +141,7 @@ pub fn schema_support(version: i64) -> SchemaSupport {
 pub struct DatabaseInspection {
     /// `PRAGMA user_version` 的原始值。
     pub schema_version: i64,
-    /// 按本模块支持的 v1～v3 范围分类。
+    /// 按本模块支持的 v1～v4 范围分类。
     pub support: SchemaSupport,
 }
 
@@ -168,7 +170,7 @@ pub struct BackupReceipt {
     pub backup_sha256: String,
     /// 备份副本的字节数。
     pub byte_len: u64,
-    /// 备份时源数据库的 `PRAGMA user_version`（1、2 或 3）。
+    /// 备份时源数据库的 `PRAGMA user_version`（1、2、3 或 4）。
     pub schema_version: i64,
     /// 备份创建时间（Unix 毫秒，仅用于展示/审计，不参与校验）。
     pub created_at_unix_ms: u64,
@@ -204,7 +206,7 @@ impl BackupReceipt {
         SchemaVersion::from_number(self.schema_version).ok_or_else(|| {
             DataProtectionError::InvalidReceipt {
                 detail: format!(
-                    "备份收据的 schema 版本 {} 不受支持（仅支持 v1～v3）",
+                    "备份收据的 schema 版本 {} 不受支持（仅支持 v1～v4）",
                     self.schema_version
                 ),
             }
@@ -268,9 +270,9 @@ pub struct RestoreReport {
 /// [`prepare_migration_backup`] 的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationPreparation {
-    /// 数据库已是当前 v3，没有待执行的版本迁移。
+    /// 数据库已是当前 v4，没有待执行的版本迁移。
     AlreadyCurrent { schema_version: SchemaVersion },
-    /// 已为待执行的 v1/v2→v3 迁移建立校验备份；调用方可继续迁移。
+    /// 已为待执行的 v1/v2/v3→v4 迁移建立校验备份；调用方可继续迁移。
     BackupCreated {
         from: SchemaVersion,
         to: SchemaVersion,
@@ -283,7 +285,7 @@ pub enum MigrationPreparation {
 pub struct MigrationPrecondition {
     /// 当前数据库（也即备份时）的 schema 版本。
     pub schema_version: SchemaVersion,
-    /// 是否存在待执行的升级到 v3 的迁移（v1/v2 为 true，v3 为 false）。
+    /// 是否存在待执行的升级到 v4 的迁移（v1/v2/v3 为 true，v4 为 false）。
     pub migration_pending: bool,
     /// 已复核的备份副本。
     pub backup: VerifiedBackup,
@@ -307,7 +309,7 @@ pub enum DataProtectionError {
         path: PathBuf,
         source: rusqlite::Error,
     },
-    /// schema 高于当前支持的最高版本（3）。
+    /// schema 高于当前支持的最高版本（4）。
     SchemaTooNew { path: PathBuf, found: i64 },
     /// schema 低于最低支持版本（1），例如没有版本号的未知数据库。
     SchemaUnsupported { path: PathBuf, found: i64 },
@@ -779,7 +781,7 @@ pub fn inspect_database(path: &Path) -> Result<DatabaseInspection, DataProtectio
     }
 }
 
-/// 检查数据库是否为本模块支持的 v1/v2/v3；过新或过旧返回明确错误。
+/// 检查数据库是否为本模块支持的 v1～v4；过新或过旧返回明确错误。
 pub fn check_schema_support(path: &Path) -> Result<SchemaVersion, DataProtectionError> {
     let inspection = inspect_database(path)?;
     match inspection.support {
@@ -831,7 +833,7 @@ fn write_receipt_file(path: &Path, receipt: &BackupReceipt) -> Result<(), DataPr
 
 /// 在数据库已关闭的前提下，把 SQLite 文件复制到 `backup_dir` 并写入校验收据。
 ///
-/// - 只接受完整、受支持的 v1/v2/v3 SQLite 文件；过新/过旧 schema 拒绝。
+/// - 只接受完整、受支持的 v1～v4 SQLite 文件；过新/过旧 schema 拒绝。
 /// - 源旁存在非空 `-wal`/`-journal`/`-shm` 时拒绝（数据库可能未关闭或未完成
 ///   检查点，单独复制主文件可能丢数据）。
 /// - 备份副本是源文件的逐字节副本；写入后复核副本哈希与 SQLite 完整性，并在
@@ -1282,10 +1284,10 @@ pub fn restore_backup(
     })
 }
 
-/// 迁移前备份前置：检查 schema 并在 v1/v2 时创建可恢复备份。
+/// 迁移前备份前置：检查 schema 并在 v1/v2/v3 时创建可恢复备份。
 ///
-/// - v1/v2：创建并复核逐字节备份，返回 [`MigrationPreparation::BackupCreated`]。
-/// - v3：返回 [`MigrationPreparation::AlreadyCurrent`]，不创建新备份。
+/// - v1/v2/v3：创建并复核逐字节备份，返回 [`MigrationPreparation::BackupCreated`]。
+/// - v4：返回 [`MigrationPreparation::AlreadyCurrent`]，不创建新备份。
 /// - 过新/过旧或损坏：返回错误，不创建备份目录或备份文件。
 ///
 /// 本函数只建立备份前置，不执行迁移；迁移仍由现有 `store::Store` 在事务中
@@ -1297,8 +1299,8 @@ pub fn prepare_migration_backup(
 ) -> Result<MigrationPreparation, DataProtectionError> {
     let inspection = inspect_database(database)?;
     match inspection.support {
-        SchemaSupport::Supported(SchemaVersion::V3) => Ok(MigrationPreparation::AlreadyCurrent {
-            schema_version: SchemaVersion::V3,
+        SchemaSupport::Supported(SchemaVersion::V4) => Ok(MigrationPreparation::AlreadyCurrent {
+            schema_version: SchemaVersion::V4,
         }),
         SchemaSupport::Supported(from) => {
             let receipt = backup_sqlite_file(database, backup_dir)?;
@@ -1314,7 +1316,7 @@ pub fn prepare_migration_backup(
             }
             Ok(MigrationPreparation::BackupCreated {
                 from,
-                to: SchemaVersion::V3,
+                to: SchemaVersion::CURRENT,
                 receipt,
             })
         }
@@ -1373,7 +1375,7 @@ pub fn verify_migration_precondition(
     }
     Ok(MigrationPrecondition {
         schema_version: current,
-        migration_pending: current != SchemaVersion::V3,
+        migration_pending: current != SchemaVersion::CURRENT,
         backup,
     })
 }

@@ -524,6 +524,10 @@ impl ConfigState {
             favorite: false,
             last_used_at: None,
             tags: Vec::new(),
+            notes: String::new(),
+            proxy_jump: None,
+            initial_directory: None,
+            connection_overrides: ConnectionOverrides::default(),
         };
         self.ssh_hosts.push(host.clone());
         Ok(host)

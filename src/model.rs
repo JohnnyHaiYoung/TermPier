@@ -172,6 +172,39 @@ impl AuthMethod {
     }
 }
 
+/// Terminal grid size for one server, in character cells. This is a
+/// configuration value only: M1 never resizes or opens a terminal with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+/// Connection-level overrides for one server (M1-03). Every field is optional:
+/// `None` inherits the application/default setting for that item. These are
+/// preferences persisted for M2 to apply to future connections; M1 only
+/// stores and round-trips them and never reports a connection success.
+///
+/// This type deliberately holds no credentials, passwords, passphrases or key
+/// material. Keep all secrets in the operating-system credential store via a
+/// `credential_ref` rather than adding fields here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionOverrides {
+    /// Keepalive interval in seconds for this server. `None` inherits the
+    /// global setting; `Some(0)` disables keepalive for this server.
+    pub keepalive_secs: Option<u32>,
+    /// Initial terminal size for this server; `None` uses the default size.
+    pub terminal_size: Option<TerminalSize>,
+}
+
 /// A reusable, non-sensitive SSH host configuration.
 /// Credentials (password / key / agent) are deliberately absent in B01.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +232,30 @@ pub struct SshHostConfig {
     pub last_used_at: Option<u64>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Local free-form note. Never a credential store: do not put passwords,
+    /// passphrases or private-key text here.
+    #[serde(default)]
+    pub notes: String,
+    /// ProxyJump configuration string (for example `user@bastion:2222`)
+    /// reserved for M2 routing. M1 only persists and round-trips it: no code
+    /// path interprets it to open a route, and a saved value never means the
+    /// jump host is reachable or that a connection succeeded.
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
+    /// Directory the remote shell/workspace should start in on the next
+    /// connection. M1 stores it only; `None` means the account/server default.
+    #[serde(default)]
+    pub initial_directory: Option<String>,
+    /// Optional connection-level overrides (keepalive, terminal size). M1
+    /// persists them for M2 to apply; they contain no secret material.
+    #[serde(default)]
+    pub connection_overrides: ConnectionOverrides,
 }
+
+/// M1 persists [`SshHostConfig::proxy_jump`] as configuration only. Real
+/// routing through a jump host belongs to M2; M1 exposes no code path that
+/// uses the stored value and must not present it as a working connection.
+pub const PROXY_JUMP_ROUTING_SUPPORTED: bool = false;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshHostDraft {

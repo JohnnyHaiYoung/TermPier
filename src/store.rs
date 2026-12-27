@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 /// Migration backups live next to the profile database, never inside the source file.
 pub const MIGRATION_BACKUP_DIR_NAME: &str = "m1-migration-backups";
@@ -226,7 +226,7 @@ CREATE TABLE IF NOT EXISTS known_hosts (
 ";
 
 /// B06 saved SQL library. Created lazily as an additive table without
-/// bumping SCHEMA_VERSION (which existing B01/B02 tests pin to 3).
+/// bumping SCHEMA_VERSION.
 const SAVED_QUERIES_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS saved_queries (
     id TEXT PRIMARY KEY NOT NULL,
@@ -251,8 +251,18 @@ ALTER TABLE ssh_hosts ADD COLUMN last_used_at INTEGER;
 ALTER TABLE ssh_hosts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
 ";
 
+/// M1-03: non-sensitive per-server configuration added after the M1-05A
+/// migration/backup gate. Existing rows keep their old values and receive
+/// empty/default overrides; no credential column is added.
+const MIGRATION_V4: &str = "
+ALTER TABLE ssh_hosts ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE ssh_hosts ADD COLUMN proxy_jump TEXT;
+ALTER TABLE ssh_hosts ADD COLUMN initial_directory TEXT;
+ALTER TABLE ssh_hosts ADD COLUMN connection_overrides TEXT NOT NULL DEFAULT '{}';
+";
+
 /// Ordered migrations. Version N is applied when PRAGMA user_version < N.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
 
 /// Computes the isolated directory for a run profile below a base data root.
 pub fn profile_dir(base_root: &Path, profile: Profile) -> PathBuf {
@@ -286,7 +296,7 @@ impl Store {
         let mut conn = Connection::open(&path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(Duration::from_secs(3))?;
-        // M1-05A: never migrate an existing v1/v2 database without a verified
+        // M1-05A: never migrate an existing v1/v2/v3 database without a verified
         // closed-file backup first. Fresh databases (user_version 0) have no
         // existing data to protect, and newer schemas are refused by migrate().
         let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -371,7 +381,7 @@ impl Store {
         }
 
         let mut stmt = tx.prepare(
-            "SELECT id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags FROM ssh_hosts ORDER BY rowid",
+            "SELECT id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags, notes, proxy_jump, initial_directory, connection_overrides FROM ssh_hosts ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -388,6 +398,10 @@ impl Store {
                 row.get::<_, i64>(10)?,
                 row.get::<_, Option<i64>>(11)?,
                 row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, String>(16)?,
             ))
         })?;
         for row in rows {
@@ -405,12 +419,18 @@ impl Store {
                 favorite,
                 last_used_at,
                 tags,
+                notes,
+                proxy_jump,
+                initial_directory,
+                connection_overrides,
             ) = row?;
             let env = EnvTag::from_db_str(&env)
                 .ok_or_else(|| StoreError::Data(format!("未知环境标记：{env}")))?;
             let port =
                 u16::try_from(port).map_err(|_| StoreError::Data(format!("无效端口：{port}")))?;
             let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
+            let connection_overrides: ConnectionOverrides =
+                serde_json::from_str(&connection_overrides).unwrap_or_default();
             config.ssh_hosts.push(SshHostConfig {
                 id,
                 name,
@@ -425,6 +445,10 @@ impl Store {
                 favorite: favorite != 0,
                 last_used_at: last_used_at.and_then(|v| u64::try_from(v).ok()),
                 tags,
+                notes,
+                proxy_jump,
+                initial_directory,
+                connection_overrides,
             });
         }
 
@@ -554,8 +578,10 @@ impl Store {
         }
         for h in &config.ssh_hosts {
             let tags_json = serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".to_string());
+            let overrides_json =
+                serde_json::to_string(&h.connection_overrides).unwrap_or_else(|_| "{}".to_string());
             tx.execute(
-                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO ssh_hosts (id, name, address, port, username, env, group_id, auth_method, identity_file, credential_ref, favorite, last_used_at, tags, notes, proxy_jump, initial_directory, connection_overrides) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     h.id,
                     h.name,
@@ -569,7 +595,11 @@ impl Store {
                     h.credential_ref,
                     i64::from(h.favorite),
                     h.last_used_at.and_then(|v| i64::try_from(v).ok()),
-                    tags_json
+                    tags_json,
+                    h.notes,
+                    h.proxy_jump,
+                    h.initial_directory,
+                    overrides_json
                 ],
             )?;
         }
