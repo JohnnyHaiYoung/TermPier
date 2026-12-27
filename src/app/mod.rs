@@ -27,7 +27,7 @@ use self::dialogs::*;
 use self::real_ssh::RealSshUi;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
 use crate::config::{
-    config_changes, ConfigState, ConfigTarget, GroupDeleteReport, GroupDeleteScope,
+    config_changes, ConfigError, ConfigState, ConfigTarget, GroupDeleteReport, GroupDeleteScope,
 };
 use crate::demo;
 use crate::layout::{self, Side};
@@ -35,7 +35,11 @@ use crate::m1::actions::{
     ActionContext, ActionDefinition, ActionId, ActionInvocation, ActionOutcome, ActionOutput,
     ActionRegistry, ActionResult, ActionResultKind, ActionTrigger, ActionTriggers, ShortcutChord,
 };
-use crate::m1::settings::{SettingsDismissReason, SettingsDraft, SettingsSavedEvent};
+use crate::m1::data_protection::DataProtectionError;
+use crate::m1::errors::{AppError, ConfirmationGate, ErrorCategory, ErrorPresentation};
+use crate::m1::settings::{
+    SettingsDismissReason, SettingsDraft, SettingsSaveFailure, SettingsSavedEvent,
+};
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
 use crate::shortcuts::{
@@ -76,6 +80,105 @@ pub(super) struct Notice {
     pub text: String,
     pub kind: NoticeKind,
     pub expires_at: Instant,
+    /// Classified error behind a warning notice, when one exists.
+    pub error: Option<AppError>,
+}
+
+/// Map a real local-store error to the shared M1 error taxonomy. Store I/O and
+/// SQLite failures have no dedicated local-storage category yet; they stay
+/// generic operation failures and keep their sanitized detail for diagnosis.
+pub fn classify_store_error(error: &StoreError) -> ErrorCategory {
+    match error {
+        StoreError::Conflict { .. } => ErrorCategory::TargetConflict,
+        StoreError::SchemaTooNew(_) => ErrorCategory::UnsupportedCapability,
+        StoreError::Data(_) | StoreError::Json(_) => ErrorCategory::ConfigError,
+        StoreError::Sqlite(source) => match source {
+            rusqlite::Error::SqliteFailure(code, _)
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                ErrorCategory::TargetConflict
+            }
+            _ => ErrorCategory::ServerFailure,
+        },
+        StoreError::Io(source) => match source.kind() {
+            std::io::ErrorKind::PermissionDenied => ErrorCategory::PermissionDenied,
+            std::io::ErrorKind::NotFound => ErrorCategory::PathNotFound,
+            _ => ErrorCategory::ServerFailure,
+        },
+    }
+}
+
+/// Build the unified, already-redacted error for a real StoreError.
+pub fn app_error_from_store(error: &StoreError) -> AppError {
+    AppError::new(classify_store_error(error), error.to_string())
+}
+
+/// Map data-protection failures to the M1 taxonomy without exposing file data.
+pub fn classify_data_protection_error(error: &DataProtectionError) -> ErrorCategory {
+    use DataProtectionError::*;
+    match error {
+        Io { .. } | Sqlite { .. } | UniqueNameExhausted { .. } => ErrorCategory::ServerFailure,
+        NotSqlite { .. } | IntegrityCheckFailed { .. } => ErrorCategory::ConfigError,
+        SchemaTooNew { .. } | SchemaUnsupported { .. } | TargetSchemaTooNew { .. } => {
+            ErrorCategory::UnsupportedCapability
+        }
+        PostRestoreCheckFailed { .. } => ErrorCategory::OutcomeUnknown,
+        DatabaseInUse { .. }
+        | InvalidReceipt { .. }
+        | InvalidBackup { .. }
+        | BackupSizeMismatch { .. }
+        | BackupHashMismatch { .. }
+        | BackupSchemaMismatch { .. }
+        | SourceChanged { .. }
+        | TargetIsNotFile { .. }
+        | TargetIsValidDatabase { .. }
+        | TargetInUse { .. }
+        | TargetChangedDuringRestore { .. }
+        | BackupOverlapsTarget { .. }
+        | MigrationPreconditionFailed { .. } => ErrorCategory::TargetConflict,
+    }
+}
+
+/// Build the unified, already-redacted error for a data-protection failure.
+pub fn app_error_from_data_protection(error: &DataProtectionError) -> AppError {
+    AppError::new(classify_data_protection_error(error), error.to_string())
+}
+
+/// Map configuration validation errors to the M1 taxonomy.
+pub fn classify_config_error(error: &ConfigError) -> ErrorCategory {
+    match error {
+        ConfigError::GroupNotFound
+        | ConfigError::HostNotFound
+        | ConfigError::DbConfigNotFound
+        | ConfigError::GroupDeleteNameConflict { .. } => ErrorCategory::TargetConflict,
+        _ => ErrorCategory::ConfigError,
+    }
+}
+
+/// Build the unified, already-redacted error for a configuration error.
+pub fn app_error_from_config(error: &ConfigError) -> AppError {
+    AppError::new(classify_config_error(error), error.to_string())
+}
+
+/// Map a settings save failure (validation or runtime) to the shared taxonomy.
+/// Persistence failures should prefer app_error_from_store when the actual
+/// StoreError is still available, as the settings adapter does.
+pub fn app_error_from_settings_failure(failure: &SettingsSaveFailure) -> AppError {
+    let category = match failure {
+        SettingsSaveFailure::Validation { .. } => ErrorCategory::ConfigError,
+        SettingsSaveFailure::Persistence { .. } => ErrorCategory::ConfigError,
+        SettingsSaveFailure::RuntimeApply { compensation, .. } => {
+            if compensation.fully_succeeded() {
+                ErrorCategory::UnsupportedCapability
+            } else {
+                ErrorCategory::OutcomeUnknown
+            }
+        }
+    };
+    AppError::new(category, failure.message())
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +215,8 @@ pub struct TermPierApp {
     /// 当前设置窗口的独立草稿会话。打开窗口时由有效配置新建，
     /// 取消/Esc/关闭或成功保存后释放；编辑它不会修改 `settings`。
     pub(super) settings_draft: Option<SettingsDraft>,
+    /// 最近一次设置保存失败的统一分类结果；成功、取消、关闭时清空。
+    settings_error: Option<AppError>,
     /// 设置保存管线在完整成功后才发出的最近一次已保存事件。
     settings_saved_event: Option<SettingsSavedEvent>,
     pub(super) layouts: HashMap<String, LayoutPrefs>,
@@ -133,6 +238,9 @@ pub struct TermPierApp {
     pub(super) switcher_rect: Option<Rect>,
     pub(super) switcher_button_rect: Option<Rect>,
     dialog: Option<Dialog>,
+    /// 危险确认令牌（绑定 action/target/generation/version），随确认窗创建、
+    /// 取消/关闭时撤销；真实执行前还要通过原 GroupDeleteScope 与存储事务校验。
+    confirm_gate: ConfirmationGate,
     pub(super) settings_open: bool,
     pub(super) notice: Option<Notice>,
     pub(super) collapsed_groups: HashSet<String>,
@@ -520,6 +628,7 @@ impl TermPierApp {
             mode: Mode::Ssh,
             settings,
             settings_draft: None,
+            settings_error: None,
             settings_saved_event: None,
             layouts,
             fonts,
@@ -536,6 +645,7 @@ impl TermPierApp {
             switcher_rect: None,
             switcher_button_rect: None,
             dialog: None,
+            confirm_gate: ConfirmationGate::new(),
             settings_open: false,
             notice: None,
             collapsed_groups: HashSet::new(),
@@ -582,7 +692,53 @@ impl TermPierApp {
             text: text.into(),
             kind,
             expires_at: Instant::now() + Duration::from_millis(4800),
+            error: None,
         });
+    }
+
+    /// Show a warning toast from a classified error: summary + next step only.
+    /// Technical detail stays sanitized and collapsed inside the AppError.
+    pub(super) fn set_app_error_notice(&mut self, error: AppError) {
+        let text = format!("{} {}", error.summary(), error.next_step());
+        self.notice = Some(Notice {
+            text,
+            kind: NoticeKind::Warn,
+            expires_at: Instant::now() + Duration::from_millis(4800),
+            error: Some(error),
+        });
+    }
+
+    /// Last unified settings error (none after success, cancel, Esc or close).
+    pub fn last_settings_error(&self) -> Option<&AppError> {
+        self.settings_error.as_ref()
+    }
+
+    /// UI-facing settings error presentation. Collapsed by default; the
+    /// technical detail is always sanitized by AppError before it is exposed.
+    pub fn settings_error_presentation(&self, expanded: bool) -> Option<ErrorPresentation> {
+        self.settings_error
+            .as_ref()
+            .map(|error| error.presentation_with_detail(expanded))
+    }
+
+    /// Classified error behind the current toast, when present.
+    pub fn last_notice_error(&self) -> Option<&AppError> {
+        self.notice
+            .as_ref()
+            .and_then(|notice| notice.error.as_ref())
+    }
+
+    /// Current persisted configuration snapshot revision.
+    pub fn config_revision(&self) -> i64 {
+        self.config.revision()
+    }
+
+    /// Re-read the committed configuration snapshot. Exposed so UI tests can
+    /// verify that a refreshed target/version invalidates a pending confirmation.
+    pub fn sync_config_from_store(&mut self) -> Result<(), AppError> {
+        self.refresh_committed_config()
+            .map(|_| ())
+            .map_err(|message| AppError::new(ErrorCategory::ConfigError, message))
     }
 
     pub(super) fn menu_context(&self) -> MenuContext<'_> {
@@ -657,14 +813,14 @@ impl TermPierApp {
     pub(super) fn persist_layout(&mut self, host_id: &str) {
         let prefs = self.layout_for(host_id);
         if let Err(e) = self.store.save_layout(host_id, &prefs) {
-            self.set_notice(NoticeKind::Warn, format!("布局保存失败：{e}"));
+            self.set_app_error_notice(app_error_from_store(&e));
         }
     }
 
     pub(super) fn reset_all_layouts(&mut self) {
         self.layouts.clear();
         if let Err(e) = self.store.clear_layouts() {
-            self.set_notice(NoticeKind::Warn, format!("布局重置保存失败：{e}"));
+            self.set_app_error_notice(app_error_from_store(&e));
             return;
         }
         self.focus_hosts.clear();
@@ -689,13 +845,13 @@ impl TermPierApp {
                 NoticeKind::Success,
                 "已恢复此主机的默认布局：左侧 256、右侧 280，两侧展开。",
             ),
-            Err(e) => self.set_notice(NoticeKind::Warn, format!("布局重置保存失败：{e}")),
+            Err(e) => self.set_app_error_notice(app_error_from_store(&e)),
         }
     }
 
     pub(super) fn save_settings(&mut self) {
         if let Err(e) = self.store.save_settings(&self.settings) {
-            self.set_notice(NoticeKind::Warn, format!("设置保存失败：{e}"));
+            self.set_app_error_notice(app_error_from_store(&e));
         }
     }
 
@@ -1284,6 +1440,7 @@ impl TermPierApp {
         }
         // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
         if self.dialog.is_some() {
+            self.revoke_pending_confirmation();
             self.dialog = None;
             self.focus_dialog_first = false;
             return;
@@ -1566,6 +1723,7 @@ impl TermPierApp {
     // -------------------------------------------------------------- dialog ops
 
     pub(super) fn open_settings(&mut self) {
+        self.revoke_pending_confirmation();
         self.dialog = None;
         self.close_menu();
         self.host_switcher_open = false;
@@ -1573,6 +1731,7 @@ impl TermPierApp {
         // 首次打开（或 selftest 直接置位后的补建）必须从有效设置建立全新
         // 草稿；如果窗口已经打开，保留用户正在编辑的同一份草稿。
         if !self.settings_open || self.settings_draft.is_none() {
+            self.settings_error = None;
             self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
         }
         self.settings_open = true;
@@ -1821,6 +1980,7 @@ impl TermPierApp {
     /// Called when a modal dialog is opened so background shortcuts are skipped
     /// and a text field can claim focus.
     fn start_dialog(&mut self, dialog: Dialog) {
+        self.revoke_pending_confirmation();
         self.dialog = Some(dialog);
         self.focus_dialog_first = true;
         self.close_menu();
@@ -1831,6 +1991,7 @@ impl TermPierApp {
     }
 
     pub(super) fn close_dialog(&mut self) {
+        self.revoke_pending_confirmation();
         self.dialog = None;
         self.focus_dialog_first = false;
         if let Some(host) = self.active_workspace_host().map(str::to_string) {

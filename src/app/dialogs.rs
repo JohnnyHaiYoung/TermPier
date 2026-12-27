@@ -4,6 +4,8 @@ use super::widgets::*;
 use super::{DeleteConfirmOutcome, NoticeKind, TermPierApp};
 use crate::config::{is_valid_host_address, ConfigTarget, GroupDeleteScope};
 use crate::demo;
+use crate::m1::errors::{ConfirmBinding, ConfirmToken, ConfirmationError};
+use crate::m1::ids::ConnectionGeneration;
 use crate::model::*;
 use crate::theme::*;
 use egui::{
@@ -99,6 +101,8 @@ pub(super) struct ConfirmDialog {
     confirm_label: String,
     action: ConfirmAction,
     error: Option<String>,
+    /// One-shot dangerous-confirmation token bound to target/generation/version.
+    confirmation: ConfirmToken,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +121,40 @@ pub(super) struct PreviewDialog {
 }
 
 impl TermPierApp {
+    /// Cancel the pending confirmation token when a dialog is dismissed.
+    pub(super) fn revoke_pending_confirmation(&mut self) {
+        if let Some(Dialog::Confirm(dialog)) = self.dialog.as_ref() {
+            self.confirm_gate.cancel(&dialog.confirmation);
+        }
+    }
+
+    /// Binding of the currently open dangerous confirmation, if any.
+    pub fn pending_confirmation_binding(&self) -> Option<ConfirmBinding> {
+        match self.dialog.as_ref()? {
+            Dialog::Confirm(dialog) => Some(dialog.confirmation.binding().clone()),
+            _ => None,
+        }
+    }
+
+    /// Number of currently open confirmation tokens (for dismissal tests).
+    pub fn active_confirmation_count(&self) -> usize {
+        self.confirm_gate.active_count()
+    }
+
+    /// Stable binding for deleting one group: target is group kind + id, and
+    /// the version is the committed configuration snapshot revision. Local
+    /// configuration has no connection generation; FIRST is the fixed local
+    /// generation placeholder until a dedicated local-storage generation exists.
+    fn delete_group_confirmation_binding(&self, kind: GroupKind, id: &str) -> ConfirmBinding {
+        let version = u64::try_from(self.config.revision()).unwrap_or(0);
+        ConfirmBinding::new(
+            "config.delete_group",
+            format!("group:{}:{}", kind.as_db_str(), id),
+            ConnectionGeneration::FIRST,
+            version,
+        )
+    }
+
     // ------------------------------------------------------------- open helpers
 
     pub(super) fn open_ssh_host_dialog(
@@ -300,7 +338,7 @@ impl TermPierApp {
     /// later confirm can be checked against the persisted state instead of
     /// relying on display counts.
     fn delete_group_confirm_dialog(
-        &self,
+        &mut self,
         kind: GroupKind,
         id: &str,
         error: Option<String>,
@@ -331,6 +369,13 @@ impl TermPierApp {
             ));
         }
         lines.push("不会删除任何连接配置、后台工作区或终端页签；折叠只影响列表，移组不改变环境标记和连接身份。".to_string());
+        let binding = self.delete_group_confirmation_binding(kind, &scope.group.id);
+        let confirmation = self.confirm_gate.open(
+            binding.action,
+            binding.target,
+            binding.generation,
+            binding.version,
+        );
         Some(ConfirmDialog {
             title: "删除分组".to_string(),
             lines,
@@ -341,6 +386,7 @@ impl TermPierApp {
                 scope,
             },
             error,
+            confirmation,
         })
     }
 
@@ -1051,50 +1097,107 @@ impl TermPierApp {
         footer_line(ui, p, width);
         let (cancel, confirm) = dialog_footer(ui, p, &d.confirm_label, true);
         if cancel {
+            // The dialog is temporarily taken out of self during rendering, so
+            // close_dialog() cannot find the token afterwards. Revoke it here
+            // before closing: cancel/Esc never leaves a reusable confirmation.
+            self.confirm_gate.cancel(&d.confirmation);
             *close = true;
         }
         if confirm {
             let action = d.action.clone();
             match action {
                 ConfirmAction::DeleteGroup { kind, id, scope } => {
-                    match self.delete_group_confirmed(&scope) {
-                        DeleteConfirmOutcome::Deleted(report) => {
-                            self.collapsed_groups.remove(&report.group_id);
-                            let dest = report
-                                .new_parent_id
-                                .as_deref()
-                                .map(|pid| format!("「{}」", self.config.group_path(pid)))
-                                .unwrap_or_else(|| "顶层（未分组）".to_string());
-                            let members = if kind == GroupKind::Ssh {
-                                format!("{} 个 SSH 主机配置", report.moved_ssh_hosts)
-                            } else {
-                                format!("{} 个数据库连接配置", report.moved_db_configs)
-                            };
+                    // M1-08: validate the one-shot binding before any write.
+                    // Validation does not consume on success so a definite,
+                    // non-applied store failure can be retried in the same
+                    // dialog; the token is cancelled after success/stale and
+                    // any target/version change revokes it permanently. The
+                    // existing GroupDeleteScope and transactional checks still
+                    // run inside delete_group_confirmed unchanged.
+                    let current_binding = self.delete_group_confirmation_binding(kind, &id);
+                    let confirmation_check = self
+                        .confirm_gate
+                        .validate(&d.confirmation, &current_binding);
+                    if let Err(error) = confirmation_check {
+                        self.confirm_gate.cancel(&d.confirmation);
+                        if matches!(error, ConfirmationError::UnknownToken) {
+                            d.error = Some(
+                                "确认令牌无效，请取消后重新打开删除确认；本次未执行删除。"
+                                    .to_string(),
+                            );
+                        } else if let Some(refreshed) = self.refresh_stale_delete_confirm(kind, &id)
+                        {
+                            *d = refreshed;
+                        } else {
                             self.set_notice(
-                                NoticeKind::Success,
-                                format!(
-                                    "已删除分组「{}」；{} 个子组、{} 已移至 {dest}；未删除任何连接或工作区，也未重新连接。",
-                                    report.group_name, report.moved_subgroups, members
-                                ),
+                                NoticeKind::Warn,
+                                "要删除的分组已被另一个实例删除，旧确认已失效，未执行任何删除。",
                             );
                             *close = true;
                         }
-                        DeleteConfirmOutcome::Stale => {
-                            // The old action is discarded: either rebuild the
-                            // dialog from the fresh persisted scope (new action
-                            // and new displayed target/members) or close it if
-                            // the group no longer exists.
-                            if let Some(refreshed) = self.refresh_stale_delete_confirm(kind, &id) {
-                                *d = refreshed;
-                            } else {
+                    } else {
+                        match self.delete_group_confirmed(&scope) {
+                            DeleteConfirmOutcome::Deleted(report) => {
+                                self.confirm_gate.cancel(&d.confirmation);
+                                self.collapsed_groups.remove(&report.group_id);
+                                let dest = report
+                                    .new_parent_id
+                                    .as_deref()
+                                    .map(|pid| format!("「{}」", self.config.group_path(pid)))
+                                    .unwrap_or_else(|| "顶层（未分组）".to_string());
+                                let members = if kind == GroupKind::Ssh {
+                                    format!("{} 个 SSH 主机配置", report.moved_ssh_hosts)
+                                } else {
+                                    format!("{} 个数据库连接配置", report.moved_db_configs)
+                                };
                                 self.set_notice(
-                                    NoticeKind::Warn,
-                                    "要删除的分组已被另一个实例删除，旧确认已失效，未执行任何删除。",
+                                    NoticeKind::Success,
+                                    format!(
+                                        "已删除分组「{}」；{} 个子组、{} 已移至 {dest}；未删除任何连接或工作区，也未重新连接。",
+                                        report.group_name, report.moved_subgroups, members
+                                    ),
                                 );
                                 *close = true;
                             }
+                            DeleteConfirmOutcome::Stale => {
+                                // The old action is discarded: either rebuild the
+                                // dialog from the fresh persisted scope (new action
+                                // and new displayed target/members) or close it if
+                                // the group no longer exists.
+                                self.confirm_gate.cancel(&d.confirmation);
+                                if let Some(refreshed) =
+                                    self.refresh_stale_delete_confirm(kind, &id)
+                                {
+                                    *d = refreshed;
+                                } else {
+                                    self.set_notice(
+                                        NoticeKind::Warn,
+                                        "要删除的分组已被另一个实例删除，旧确认已失效，未执行任何删除。",
+                                    );
+                                    *close = true;
+                                }
+                            }
+                            DeleteConfirmOutcome::Rejected(e) => {
+                                d.error = Some(e);
+                                // A definite non-applied failure (for example a
+                                // busy store) may have rebased the committed
+                                // snapshot to the same displayed scope. Reissue
+                                // the token for that fresh revision; the old
+                                // token stays invalid and the user must click
+                                // again explicitly. Scope changes are still
+                                // rejected as Stale above, never reissued here.
+                                let refreshed = self.delete_group_confirmation_binding(kind, &id);
+                                if refreshed != *d.confirmation.binding() {
+                                    self.confirm_gate.cancel(&d.confirmation);
+                                    d.confirmation = self.confirm_gate.open(
+                                        refreshed.action,
+                                        refreshed.target,
+                                        refreshed.generation,
+                                        refreshed.version,
+                                    );
+                                }
+                            }
                         }
-                        DeleteConfirmOutcome::Rejected(e) => d.error = Some(e),
                     }
                 }
             }

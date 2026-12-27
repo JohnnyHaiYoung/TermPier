@@ -2,7 +2,8 @@
 //! hidden files and platform shortcut hints.
 
 use super::widgets::*;
-use super::{NoticeKind, TermPierApp};
+use super::{app_error_from_settings_failure, app_error_from_store, NoticeKind, TermPierApp};
+use crate::m1::errors::AppError;
 use crate::m1::settings::{
     SettingsCallbacks, SettingsDismissReason, SettingsDraft, SettingsSaveOutcome,
     SettingsSavedEvent, SettingsSnapshot,
@@ -24,6 +25,7 @@ struct SettingsSaveAdapter<'a> {
     effective: &'a mut Settings,
     ctx: &'a Context,
     saved_event: &'a mut Option<SettingsSavedEvent>,
+    classified_error: &'a mut Option<AppError>,
 }
 
 impl SettingsCallbacks for SettingsSaveAdapter<'_> {
@@ -32,9 +34,15 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
         _previous: &SettingsSnapshot,
         next: &SettingsSnapshot,
     ) -> Result<(), String> {
-        self.store
-            .save_settings(&next.to_settings())
-            .map_err(|error| format!("写入设置失败：{error}"))
+        match self.store.save_settings(&next.to_settings()) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Keep the real StoreError classification while the pipeline's
+                // callback boundary still carries a user-facing string.
+                *self.classified_error = Some(app_error_from_store(&error));
+                Err(format!("写入设置失败：{error}"))
+            }
+        }
     }
 
     fn rollback_persistence(
@@ -106,6 +114,7 @@ impl TermPierApp {
 
     /// 丢弃当前设置草稿并关闭窗口。有效配置、持久化状态和运行时均不触碰。
     pub(super) fn dismiss_settings(&mut self, reason: SettingsDismissReason) {
+        self.settings_error = None;
         if let Some(mut draft) = self.settings_draft.take() {
             match reason {
                 SettingsDismissReason::Cancel => draft.cancel(),
@@ -122,29 +131,36 @@ impl TermPierApp {
         let Some(mut draft) = self.settings_draft.take() else {
             return;
         };
+        let mut classified_error: Option<AppError> = None;
         let outcome = {
             let mut adapter = SettingsSaveAdapter {
                 store: &mut self.store,
                 effective: &mut self.settings,
                 ctx,
                 saved_event: &mut self.settings_saved_event,
+                classified_error: &mut classified_error,
             };
             draft.save(&mut adapter)
         };
         match outcome {
             SettingsSaveOutcome::Saved(_) => {
+                self.settings_error = None;
                 self.leave_settings_modal();
                 self.set_notice(NoticeKind::Success, "设置已保存并应用。");
             }
             SettingsSaveOutcome::NoChanges => {
+                self.settings_error = None;
                 self.leave_settings_modal();
                 self.set_notice(NoticeKind::Info, "没有需要保存的更改。");
             }
-            SettingsSaveOutcome::Failed(_) => {
+            SettingsSaveOutcome::Failed(failure) => {
                 // Keep the complete draft, located issues and failure visible.
                 // No success notice and no saved event are produced in this arm.
                 // Also clear any older success toast so it cannot be mistaken
                 // for a result of this failed attempt.
+                self.settings_error = Some(
+                    classified_error.unwrap_or_else(|| app_error_from_settings_failure(&failure)),
+                );
                 self.notice = None;
                 self.settings_draft = Some(draft);
             }
@@ -182,7 +198,10 @@ impl TermPierApp {
         let initial_font_size = draft.draft().terminal.font_size;
         let initial_show_hidden = draft.draft().ssh.show_hidden_files;
         let initial_keepalive = draft.draft().connection.keepalive_secs;
-        let error_message = draft.last_failure().map(|failure| failure.message());
+        // Clone the unified error so later mutable self access in this modal is
+        // not blocked by a long-lived borrow. Display still goes through
+        // AppError/ErrorPresentation; the raw string failure text is never shown.
+        let error = self.settings_error.clone();
         let width = 660.0_f32;
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -217,7 +236,7 @@ impl TermPierApp {
         );
         ui.add_space(4.0);
 
-        let error_reserve = if error_message.is_some() { 110.0 } else { 0.0 };
+        let error_reserve = if error.is_some() { 190.0 } else { 0.0 };
         let scroll_h =
             (ui.ctx().screen_rect().height() - 250.0 - error_reserve).clamp(220.0, 590.0);
         ScrollArea::vertical()
@@ -402,7 +421,11 @@ impl TermPierApp {
                 ui.add_space(6.0);
             });
 
-        if let Some(message) = &error_message {
+        if let Some(error) = &error {
+            // Show the shared classification plus the sanitized technical
+            // detail needed to locate the failed field. AppError already passed
+            // the detail through the common redaction layer.
+            let presentation = error.presentation_with_detail(true);
             ui.add_space(4.0);
             Frame::new()
                 .fill(p.warn_soft)
@@ -411,14 +434,32 @@ impl TermPierApp {
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(width - 20.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(message.as_str())
-                                .font(font_ui(11.8))
-                                .color(p.warn),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    ui.label(
+                        RichText::new(format!("{}：{}", presentation.title, presentation.summary))
+                            .font(font_bold(12.2))
+                            .color(p.warn),
                     );
+                    ui.label(
+                        RichText::new(&presentation.next_step)
+                            .font(font_ui(11.8))
+                            .color(p.warn),
+                    );
+                    if let Some(detail) = &presentation.technical_detail {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("技术详情（已脱敏）")
+                                .font(font_ui(10.8))
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail.as_str())
+                                    .font(font_ui(11.5))
+                                    .color(p.warn),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
                 });
         }
 
