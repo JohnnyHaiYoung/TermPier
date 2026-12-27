@@ -192,6 +192,7 @@ pub mod action_ids {
     pub const HOST_EDIT: &str = "host.edit";
     pub const HOST_MOVE: &str = "host.move";
     pub const HOST_OPEN: &str = "host.open";
+    pub const HOST_DELETE: &str = "host.delete";
     pub const TERMINAL_CLOSE_OTHERS: &str = "terminal.close_others";
     pub const TERMINAL_RENAME: &str = "terminal.rename";
     pub const TERMINAL_SIMULATE_RECONNECT: &str = "terminal.simulate_reconnect";

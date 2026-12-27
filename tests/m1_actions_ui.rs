@@ -254,8 +254,8 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
     let ids: Vec<&str> = registry.ids().map(ActionId::as_str).collect();
     assert_eq!(
         ids.len(),
-        40,
-        "7 shortcut/button actions + 33 real menu-only actions"
+        41,
+        "7 shortcut/button actions + 34 real menu-only actions"
     );
     assert_eq!(
         &ids[..7],
@@ -287,7 +287,7 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
                 .supports(ActionTrigger::Shortcut)
         })
         .collect();
-    assert_eq!(menu_only.len(), 33);
+    assert_eq!(menu_only.len(), 34);
     for action in menu_only {
         let definition = registry.get(action).unwrap();
         assert!(definition.supports(ActionTrigger::Menu));
@@ -1577,7 +1577,7 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
 #[test]
 fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unregistered() {
     let registry = default_application_action_registry();
-    assert_eq!(registry.len(), 40);
+    assert_eq!(registry.len(), 41);
     let samples: Vec<(&str, MenuAction)> = vec![
         (
             action_ids::GROUP_NEW,
@@ -1626,6 +1626,12 @@ fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unr
         (
             action_ids::HOST_OPEN,
             MenuAction::OpenSshHost {
+                id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::HOST_DELETE,
+            MenuAction::DeleteSshHost {
                 id: "host-1".into(),
             },
         ),
@@ -1826,8 +1832,8 @@ fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unr
     }
     assert_eq!(
         unique.len(),
-        35,
-        "35 real menu actions (33 menu-only + 2 shared with terminal.new/close) map to distinct ids"
+        36,
+        "36 real menu actions (34 menu-only + 2 shared with terminal.new/close) map to distinct ids"
     );
     let draft = registry.shortcut_draft(Platform::WindowsLinux);
     let shortcut_ids: Vec<&str> = draft.action_ids().map(ActionId::as_str).collect();

@@ -1,16 +1,22 @@
 //! M1-T08 focused evidence: in-use host delete protection, trust preservation,
-//! the real group-delete UI path, and honest disclosure that no host-delete UI
-//! entry exists. Also drives the real full-field host dialog and tag editor.
+//! the real host/group delete UI paths (confirmation tokens, cancel/Esc,
+//! in-use rejection, successful delete after workspace close), and the real
+//! full-field host dialog/tag editor.
 
 use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::{ConfigError, ConfigState};
+use termpier::m1::ids::ConnectionGeneration;
 use termpier::model::{AuthMethod, EnvTag, GroupKind, SshHostDraft, TerminalSize};
 use termpier::store::{Profile, Store};
 use termpier::workspace::{Runtime, WorkspaceSeed};
+
+mod b02_support;
+use b02_support::{ServerConfig, TestSshServer};
 
 fn host_draft(name: &str, group_id: Option<String>) -> SshHostDraft {
     SshHostDraft {
@@ -164,8 +170,37 @@ fn deleting_host_config_keeps_known_host_trust_and_tag_definitions_in_store() {
     assert_eq!(trust[0].fingerprint, "SHA256:trust-survives");
 }
 
+#[test]
+fn independent_real_ssh_workspace_ids_also_block_their_host_config_deletion() {
+    let mut config = ConfigState::default();
+    let host = config.add_ssh_host(host_draft("api", None)).unwrap();
+    let independent = format!("{}#independent-1", host.id);
+    let before = config.clone();
+    let error = config
+        .delete_ssh_host(&host.id, &[independent.clone()])
+        .expect_err("an independent real-SSH workspace uses the same host config");
+    assert_eq!(
+        error,
+        ConfigError::HostInUse {
+            host_name: "api".into(),
+            workspaces: vec![independent.clone()],
+        }
+    );
+    assert_eq!(config, before);
+    let scope = config
+        .ssh_host_delete_scope(&host.id, &[independent.clone(), "other-workspace".into()])
+        .unwrap();
+    assert_eq!(scope.using_workspaces, vec![independent]);
+    assert!(scope.is_in_use());
+
+    // Only the exact independent-connection naming belongs to this host; an
+    // unrelated workspace with a similar prefix does not block deletion.
+    let unrelated = format!("{}#other-1", host.id);
+    assert!(config.delete_ssh_host(&host.id, &[unrelated]).is_ok());
+}
+
 // ---------------------------------------------------------------------------
-// Real egui UI harness for the existing delete-group path and the new dialog.
+// Real egui UI harness for host/group delete and the full-field host dialog.
 // ---------------------------------------------------------------------------
 
 struct Ui {
@@ -359,10 +394,82 @@ impl Ui {
         self.left_exact(hint);
         self.text(value);
     }
+
+    fn focused(&self) -> Option<egui::Id> {
+        self.ctx.memory(|memory| memory.focused())
+    }
+
+    /// While a real workspace is active the sidebar host tree is replaced by
+    /// the workspace view. The top-bar host switcher renders the same host
+    /// rows and context menu, so open its dropdown and right-click the row.
+    fn open_workspace_host_menu(&mut self, host_name: &str) {
+        let switch = self
+            .labels
+            .iter()
+            .find(|(text, _)| text.contains(host_name) && text.contains('▾'))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing host switcher button for {host_name}; visible tail: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                )
+            })
+            .1;
+        self.click(switch, Btn::Primary);
+        self.settle();
+        let row = self
+            .labels
+            .iter()
+            .rev()
+            .find(|(text, _)| text == host_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing host row {host_name} in switcher; visible tail: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                )
+            })
+            .1;
+        self.click(row, Btn::Secondary);
+        self.settle();
+        assert!(
+            self.visible("删除主机配置…"),
+            "switcher host menu should expose the real delete entry"
+        );
+    }
+
+    fn pump(&mut self, seconds: u64, mut predicate: impl FnMut(&Ui) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.tick(vec![]);
+            if predicate(self) {
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!(
+                    "UI did not reach expected state in {seconds}s; visible tail: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn pump_server(&mut self, seconds: u64, mut predicate: impl FnMut() -> bool) {
+        let started = Instant::now();
+        loop {
+            self.tick(vec![]);
+            if predicate() {
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!("server did not reach expected state in {seconds}s");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
 }
 
 #[test]
-fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_row_has_no_delete_entry() {
+fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_menu_exposes_delete_entry() {
     let mut ui = Ui::new();
     {
         let mut store = ui.db();
@@ -421,8 +528,8 @@ fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_row_has_no_delete_entr
         "group deletion must not delete independent host-key trust"
     );
 
-    // The host context menu is the only remaining host UI entry. It has no
-    // delete action: no fake host-delete UI is added by this task.
+    // The host context menu exposes the new real delete entry; opening it must
+    // not delete anything until the explicit confirmation is submitted.
     let host_pos = ui.tree_pos("QA-host");
     ui.click(host_pos, Btn::Secondary);
     ui.settle();
@@ -430,11 +537,20 @@ fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_row_has_no_delete_entr
         ui.visible("编辑主机配置…"),
         "host context menu should be open"
     );
+    assert!(ui.visible("删除主机配置…"));
+    ui.left_exact("删除主机配置…");
+    assert!(ui.visible("取消"), "host-delete confirmation should open");
+    assert!(ui.visible("删除主机配置"));
     assert!(
-        !ui.has("删除主机") && !ui.has("删除配置") && !ui.has("删除 SSH 主机"),
-        "M1 has no delete-host UI entry; do not invent one"
+        ui.has("QA-host") && ui.has("不会删除分组、标签定义"),
+        "dialog must identify the host and the retained tag/trust scope"
     );
-    ui.key(Key::Escape, Mods::default());
+    ui.left_exact("取消");
+    assert_eq!(
+        ui.db().load_config().unwrap().ssh_hosts.len(),
+        1,
+        "opening then cancelling the delete confirmation must not write"
+    );
 }
 
 #[test]
@@ -560,4 +676,251 @@ fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
         ui.labels.iter().rev().take(25).collect::<Vec<_>>()
     );
     ui.left_exact("取消");
+}
+
+fn seed_delete_fixture(
+    ui: &mut Ui,
+    name: &str,
+    address: &str,
+    port: u16,
+    group_name: &str,
+) -> (String, String, String) {
+    let mut store = ui.db();
+    let mut config = ConfigState::default();
+    let group = config.add_group(GroupKind::Ssh, group_name, None).unwrap();
+    let tag = config.add_tag("保留标签").unwrap();
+    let host = config
+        .add_ssh_host(SshHostDraft {
+            name: name.into(),
+            address: address.into(),
+            port,
+            username: "dev".into(),
+            env: EnvTag::Test,
+            group_id: Some(group.id.clone()),
+        })
+        .unwrap();
+    config
+        .set_ssh_host_tags(&host.id, &[tag.id.clone()])
+        .unwrap();
+    store.save_config(&config).unwrap();
+    (host.id, group.id, tag.id.into_string())
+}
+
+#[test]
+fn real_host_delete_ui_binds_token_cancel_escape_no_write_and_confirm_deletes_only_host() {
+    let mut ui = Ui::new();
+    let (host_id, group_id, tag_id) = seed_delete_fixture(
+        &mut ui,
+        "QA-delete-host",
+        "192.0.2.90",
+        22,
+        "QA-delete-group",
+    );
+    ui.db()
+        .trust_host_key(
+            "192.0.2.90",
+            22,
+            "ssh-ed25519",
+            "SHA256:ui-host-delete-trust",
+        )
+        .unwrap();
+    ui.restart();
+
+    let before = ui.db().load_config().unwrap();
+    let before_rev = before.revision();
+    let trust_before = ui.db().known_host_keys("192.0.2.90", 22).unwrap();
+    assert_eq!(trust_before.len(), 1);
+    let host_opener = egui::Id::new(("tp_ssh_host_more", "sidebar", host_id.as_str()));
+
+    // Real host row context menu -> new danger entry -> confirmation dialog.
+    let pos = ui.tree_pos("QA-delete-host");
+    ui.click(pos, Btn::Secondary);
+    ui.settle();
+    assert!(ui.visible("删除主机配置…"), "real host delete entry");
+    ui.left_exact("删除主机配置…");
+    assert!(ui.visible("取消"), "host-delete confirmation should open");
+    assert!(ui.visible("删除主机配置"));
+    assert!(
+        ui.has("当前没有打开的工作区在使用此配置"),
+        "dialog should state the current usage state"
+    );
+    assert!(
+        ui.has("不会删除分组、标签定义"),
+        "retained scope is explicit"
+    );
+
+    let binding = ui
+        .app
+        .pending_confirmation_binding()
+        .expect("host delete confirmation binding");
+    assert_eq!(binding.action, "config.delete_ssh_host");
+    assert_eq!(binding.target, format!("host:{host_id}"));
+    assert_eq!(binding.generation, ConnectionGeneration::FIRST);
+    assert_eq!(binding.version, before_rev as u64);
+    assert_eq!(ui.app.active_confirmation_count(), 1);
+    // The dangerous button is not the default focus: opening the confirmation
+    // leaves no dialog button focused. (The host-row opener focus is restored
+    // only when the confirmation is cancelled/closed.)
+    assert_eq!(
+        ui.focused(),
+        None,
+        "opening the danger confirmation must not focus its delete button"
+    );
+
+    // Cancel writes nothing, revokes only this token and restores focus.
+    ui.left_exact("取消");
+    assert_eq!(ui.db().load_config().unwrap(), before);
+    assert_eq!(ui.app.active_confirmation_count(), 0);
+    assert_eq!(ui.app.pending_confirmation_binding(), None);
+    assert_eq!(ui.app.dialog_focus_return(), None);
+    assert_eq!(
+        ui.focused(),
+        Some(host_opener),
+        "cancel returns focus to the host row opener"
+    );
+
+    // Esc takes the same no-write path and restores focus.
+    ui.click(ui.tree_pos("QA-delete-host"), Btn::Secondary);
+    ui.settle();
+    ui.left_exact("删除主机配置…");
+    assert_eq!(
+        ui.focused(),
+        None,
+        "reopening the confirmation again does not focus the danger button"
+    );
+    ui.key(Key::Escape, Mods::default());
+    assert_eq!(ui.db().load_config().unwrap(), before);
+    assert_eq!(ui.app.active_confirmation_count(), 0);
+    assert_eq!(ui.focused(), Some(host_opener));
+    assert!(ui.visible("QA-delete-host"), "escape keeps the host row");
+
+    // Explicit confirm deletes exactly this host config; group, tag
+    // definitions and known_hosts trust records remain.
+    ui.click(ui.tree_pos("QA-delete-host"), Btn::Secondary);
+    ui.settle();
+    ui.left_exact("删除主机配置…");
+    ui.left_exact("删除主机配置");
+    ui.settle();
+    assert!(
+        !ui.visible("取消"),
+        "successful host delete closes the confirmation"
+    );
+    assert!(ui.has("已删除 SSH 主机配置"));
+    let after = ui.db().load_config().unwrap();
+    assert!(after.ssh_hosts.is_empty());
+    assert_eq!(after.groups.len(), 1, "groups must survive host deletion");
+    assert_eq!(after.groups[0].id, group_id);
+    assert_eq!(after.tags.len(), 1, "tag definitions must survive");
+    assert_eq!(after.tags[0].id.as_str(), tag_id);
+    assert_eq!(after.tags[0].name, "保留标签");
+    assert_eq!(after.validate_tags(), Ok(()));
+    assert_eq!(after.revision(), before_rev + 1);
+    assert_eq!(
+        ui.db().known_host_keys("192.0.2.90", 22).unwrap(),
+        trust_before,
+        "deleting a host config must not delete host-key trust"
+    );
+    assert_eq!(ui.app.active_confirmation_count(), 0);
+    // No stale selection crash: the remaining UI still renders.
+    ui.settle();
+    assert!(ui.has("新建分组"));
+}
+
+#[test]
+fn real_host_delete_ui_rejects_in_use_workspace_then_succeeds_after_disconnect() {
+    let server = TestSshServer::start(ServerConfig::default());
+    let mut ui = Ui::new();
+    let (host_id, group_id, tag_id) = seed_delete_fixture(
+        &mut ui,
+        "QA-inuse-host",
+        "127.0.0.1",
+        server.port,
+        "QA-inuse-group",
+    );
+    ui.restart();
+
+    // Open a real SSH workspace through the real UI connection dialogs.
+    ui.left_exact("连接…");
+    ui.pump(5, |ui| ui.visible("SSH 登录"));
+    ui.left_exact("输入 SSH 口令");
+    ui.text("test-secret");
+    ui.left_exact("连接");
+    ui.pump(5, |ui| ui.visible("首次连接：确认主机密钥"));
+    ui.left_exact("接受并继续");
+    ui.pump_server(8, || server.snapshot().shell_requests == 1);
+    ui.pump(5, |ui| ui.visible("终端 1"));
+    ui.settle();
+    assert!(
+        !ui.app.background_operation_ledger().is_empty(),
+        "real connection should own a live workspace operation"
+    );
+    let before = ui.db().load_config().unwrap();
+    let before_rev = before.revision();
+    let trust_before = ui.db().known_host_keys("127.0.0.1", server.port).unwrap();
+    assert!(
+        !trust_before.is_empty(),
+        "accepting the host key records independent trust"
+    );
+
+    // Delete attempt while the real workspace is open: dialog offers the
+    // action, confirm calls delete_ssh_host, the model rejects it in use.
+    ui.open_workspace_host_menu("QA-inuse-host");
+    ui.left_exact("删除主机配置…");
+    assert!(ui.visible("取消"));
+    assert!(
+        ui.has("仍在使用此配置的工作区") && ui.has(&host_id),
+        "dialog must list the open workspace id; tail: {:?}",
+        ui.labels.iter().rev().take(25).collect::<Vec<_>>()
+    );
+    assert!(ui.has("确认后会拒绝删除"));
+    ui.left_exact("删除主机配置");
+    ui.settle();
+    assert!(
+        ui.has("仍被工作区使用"),
+        "in-use rejection reason must be shown; tail: {:?}",
+        ui.labels.iter().rev().take(25).collect::<Vec<_>>()
+    );
+    assert!(ui.visible("取消"), "rejected delete keeps the dialog open");
+    assert_eq!(
+        ui.db().load_config().unwrap(),
+        before,
+        "the in-use confirm must not write or remove the host"
+    );
+    ui.left_exact("取消");
+    assert_eq!(ui.db().load_config().unwrap(), before);
+
+    // No UI close-workspace control exists in M1; use the existing public
+    // close lifecycle to disconnect the captured generation, then the same
+    // real UI delete flow succeeds.
+    assert!(
+        ui.app.close_real_workspace_for_generation(&host_id, 1),
+        "closing the real workspace through the owned lifecycle"
+    );
+    ui.settle();
+
+    ui.click(ui.tree_pos("QA-inuse-host"), Btn::Secondary);
+    ui.settle();
+    ui.left_exact("删除主机配置…");
+    assert!(ui.visible("取消"));
+    assert!(
+        ui.has("当前没有打开的工作区在使用此配置"),
+        "after close the dialog reports no open workspace"
+    );
+    ui.left_exact("删除主机配置");
+    ui.settle();
+    assert!(!ui.visible("取消"), "delete closes after workspace close");
+    assert!(ui.has("已删除 SSH 主机配置"));
+    let after = ui.db().load_config().unwrap();
+    assert!(after.ssh_hosts.is_empty());
+    assert_eq!(after.groups.len(), 1);
+    assert_eq!(after.groups[0].id, group_id);
+    assert_eq!(after.tags.len(), 1);
+    assert_eq!(after.tags[0].id.as_str(), tag_id);
+    assert_eq!(after.validate_tags(), Ok(()));
+    assert_eq!(after.revision(), before_rev + 1);
+    assert_eq!(
+        ui.db().known_host_keys("127.0.0.1", server.port).unwrap(),
+        trust_before,
+        "host-key trust must remain after the deletion"
+    );
 }

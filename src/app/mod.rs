@@ -29,6 +29,7 @@ use self::real_ssh::RealSshUi;
 use crate::cli::{self, CliAction, CliOptions, RunConfig};
 use crate::config::{
     config_changes, ConfigError, ConfigState, ConfigTarget, GroupDeleteReport, GroupDeleteScope,
+    HostDeleteReport, HostDeleteScope,
 };
 use crate::demo;
 use crate::layout::{self, Side};
@@ -173,6 +174,7 @@ pub fn classify_config_error(error: &ConfigError) -> ErrorCategory {
         ConfigError::GroupNotFound
         | ConfigError::HostNotFound
         | ConfigError::DbConfigNotFound
+        | ConfigError::HostInUse { .. }
         | ConfigError::GroupDeleteNameConflict { .. } => ErrorCategory::TargetConflict,
         _ => ErrorCategory::ConfigError,
     }
@@ -392,6 +394,7 @@ fn initial_window_size() -> (f32, f32) {
 /// Result of confirming a delete-group dialog against its captured scope.
 pub(super) enum DeleteConfirmOutcome {
     Deleted(GroupDeleteReport),
+    DeletedHost(HostDeleteReport),
     /// The persisted target, destination or affected IDs differ from what the
     /// user saw. Nothing was deleted; the dialog must be rebuilt.
     Stale,
@@ -540,7 +543,7 @@ fn app_action_specs() -> [AppActionSpec; 7] {
 /// Every real menu-only action (already implemented by the existing menu
 /// handlers) registered with the application registry. They are Menu-trigger
 /// only, carry no default shortcuts and never claim shortcut/button entries.
-fn menu_action_specs() -> [AppActionSpec; 33] {
+fn menu_action_specs() -> [AppActionSpec; 34] {
     fn spec(id: &'static str, label: &'static str, description: &'static str) -> AppActionSpec {
         AppActionSpec {
             id,
@@ -583,6 +586,11 @@ fn menu_action_specs() -> [AppActionSpec; 33] {
             action_ids::HOST_OPEN,
             "打开主机",
             "打开选中的 SSH 主机工作区",
+        ),
+        spec(
+            action_ids::HOST_DELETE,
+            "删除主机配置",
+            "删除选中的 SSH 主机配置（使用中的工作区会阻止删除）",
         ),
         spec(
             action_ids::TERMINAL_CLOSE_OTHERS,
@@ -2018,6 +2026,13 @@ impl TermPierApp {
                 self.switcher_rect = None;
                 self.open_ssh_host(&id);
             }
+            MenuAction::DeleteSshHost { id } => {
+                // Keep the host row manage button as the pre-dialog focus owner
+                // while the menu item still exists; cancel/Esc returns to it.
+                let opener = Self::delete_host_opener_id(&id);
+                ctx.memory_mut(|memory| memory.request_focus(opener));
+                self.open_delete_ssh_host_confirm(id);
+            }
             MenuAction::CloseOtherTerminals { host_id, keep_id } => {
                 if let Some(count) = self.runtime.close_other_terminals(&host_id, &keep_id) {
                     self.pending_focus_terminal = true;
@@ -2349,6 +2364,118 @@ impl TermPierApp {
         let msg = "目标配置已在另一个实例中被修改或删除，本次未保存，也未覆盖对方更改。界面已刷新为最新配置；你的草稿仍保留在表单中，请先取消并重新打开查看最新内容后再编辑。".to_string();
         self.set_notice(NoticeKind::Warn, msg.clone());
         msg
+    }
+
+    /// All currently open workspace ids from the demo/state runtime and the
+    /// active real-SSH workspaces. This is the authoritative "in use" input
+    /// for host-config deletion; it never guesses from active tabs or names.
+    pub(super) fn open_workspace_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.runtime.workspace_ids().to_vec();
+        ids.extend(self.real_ssh.workspaces.keys().cloned());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Executes a delete-host confirmation only while the persisted host
+    /// snapshot and its set of using workspaces still equal the captured
+    /// scope. In-use workspaces are rejected by `ConfigState::delete_ssh_host`
+    /// with the workspace list and never written; stale scopes rebuild the
+    /// dialog instead of guessing. Group/tag definitions and known_hosts trust
+    /// records are not part of ConfigState and remain untouched.
+    pub(super) fn delete_ssh_host_confirmed(
+        &mut self,
+        expected: &HostDeleteScope,
+    ) -> DeleteConfirmOutcome {
+        const MAX_ATTEMPTS: usize = 6;
+        let id = expected.host.id.clone();
+        if self.config_requires_refresh {
+            if let Err(e) = self.refresh_committed_config() {
+                return DeleteConfirmOutcome::Rejected(format!(
+                    "配置状态尚未与存储同步，已暂停保存：{e}。请解除占用后重试，刷新成功后才能继续保存。"
+                ));
+            }
+        }
+        let mut base = self.config.clone();
+        for attempt in 0..MAX_ATTEMPTS {
+            let open_workspace_ids = self.open_workspace_ids();
+            if base
+                .ssh_host_delete_scope(&id, &open_workspace_ids)
+                .as_ref()
+                != Some(expected)
+            {
+                return match self.refresh_committed_config() {
+                    Ok(_) => DeleteConfirmOutcome::Stale,
+                    Err(e) => {
+                        let msg = format!(
+                            "目标配置可能已被另一个实例或工作区状态改变，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                        );
+                        self.set_notice(NoticeKind::Warn, msg.clone());
+                        DeleteConfirmOutcome::Rejected(msg)
+                    }
+                };
+            }
+            let mut next = base.clone();
+            let report = match next.delete_ssh_host(&id, &open_workspace_ids) {
+                Ok(report) => report,
+                Err(err) => {
+                    if attempt > 0 {
+                        self.config = base;
+                        self.config_requires_refresh = false;
+                    }
+                    return DeleteConfirmOutcome::Rejected(err.to_string());
+                }
+            };
+            match self.store.save_config(&next) {
+                Ok(saved) => {
+                    self.config = saved;
+                    self.config_requires_refresh = false;
+                    if self.selected_ssh_host.as_deref() == Some(id.as_str()) {
+                        self.selected_ssh_host =
+                            self.config.ssh_hosts.first().map(|host| host.id.clone());
+                    }
+                    self.layouts.remove(&id);
+                    self.focus_hosts.remove(&id);
+                    return DeleteConfirmOutcome::DeletedHost(report);
+                }
+                Err(StoreError::Conflict { .. }) => {
+                    let fresh = match self.refresh_committed_config() {
+                        Ok(fresh) => fresh,
+                        Err(e) => {
+                            let msg = format!(
+                                "配置已被另一个实例修改，但{e}。为防止覆盖，已暂停配置保存；请解除占用后重试，刷新成功后才能继续保存。"
+                            );
+                            self.set_notice(NoticeKind::Warn, msg.clone());
+                            return DeleteConfirmOutcome::Rejected(msg);
+                        }
+                    };
+                    let open_after_refresh = self.open_workspace_ids();
+                    if fresh
+                        .ssh_host_delete_scope(&id, &open_after_refresh)
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        return DeleteConfirmOutcome::Stale;
+                    }
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        self.set_notice(
+                            NoticeKind::Warn,
+                            "删除确认重试次数已达上限，本次未删除；界面已刷新为最新配置，请重新核对后确认。"
+                                .to_string(),
+                        );
+                        return DeleteConfirmOutcome::Stale;
+                    }
+                    base = fresh;
+                }
+                Err(err) => return DeleteConfirmOutcome::Rejected(err.to_string()),
+            }
+        }
+        if let Err(e) = self.refresh_committed_config() {
+            return DeleteConfirmOutcome::Rejected(format!(
+                "删除确认重试仍未成功，且{e}。已暂停配置保存，请重试刷新。"
+            ));
+        }
+        DeleteConfirmOutcome::Stale
     }
 
     /// Executes a delete-group confirmation only while the persisted group,

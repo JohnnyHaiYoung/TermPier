@@ -145,6 +145,9 @@ pub enum MenuAction {
     MoveSshHost {
         id: String,
     },
+    DeleteSshHost {
+        id: String,
+    },
     MoveDbConfig {
         id: String,
     },
@@ -281,6 +284,7 @@ impl MenuAction {
             MenuAction::EditSshHost { .. } => action_ids::HOST_EDIT,
             MenuAction::MoveSshHost { .. } => action_ids::HOST_MOVE,
             MenuAction::OpenSshHost { .. } => action_ids::HOST_OPEN,
+            MenuAction::DeleteSshHost { .. } => action_ids::HOST_DELETE,
             MenuAction::CopyTerminal { .. } => action_ids::TERMINAL_NEW,
             MenuAction::CloseTerminal { .. } => action_ids::TERMINAL_CLOSE,
             MenuAction::CloseOtherTerminals { .. } => action_ids::TERMINAL_CLOSE_OTHERS,
@@ -574,6 +578,12 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 MenuEntry::item("编辑主机配置…", MenuAction::EditSshHost { id: id.clone() }),
                 MenuEntry::item("移至分组…", MenuAction::MoveSshHost { id: id.clone() }),
             ]);
+            if !is_demo_host {
+                sections.push(vec![MenuEntry::danger(
+                    "删除主机配置…",
+                    MenuAction::DeleteSshHost { id: id.clone() },
+                )]);
+            }
         }
         MenuTarget::DbConfigRow { id } => {
             sections.push(vec![

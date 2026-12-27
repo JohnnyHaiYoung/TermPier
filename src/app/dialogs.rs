@@ -2,7 +2,7 @@
 
 use super::widgets::*;
 use super::{DeleteConfirmOutcome, NoticeKind, TermPierApp};
-use crate::config::{is_valid_host_address, ConfigTarget, GroupDeleteScope};
+use crate::config::{is_valid_host_address, ConfigTarget, GroupDeleteScope, HostDeleteScope};
 use crate::demo;
 use crate::m1::errors::{
     ConfirmBinding, ConfirmToken, ConfirmationError, ErrorCategory, OperationState,
@@ -110,6 +110,11 @@ pub(super) enum ConfirmAction {
         /// Everything the user was shown when this confirmation was created.
         scope: GroupDeleteScope,
     },
+    DeleteSshHost {
+        id: String,
+        /// The host snapshot and open-workspace usage list shown to the user.
+        scope: HostDeleteScope,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +209,25 @@ impl TermPierApp {
         ConfirmBinding::new(
             "config.delete_group",
             format!("group:{}:{}", kind.as_db_str(), id),
+            ConnectionGeneration::FIRST,
+            version,
+        )
+    }
+
+    /// Stable egui id of the per-host manage button that opens the host menu.
+    pub(super) fn delete_host_opener_id(host_id: &str) -> Id {
+        Id::new(("tp_ssh_host_more", "sidebar", host_id))
+    }
+
+    /// Binds a host-delete confirmation to the exact host id, committed config
+    /// revision and local generation placeholder. Local configuration has no
+    /// connection generation (the in-use check handles live workspaces), so
+    /// FIRST is the fixed local generation, exactly like group deletion.
+    fn delete_host_confirmation_binding(&self, id: &str) -> ConfirmBinding {
+        let version = u64::try_from(self.config.revision()).unwrap_or(0);
+        ConfirmBinding::new(
+            "config.delete_ssh_host",
+            format!("host:{id}"),
             ConnectionGeneration::FIRST,
             version,
         )
@@ -493,6 +517,82 @@ impl TermPierApp {
         self.set_notice(
             NoticeKind::Warn,
             "删除确认已过期：配置已被另一个实例修改。已刷新为最新内容，请重新确认。",
+        );
+        Some(refreshed)
+    }
+
+    pub(super) fn open_delete_ssh_host_confirm(&mut self, id: String) {
+        if let Some(dialog) = self.delete_ssh_host_confirm_dialog(&id, None) {
+            self.dialog_focus_return = Some(Self::delete_host_opener_id(&id));
+            self.start_dialog(Dialog::Confirm(dialog));
+        }
+    }
+
+    /// Builds a host-delete confirmation from one consistent snapshot: the
+    /// exact host row, committed config revision and the current list of open
+    /// workspaces using this host (demo runtime plus real SSH workspaces).
+    fn delete_ssh_host_confirm_dialog(
+        &mut self,
+        id: &str,
+        error: Option<String>,
+    ) -> Option<ConfirmDialog> {
+        let open_workspace_ids = self.open_workspace_ids();
+        let scope = self.config.ssh_host_delete_scope(id, &open_workspace_ids)?;
+        let host = &scope.host;
+        let mut lines = vec![
+            format!("目标：SSH 主机「{}」", host.name),
+            format!(
+                "连接：{}@{}:{}",
+                host.username,
+                crate::config::display_host_address(&host.address),
+                host.port
+            ),
+        ];
+        if scope.using_workspaces.is_empty() {
+            lines.push("当前没有打开的工作区在使用此配置，可以删除。".to_string());
+        } else {
+            lines.push(format!(
+                "仍在使用此配置的工作区：{}",
+                scope.using_workspaces.join("、")
+            ));
+            lines.push("确认后会拒绝删除；请先关闭或断开这些工作区。".to_string());
+        }
+        lines.push(
+            "删除只移除这一条主机配置；不会删除分组、标签定义、布局或 known_hosts 主机信任记录。"
+                .to_string(),
+        );
+        let binding = self.delete_host_confirmation_binding(&scope.host.id);
+        let confirmation = self.confirm_gate.open(
+            binding.action,
+            binding.target,
+            binding.generation,
+            binding.version,
+        );
+        Some(ConfirmDialog {
+            title: "删除主机配置".to_string(),
+            lines,
+            confirm_label: "删除主机配置".to_string(),
+            action: ConfirmAction::DeleteSshHost {
+                id: scope.host.id.clone(),
+                scope,
+            },
+            error,
+            confirmation,
+            operation_id: None,
+        })
+    }
+
+    /// Rebuilds a stale host-delete confirmation from fresh state, invalidating
+    /// the old action/token. Returns None when the host has disappeared.
+    fn refresh_stale_delete_host_confirm(
+        &mut self,
+        id: &str,
+        error: String,
+    ) -> Option<ConfirmDialog> {
+        let refreshed = self.delete_ssh_host_confirm_dialog(id, Some(error))?;
+        self.set_notice(
+            NoticeKind::Warn,
+            "删除确认已过期：主机配置、版本或使用中的工作区已变化。已刷新为最新内容，请重新确认。",
         );
         Some(refreshed)
     }
@@ -1459,6 +1559,143 @@ impl TermPierApp {
                                                 refreshed.version,
                                             );
                                         }
+                                    }
+                                    DeleteConfirmOutcome::DeletedHost(_) => {
+                                        // Unreachable: a group delete never returns
+                                        // the host-delete report.
+                                        let _ = self.submission_gate.settle_failure(
+                                            &operation_id,
+                                            ErrorCategory::TargetConflict,
+                                        );
+                                        d.error = Some(
+                                            "删除结果与请求的操作不一致，未更新界面；请重新核对。"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            SubmissionDecision::AlreadyInFlight(existing) => {
+                                d.operation_id = Some(existing);
+                                d.error = Some(
+                                    "该删除提交仍在进行中，本次不会重复执行；请等待实际结果。"
+                                        .to_string(),
+                                );
+                            }
+                            SubmissionDecision::AlreadySucceeded(existing) => {
+                                d.operation_id = Some(existing);
+                                d.error = Some(
+                                    "该删除提交已经成功，本次不会重复执行；请取消此确认。"
+                                        .to_string(),
+                                );
+                            }
+                            SubmissionDecision::OutcomeUnknown(existing) => {
+                                d.operation_id = Some(existing);
+                                d.error = Some(
+                                    "该删除上次结果未知，请先核对实际配置；本次不会自动重发。"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                ConfirmAction::DeleteSshHost { id, scope } => {
+                    // Same one-shot token + SubmissionGate discipline as group
+                    // deletion: validate the host id/revision/generation before
+                    // any write, then start at most one submission. The model
+                    // re-checks the captured host scope and open-workspace
+                    // usage, so an in-use host is rejected without writing.
+                    let current_binding = self.delete_host_confirmation_binding(&id);
+                    let confirmation_check = self
+                        .confirm_gate
+                        .validate(&d.confirmation, &current_binding);
+                    if let Err(error) = confirmation_check {
+                        self.confirm_gate.cancel(&d.confirmation);
+                        if matches!(error, ConfirmationError::UnknownToken) {
+                            d.error = Some(
+                                "确认令牌无效，请取消后重新打开删除确认；本次未执行删除。"
+                                    .to_string(),
+                            );
+                        } else if let Some(refreshed) = self.refresh_stale_delete_host_confirm(
+                            &id,
+                            "主机配置或版本已变化；已刷新为最新内容，本次没有删除。请核对后重新确认。"
+                                .to_string(),
+                        ) {
+                            *d = refreshed;
+                        } else {
+                            self.set_notice(
+                                NoticeKind::Warn,
+                                "要删除的主机配置已被另一个实例删除，旧确认已失效，未执行任何删除。",
+                            );
+                            *close = true;
+                        }
+                    } else {
+                        match self.submission_gate.begin(&current_binding) {
+                            SubmissionDecision::Started(operation_id) => {
+                                d.operation_id = Some(operation_id.clone());
+                                match self.delete_ssh_host_confirmed(&scope) {
+                                    DeleteConfirmOutcome::DeletedHost(report) => {
+                                        let _ = self.submission_gate.settle_success(&operation_id);
+                                        self.confirm_gate.cancel(&d.confirmation);
+                                        self.dialog_focus_return = None;
+                                        self.set_notice(
+                                            NoticeKind::Success,
+                                            format!(
+                                                "已删除 SSH 主机配置「{}」；未删除分组、标签定义或主机信任记录。",
+                                                report.host_name
+                                            ),
+                                        );
+                                        *close = true;
+                                    }
+                                    DeleteConfirmOutcome::Stale => {
+                                        let _ = self.submission_gate.settle_failure(
+                                            &operation_id,
+                                            ErrorCategory::TargetConflict,
+                                        );
+                                        self.confirm_gate.cancel(&d.confirmation);
+                                        if let Some(refreshed) = self
+                                            .refresh_stale_delete_host_confirm(
+                                                &id,
+                                                "主机配置、版本或使用中的工作区已变化；已刷新为最新内容，本次没有删除。请核对后重新确认。"
+                                                    .to_string(),
+                                            )
+                                        {
+                                            *d = refreshed;
+                                        } else {
+                                            self.set_notice(
+                                                NoticeKind::Warn,
+                                                "要删除的主机配置已被另一个实例删除，旧确认已失效，未执行任何删除。",
+                                            );
+                                            *close = true;
+                                        }
+                                    }
+                                    DeleteConfirmOutcome::Rejected(e) => {
+                                        let _ = self.submission_gate.settle_failure(
+                                            &operation_id,
+                                            ErrorCategory::ConfigError,
+                                        );
+                                        d.error = Some(e);
+                                        let refreshed = self.delete_host_confirmation_binding(&id);
+                                        if refreshed != *d.confirmation.binding() {
+                                            self.confirm_gate.cancel(&d.confirmation);
+                                            d.confirmation = self.confirm_gate.open(
+                                                refreshed.action,
+                                                refreshed.target,
+                                                refreshed.generation,
+                                                refreshed.version,
+                                            );
+                                        }
+                                    }
+                                    DeleteConfirmOutcome::Deleted(_) => {
+                                        // Unreachable: a host delete never returns
+                                        // the group-delete report.
+                                        let _ = self.submission_gate.settle_failure(
+                                            &operation_id,
+                                            ErrorCategory::TargetConflict,
+                                        );
+                                        d.error = Some(
+                                            "删除结果与请求的操作不一致，未更新界面；请重新核对。"
+                                                .to_string(),
+                                        );
                                     }
                                 }
                             }

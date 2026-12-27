@@ -915,7 +915,10 @@ impl ConfigState {
 
     /// What a delete-host confirmation would show, including every open
     /// workspace that still uses this host config. `open_workspace_ids` is the
-    /// list returned by the workspace runtime (M1 workspace IDs equal host IDs).
+    /// list returned by the workspace runtime plus real SSH workspace ids:
+    /// M1 direct workspace ids equal host ids, and independent real-SSH
+    /// connections use the `{host_id}#independent-N` naming produced by the
+    /// application, which still belongs to this host config.
     pub fn ssh_host_delete_scope(
         &self,
         id: &str,
@@ -924,7 +927,13 @@ impl ConfigState {
         let host = self.host(id)?.clone();
         let mut using_workspaces: Vec<String> = open_workspace_ids
             .iter()
-            .filter(|workspace| workspace.as_str() == id)
+            .filter(|workspace| {
+                let workspace = workspace.as_str();
+                workspace == id
+                    || workspace
+                        .strip_prefix(id)
+                        .is_some_and(|suffix| suffix.starts_with("#independent-"))
+            })
             .cloned()
             .collect();
         using_workspaces.sort();
