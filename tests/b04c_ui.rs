@@ -269,8 +269,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
 
     // Blank menu -> new directory dialog with host + parent path.
     u.left("更多");
-    u.pump(3, |ui| ui.visible("新建目录…（04b 接入）"));
-    u.left("新建目录…（04b 接入）");
+    u.pump(3, |ui| ui.visible("新建目录…"));
+    u.left("新建目录…");
     u.pump(3, |ui| {
         ui.visible("新建目录") && ui.has("主机：") && ui.has("远端父目录：/home/dev")
     });
@@ -282,8 +282,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
 
     // New file in the new directory; enter it and operate on the row.
     u.left("更多");
-    u.pump(3, |ui| ui.visible("新建文件…（04b 接入）"));
-    u.left("新建文件…（04b 接入）");
+    u.pump(3, |ui| ui.visible("新建文件…"));
+    u.left("新建文件…");
     u.pump(3, |ui| {
         ui.visible("新建文件") && ui.has("远端父目录：/home/dev")
     });
@@ -301,8 +301,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
     u.left("新 文件.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("重命名 / 移动…（04c 接入）"));
-    u.left("重命名 / 移动…（04c 接入）");
+    u.pump(3, |ui| ui.visible("重命名 / 移动…"));
+    u.left("重命名 / 移动…");
     u.pump(3, |ui| {
         ui.visible("重命名 / 移动")
             && ui.has("主机：")
@@ -325,8 +325,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
     u.left("改名 文件.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("权限 / 删除…（04c 接入）"));
-    u.left("权限 / 删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("权限 / 删除…"));
+    u.left("权限 / 删除…");
     u.pump(3, |ui| {
         ui.visible("修改权限")
             && ui.has("主机：")
@@ -348,8 +348,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
     u.left("改名 文件.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("删除…（04c 接入）"));
-    u.left("删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("删除…"));
+    u.left("删除…");
     u.pump(3, |ui| {
         ui.visible("删除确认")
             && ui.has("主机：")
@@ -373,8 +373,8 @@ fn b04c_ui_mkdir_create_rename_chmod_delete_flows_list_host_and_path() {
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("中文 目录"));
     let dir_pos = u.find("中文 目录");
     u.click(dir_pos, Btn::Secondary);
-    u.pump(3, |ui| ui.visible("递归删除…（04c 接入）"));
-    u.left("递归删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("递归删除…"));
+    u.left("递归删除…");
     u.pump(3, |ui| {
         ui.visible("删除确认") && ui.has("待删除：/home/dev/中文 目录")
     });
@@ -413,8 +413,8 @@ fn b04c_ui_editor_save_conflict_keeps_draft_and_save_as_overwrite_confirms() {
     u.left("编辑 文本.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("打开 / 预览文件（04c 接入）"));
-    u.left("打开 / 预览文件（04c 接入）");
+    u.pump(3, |ui| ui.visible("打开 / 预览文件"));
+    u.left("打开 / 预览文件");
     u.pump(8, |ui| {
         ui.visible("文本编辑（UTF-8）")
             && ui.has("远端路径：/home/dev/编辑 文本.txt")
@@ -562,8 +562,8 @@ fn b04c_ui_recursive_delete_can_be_cancelled_from_task_panel() {
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("大树"));
     let tree_pos = u.find("大树");
     u.click(tree_pos, Btn::Secondary);
-    u.pump(3, |ui| ui.visible("递归删除…（04c 接入）"));
-    u.left("递归删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("递归删除…"));
+    u.left("递归删除…");
     u.pump(3, |ui| ui.visible("删除确认"));
     u.left("递归删除目录内容（符号链接不跟随；链接本身仅解除链接）");
     u.pump(2, |ui| ui.visible("确认递归删除"));
@@ -632,8 +632,8 @@ fn r04m_ui_slow_save_preserves_later_draft() {
     u.left("编辑 文本.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("打开 / 预览文件（04c 接入）"));
-    u.left("打开 / 预览文件（04c 接入）");
+    u.pump(3, |ui| ui.visible("打开 / 预览文件"));
+    u.left("打开 / 预览文件");
     u.pump(8, |ui| ui.visible("文本编辑（UTF-8）") && ui.has("初版"));
     left_contains(&mut u, "初版");
     u.replace_text("SentVersion");
@@ -692,8 +692,8 @@ fn r04m_ui_slow_save_as_preserves_later_draft_for_new_target() {
     u.left("编辑 文本.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("打开 / 预览文件（04c 接入）"));
-    u.left("打开 / 预览文件（04c 接入）");
+    u.pump(3, |ui| ui.visible("打开 / 预览文件"));
+    u.left("打开 / 预览文件");
     u.pump(8, |ui| ui.visible("文本编辑（UTF-8）") && ui.has("初版"));
     left_contains(&mut u, "初版");
     u.replace_text("SaveAsSent");
@@ -759,8 +759,8 @@ fn r04j_ui_delete_confirmation_is_invalidated_by_disconnect() {
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("大树"));
     let tree_pos = u.find("大树");
     u.click(tree_pos, Btn::Secondary);
-    u.pump(3, |ui| ui.visible("递归删除…（04c 接入）"));
-    u.left("递归删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("递归删除…"));
+    u.left("递归删除…");
     // The dialog title appears only after the worker has prepared the subtree fingerprint.
     u.pump(5, |ui| ui.visible("删除确认"));
     u.left("递归删除目录内容（符号链接不跟随；链接本身仅解除链接）");

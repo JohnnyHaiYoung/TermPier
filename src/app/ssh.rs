@@ -636,13 +636,13 @@ impl TermPierApp {
             |ui| {
                 ui.set_clip_rect(inner);
                 ui.set_width(content_w);
-                let _ = chip(ui, p, "B01 · 桌面与工作区", p.accent_text, p.accent_soft);
+                let _ = chip(ui, p, "SSH · 主机与工作区", p.accent_text, p.accent_soft);
                 ui.add_space(14.0);
                 ui.label(RichText::new("连接你的第一台服务器").font(font_bold(29.0)).color(p.text));
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("TermPier 把终端、文件和系统信息按服务器组织在同一个工作区。正常模式不会预置任何主机、分组或数据库连接，也不会在启动时访问网络。")
+                        RichText::new("TermPier 把终端、文件和系统信息按服务器组织在同一个工作区。正常模式不会预置任何主机或分组，也不会在启动时访问网络。")
                             .font(font_ui(13.8))
                             .color(p.text_muted),
                     )
@@ -659,7 +659,7 @@ impl TermPierApp {
                 });
                 ui.add_space(22.0);
 
-                // Batch note card.
+                // Connection note card.
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(Stroke::new(1.0, p.border))
@@ -670,35 +670,21 @@ impl TermPierApp {
                         ui.horizontal(|ui| {
                             let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             ui.painter().circle_filled(dot.center(), 4.0, p.warn);
-                            ui.label(RichText::new("本批次尚未接入真实 SSH 连接").font(font_bold(13.2)).color(p.text));
+                            ui.label(RichText::new("连接前先确认主机密钥").font(font_bold(13.2)).color(p.text));
                         });
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("保存的主机配置与分组会持久化到本机 SQLite。连接动作会明确提示将在 B02 接入，B01 不接收凭据、不发起网络请求。")
+                                RichText::new("在主机卡片点击「连接…」发起真实 SSH 登录；首次连接会确认主机密钥指纹（SHA256）。口令默认仅本次使用，勾选后才写入系统凭据库。")
                                     .font(font_ui(12.4))
                                     .color(p.text_muted),
                             )
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("想预览三栏工作区？").font(font_ui(12.4)).color(p.text));
-                            egui::Frame::new()
-                                .fill(p.terminal_bg)
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(egui::Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new("cargo run --locked -- --demo").font(font_mono(12.0)).color(p.terminal_text))
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                });
-                        });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("演示模式使用独立配置目录，提供两台虚构主机与本地模拟终端；所有身份、文件、指标和输出均为明确的演示数据，不联网。")
+                                RichText::new("演示模式使用独立配置目录，提供两台虚构主机与模拟终端；所有身份、文件、指标和输出均为演示数据，不联网。")
                                     .font(font_ui(11.8))
                                     .color(p.text_faint),
                             )
@@ -707,12 +693,12 @@ impl TermPierApp {
                     });
                 ui.add_space(20.0);
 
-                // Feature columns (honest about what is live in B01).
+                // Current capabilities.
                 ui.columns(3, |cols| {
                     let items = [
-                        ("远程文件", "B04 接入真实 SFTP；演示模式提供只读样例文件。"),
-                        ("终端", "B02 接入真实 SSH 与 PTY；B01 测试工作区与页签归属。"),
-                        ("系统信息", "B05 接入真实采样；演示模式显示模拟指标。"),
+                        ("远程文件", "SFTP 浏览、只读预览、上传下载与远端文件操作。"),
+                        ("终端", "真实 SSH 终端，同一连接可开多个页签。"),
+                        ("系统信息", "真实采集概览、进程、Docker 与 systemd 服务。"),
                     ];
                     for (i, (title, desc)) in items.iter().enumerate() {
                         let ui = &mut cols[i];
@@ -825,7 +811,7 @@ impl TermPierApp {
                                     RichText::new(if is_demo_host {
                                         "演示配置不含凭据；不会请求口令"
                                     } else {
-                                        "口令仅在内存中用于本次认证，不写入配置、日志或证据；密钥/Agent 在 B03 接入"
+                                        "支持口令、公钥文件、系统 SSH Agent 与键盘交互认证；凭据默认仅本次使用，不写入配置、日志或证据"
                                     })
                                         .font(font_ui(12.8))
                                         .color(p.text),
@@ -844,7 +830,7 @@ impl TermPierApp {
                                         RichText::new(if is_demo_host {
                                             "演示配置不会发起网络连接。"
                                         } else {
-                                            "点击「连接…」会建立到该主机的真实 SSH 连接：先确认主机密钥（SHA256），再使用本窗口输入的口令认证；口令不保存。连接后复制终端复用同一条已认证连接，不会二次登录。"
+                                            "点击「连接…」会建立到该主机的真实 SSH 连接：先确认主机密钥（SHA256），再选择口令、公钥文件、系统 SSH Agent 或键盘交互认证。凭据默认仅本次使用，不写入配置。连接后复制终端复用同一条已认证连接，不会二次登录。"
                                         })
                                             .font(font_ui(12.0))
                                             .color(p.text_muted),

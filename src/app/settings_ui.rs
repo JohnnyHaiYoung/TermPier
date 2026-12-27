@@ -415,7 +415,7 @@ impl TermPierApp {
             });
         });
         ui.label(
-            RichText::new("外观、终端字号、隐藏文件、布局恢复与可编辑快捷键。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。其余设置项由对应功能批次补齐。")
+            RichText::new("外观、终端字号、隐藏文件、布局恢复与可编辑快捷键。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。")
                 .font(font_ui(11.8))
                 .color(p.text_muted),
         );
@@ -614,7 +614,7 @@ impl TermPierApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(150.0);
-                    ui.label(RichText::new("上方预览跟随草稿字号；保存后再应用到终端（真实 PTY 行列同步随 B02 验证）。").font(font_ui(11.2)).color(p.text_faint));
+                    ui.label(RichText::new("上方预览跟随草稿字号；保存后应用到终端。").font(font_ui(11.2)).color(p.text_faint));
                 });
                 ui.add_space(4.0);
 
@@ -667,7 +667,7 @@ impl TermPierApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(150.0);
-                    ui.label(RichText::new("保存后影响演示文件列表与后续 SFTP 面板；不修改任何远端文件。").font(font_ui(11.2)).color(p.text_faint));
+                    ui.label(RichText::new("保存后影响演示文件列表与 SFTP 文件面板；不修改任何远端文件。").font(font_ui(11.2)).color(p.text_faint));
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("SSH 保活间隔").font(font_ui(13.0)).color(p.text)));
@@ -761,7 +761,7 @@ impl TermPierApp {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("快捷键由统一动作注册表执行：菜单、按钮与快捷键共用同一可用性／权限／确认判断；终端查找等未实现动作不在可保存列表中。")
+                        RichText::new("快捷键与菜单、按钮共用同一动作注册表和可用性判断；仅列出已实现的动作。")
                             .font(font_ui(11.0))
                             .color(p.text_faint),
                     )

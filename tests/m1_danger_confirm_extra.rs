@@ -248,8 +248,8 @@ fn open_delete_confirm_for(u: &mut Ui, fs: &Arc<Mutex<WriteSftpFs>>, path: &str,
     u.left(row_label);
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("删除…（04c 接入）"));
-    u.left("删除…（04c 接入）");
+    u.pump(3, |ui| ui.visible("删除…"));
+    u.left("删除…");
     u.pump(5, |ui| {
         ui.visible("删除确认") && ui.has(&format!("待删除：{path}"))
     });

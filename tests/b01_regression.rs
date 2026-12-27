@@ -773,15 +773,15 @@ fn r03_native_copy_chord_keeps_input_and_shift_chord_is_copy_not_interrupt() {
         u.has("qa-keep"),
         "Ctrl+Shift+C must copy, not interrupt or clear the input"
     );
-    assert!(u.has("复制/中断的快捷键路由已生效"));
+    assert!(u.has("当前没有可复制的终端文本"));
     u.step(vec![Event::Paste("qa-pasted".into())], ctrl_shift());
     u.settle();
     assert!(u.has("qa-keep"));
     assert!(
         !u.has("qa-pasted"),
-        "terminal paste must not insert into the B01 input"
+        "terminal paste must not insert into the terminal input"
     );
-    assert!(u.has("多行粘贴预览"));
+    assert!(u.has("演示终端不支持粘贴"));
 }
 
 fn enter_event() -> Event {

@@ -361,13 +361,6 @@ impl MenuEntry {
             danger: false,
         }
     }
-
-    fn disabled_danger(label: &str, reason: &str) -> Self {
-        Self {
-            danger: true,
-            ..Self::disabled(label, reason)
-        }
-    }
 }
 
 pub type MenuSection = Vec<MenuEntry>;
@@ -581,10 +574,6 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 MenuEntry::item("编辑主机配置…", MenuAction::EditSshHost { id: id.clone() }),
                 MenuEntry::item("移至分组…", MenuAction::MoveSshHost { id: id.clone() }),
             ]);
-            sections.push(vec![MenuEntry::disabled(
-                "连接（B02 接入）",
-                "真实 SSH 认证与连接将在 B02 批次接入；本批次不会发起网络连接",
-            )]);
         }
         MenuTarget::DbConfigRow { id } => {
             sections.push(vec![
@@ -639,15 +628,6 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     ),
                 ]);
             }
-            sections.push(vec![
-                MenuEntry::disabled("下载…（B04 接入）", "真实 SFTP 文件传输将在 B04 批次接入"),
-                MenuEntry::disabled("重命名…（B04 接入）", "B01 不修改任何文件或目录"),
-                MenuEntry::disabled("权限…（B04 接入）", "B01 不修改任何文件权限"),
-            ]);
-            sections.push(vec![MenuEntry::disabled_danger(
-                "删除…（B04 接入）",
-                "演示数据只读；文件删除将在 B04 接入",
-            )]);
         }
         MenuTarget::FileBlank { host_id, dir } => {
             sections.push(vec![
@@ -673,18 +653,6 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     MenuAction::ToggleHiddenFiles,
                 ),
             ]);
-            sections.push(vec![
-                MenuEntry::disabled(
-                    "新建文件…（B04 接入）",
-                    "真实 SFTP 文件管理将在 B04 批次接入",
-                ),
-                MenuEntry::disabled(
-                    "新建目录…（B04 接入）",
-                    "真实 SFTP 文件管理将在 B04 批次接入",
-                ),
-                MenuEntry::disabled("上传文件…（B04 接入）", "真实 SFTP 传输将在 B04 批次接入"),
-                MenuEntry::disabled("粘贴（B04 接入）", "B01 不提供文件剪贴板"),
-            ]);
         }
         MenuTarget::RealFileRow {
             host_id,
@@ -704,14 +672,14 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::item(
-                            "下载…（04b 接入）",
+                            "下载…",
                             MenuAction::RealDownload {
                                 host_id: host_id.clone(),
                                 remote_path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "上传 / 覆盖…（04b 接入）",
+                            "上传 / 覆盖…",
                             MenuAction::RealUploadHere {
                                 host_id: host_id.clone(),
                             },
@@ -738,21 +706,21 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::item(
-                            "重命名 / 移动…（04c 接入）",
+                            "重命名 / 移动…",
                             MenuAction::RealRenameOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "权限 / 删除…（04c 接入）",
+                            "权限 / 删除…",
                             MenuAction::RealPermissionsOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "递归删除…（04c 接入）",
+                            "递归删除…",
                             MenuAction::RealDeleteOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
@@ -764,15 +732,15 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 SftpEntryKind::Symlink => {
                     sections.push(vec![
                         MenuEntry::disabled(
-                            "打开符号链接（04a 不跟随）",
-                            "04a 只读：符号链接在本项只显示，不跟随、不读取链接目标；也不会执行任何写操作",
+                            "打开符号链接",
+                            "符号链接不跟随：这里只显示链接本身，不读取链接目标，也不执行写操作",
                         ),
                         MenuEntry::disabled(
-                            "下载…（04b 接入）",
+                            "下载…",
                             "符号链接不跟随：请直接打开目标文件下载，不读取链接目标",
                         ),
                         MenuEntry::disabled(
-                            "上传 / 覆盖…（04b 接入）",
+                            "上传 / 覆盖…",
                             "符号链接不跟随：不能用上传覆盖链接目标",
                         ),
                         MenuEntry::disabled(
@@ -791,33 +759,33 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::disabled(
-                            "重命名 / 移动…（04c 接入）",
-                            "04a 只读：符号链接不跟随，不对链接本身重命名/移动",
+                            "重命名 / 移动…",
+                            "符号链接不跟随：不对链接本身重命名或移动",
                         ),
                         MenuEntry::disabled(
-                            "权限 / 删除…（04c 接入）",
-                            "04a 只读：符号链接不跟随，不改链接目标权限；删除链接请在确认框操作",
+                            "权限 / 删除…",
+                            "符号链接不跟随：不改链接目标权限；删除链接请在确认框操作",
                         ),
                     ]);
                 }
                 _ => {
                     sections.push(vec![
                         MenuEntry::item(
-                            "打开 / 预览文件（04c 接入）",
+                            "打开 / 预览文件",
                             MenuAction::RealEditOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "下载…（04b 接入）",
+                            "下载…",
                             MenuAction::RealDownload {
                                 host_id: host_id.clone(),
                                 remote_path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "上传 / 覆盖…（04b 接入）",
+                            "上传 / 覆盖…",
                             MenuAction::RealUploadHere {
                                 host_id: host_id.clone(),
                             },
@@ -844,21 +812,21 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::item(
-                            "重命名 / 移动…（04c 接入）",
+                            "重命名 / 移动…",
                             MenuAction::RealRenameOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "权限 / 删除…（04c 接入）",
+                            "权限 / 删除…",
                             MenuAction::RealPermissionsOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
                             },
                         ),
                         MenuEntry::item(
-                            "删除…（04c 接入）",
+                            "删除…",
                             MenuAction::RealDeleteOpen {
                                 host_id: host_id.clone(),
                                 path: path.clone(),
@@ -866,8 +834,8 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             },
                         ),
                         MenuEntry::disabled(
-                            "版本比较 / 三方合并（第二阶段）",
-                            "04a 只读进入的文件面板；文本比较、三方合并与版本控制留第二阶段",
+                            "版本比较 / 三方合并",
+                            "当前版本不提供文本比较、三方合并与版本控制。",
                         ),
                     ]);
                 }
@@ -892,13 +860,13 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             ]);
             sections.push(vec![
                 MenuEntry::item(
-                    "上传文件…（04b 接入）",
+                    "上传文件…",
                     MenuAction::RealUploadHere {
                         host_id: host_id.clone(),
                     },
                 ),
                 MenuEntry::item(
-                    "上传目录…（04b 接入）",
+                    "上传目录…",
                     MenuAction::RealUploadHere {
                         host_id: host_id.clone(),
                     },
@@ -919,13 +887,13 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             ]);
             sections.push(vec![
                 MenuEntry::item(
-                    "新建目录…（04b 接入）",
+                    "新建目录…",
                     MenuAction::RealMkdirOpen {
                         host_id: host_id.clone(),
                     },
                 ),
                 MenuEntry::item(
-                    "新建文件…（04b 接入）",
+                    "新建文件…",
                     MenuAction::RealCreateFileOpen {
                         host_id: host_id.clone(),
                     },
@@ -954,7 +922,7 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     },
                 ),
             ]);
-            let mut close_section = vec![
+            let close_section = vec![
                 MenuEntry::item_with_shortcut(
                     "关闭当前页",
                     MenuAction::CloseTerminal {
@@ -975,10 +943,6 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     MenuEntry::disabled("关闭其他页签", "没有其他页签")
                 },
             ];
-            close_section.push(MenuEntry::disabled(
-                "新建独立连接（B02 接入）",
-                "真实 SSH 独立认证与连接将在 B02 接入",
-            ));
             sections.push(close_section);
         }
         MenuTarget::TerminalBody {
@@ -987,14 +951,14 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
         } => {
             sections.push(vec![
                 MenuEntry::disabled(
-                    "复制文本（B02 接入）",
-                    "演示终端没有真实文本选区；复制路由已测试，真实终端复制随 B02 接入",
+                    "复制文本",
+                    "演示终端不支持文本选择；真实终端聚焦时按 Ctrl+Shift+C 复制所选文本",
                 ),
                 MenuEntry::disabled(
-                    "粘贴（B02 接入）",
-                    "多行粘贴预览随真实终端在 B02 接入；B01 不会自动粘贴",
+                    "粘贴",
+                    "演示终端不接受粘贴；真实终端聚焦时按 Ctrl+Shift+V 粘贴剪贴板内容",
                 ),
-                MenuEntry::disabled("查找（B02 接入）", "终端查找将在 B02 接入"),
+                MenuEntry::disabled("查找", "终端查找当前未实现"),
                 MenuEntry::item(
                     "清屏",
                     MenuAction::ClearTerminal {
@@ -1033,18 +997,12 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             )]);
         }
         MenuTarget::SystemHeader { host_id } => {
-            sections.push(vec![
-                MenuEntry::disabled(
-                    "采集真实指标（B05 接入）",
-                    "系统信息当前为明确标注的演示数据；真实采集在 B05 接入",
-                ),
-                MenuEntry::item(
-                    "恢复此主机默认布局",
-                    MenuAction::ResetLayoutForHost {
-                        host_id: host_id.clone(),
-                    },
-                ),
-            ]);
+            sections.push(vec![MenuEntry::item(
+                "恢复此主机默认布局",
+                MenuAction::ResetLayoutForHost {
+                    host_id: host_id.clone(),
+                },
+            )]);
         }
     }
 
@@ -1272,14 +1230,16 @@ mod tests {
         let fl = labels(&file_menu);
         assert!(fl.contains(&"只读预览（演示）"));
         assert!(fl.contains(&"复制路径"));
-        assert!(fl.iter().any(|l| l.contains("删除") && l.contains("B04")));
-        // Delete is visible with an explanation but has no action and is disabled.
-        let delete = file_menu
+        // M1-T20：演示文件菜单不再列旧 B04 占位；SFTP 下载/上传/删除等入口只在真实主机菜单提供。
+        assert_eq!(
+            fl.len(),
+            2,
+            "demo file row keeps only real preview/copy actions: {fl:?}"
+        );
+        assert!(fl.iter().all(|l| !l.contains("B0") && !l.contains("接入")));
+        assert!(fl
             .iter()
-            .flatten()
-            .find(|e| e.label.contains("删除"))
-            .unwrap();
-        assert!(!delete.enabled && delete.action.is_none() && delete.danger);
+            .all(|l| !l.contains("删除") && !l.contains("上传") && !l.contains("下载")));
         // Paste must not be offered on a file row.
         assert!(fl.iter().all(|l| !l.contains("粘贴")));
 
@@ -1304,13 +1264,15 @@ mod tests {
         let fbl = labels(&file_blank);
         assert!(fbl.contains(&"在此目录新开终端"));
         assert!(fbl.contains(&"显示隐藏文件"));
-        assert!(fbl.contains(&"上传文件…（B04 接入）"));
-        let upload = file_blank
+        assert_eq!(
+            fbl.len(),
+            3,
+            "demo blank menu keeps only real demo actions: {fbl:?}"
+        );
+        assert!(fbl.iter().all(|l| !l.contains("B0") && !l.contains("接入")));
+        assert!(fbl
             .iter()
-            .flatten()
-            .find(|e| e.label.contains("上传"))
-            .unwrap();
-        assert!(!upload.enabled && upload.action.is_none());
+            .all(|l| !l.contains("上传") && !l.contains("新建")));
 
         let ws = runtime.workspace(DEMO_HOST_A_ID).unwrap();
         let term_id = ws.terminals[0].id.clone();

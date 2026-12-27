@@ -361,7 +361,7 @@ pub fn file_content(host_id: &str, path: &str) -> Option<&'static str> {
         ),
         (DEMO_HOST_A_ID, "/srv/orders/logs/error.log") => Some("[10:18:42] WARN  demo timeout while contacting example.invalid (simulated)\n"),
         (DEMO_HOST_A_ID, "/srv/orders/logs/access.log") => Some("10.0.0.8 - demo [17/Dec/2026:10:24:04 +0800] \"GET /healthz HTTP/1.1\" 200 18\n"),
-        (DEMO_HOST_A_ID, "/srv/shared/notes.md") => Some("# 共享笔记（演示）\n\n- 这里的文件只存在于演示数据中。\n- 文件管理功能将在 B04 接入真实 SFTP。\n"),
+        (DEMO_HOST_A_ID, "/srv/shared/notes.md") => Some("# 共享笔记（演示）\n\n- 这里的文件只存在于演示数据中。\n- 真实主机连接后，可在 SFTP 文件面板中管理远端文件。\n"),
         (DEMO_HOST_A_ID, "/srv/shared/templates/nginx.conf.tpl") => Some("# 演示模板\nserver {\n    listen 80;\n    server_name orders.demo.invalid;\n}\n"),
         (DEMO_HOST_A_ID, "/home/dev/notes.txt") => Some("演示便签：检查订单服务日志。\n"),
         (DEMO_HOST_A_ID, "/home/dev/.bashrc") => Some("# 演示 dotfile\nexport PS1='demo$ '\n"),

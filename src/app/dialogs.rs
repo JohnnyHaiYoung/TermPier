@@ -725,7 +725,7 @@ impl TermPierApp {
                                 .color(p.text_faint),
                         ),
                 );
-                form_label(ui, p, "ProxyJump（仅保存配置；M1 不建立跳板路由）");
+                form_label(ui, p, "ProxyJump（仅保存配置；当前不建立跳板路由）");
                 form_input(
                     ui,
                     p,
@@ -733,7 +733,7 @@ impl TermPierApp {
                     "可选，例如：ops@bastion.example:2222",
                     needs_focus,
                 );
-                form_label(ui, p, "初始目录（仅保存配置，下次连接由 M2 使用）");
+                form_label(ui, p, "初始目录（仅保存配置，连接时使用）");
                 form_input(
                     ui,
                     p,
@@ -878,7 +878,7 @@ impl TermPierApp {
                             self.set_notice(
                                 NoticeKind::Success,
                                 format!(
-                                    "已保存 SSH 主机「{}」（未连接）；本批次不会发起网络连接。",
+                                    "已保存 SSH 主机「{}」（未连接）；可在主机卡片发起连接。",
                                     details.name.trim()
                                 ),
                             );
@@ -1503,7 +1503,7 @@ impl TermPierApp {
             ui,
             p,
             "重命名页签",
-            "名称只属于此终端页签，并只在本次运行的演示工作区中保留。",
+            "名称只属于此终端页签，仅在本次运行中保留。",
             width,
         );
         form_label(ui, p, "页签名称");
@@ -1551,7 +1551,7 @@ impl TermPierApp {
             ui,
             p,
             "只读预览（演示文件）",
-            "来自演示虚拟文件系统，不是真实远端文件；B04 才接入真实 SFTP 文件管理与编辑。",
+            "来自演示虚拟文件系统，不是真实远端文件。真实主机请使用 SFTP 文件面板打开或预览。",
             width,
         );
         let host_name = self
@@ -1605,7 +1605,7 @@ impl TermPierApp {
                         None => {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("此演示文件只有目录元数据，没有可预览的文本内容。B01 不读取真实文件，也不会保存任何修改。")
+                                    RichText::new("此演示文件只有目录元数据，没有可预览的文本内容；不会读取或修改真实文件。")
                                         .font(font_ui(12.3))
                                         .color(p.terminal_muted),
                                 )

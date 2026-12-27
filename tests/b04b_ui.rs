@@ -260,8 +260,8 @@ fn transfer_ui_upload_download_conflicts_and_remote_copy_paste_confirm_paths() {
     // Blank "more" opens the same menu as right-click blank; upload item is
     // now executable and opens a confirmation listing host + target path.
     u.left("更多");
-    u.pump(3, |ui| ui.visible("上传文件…（04b 接入）"));
-    u.left("上传文件…（04b 接入）");
+    u.pump(3, |ui| ui.visible("上传文件…"));
+    u.left("上传文件…");
     u.pump(3, |ui| {
         ui.has("上传确认") && ui.has("主机：") && ui.has("远端目标目录：/home/dev")
     });
@@ -285,8 +285,8 @@ fn transfer_ui_upload_download_conflicts_and_remote_copy_paste_confirm_paths() {
     u.left("remote 文件.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("下载…（04b 接入）"));
-    u.left("下载…（04b 接入）");
+    u.pump(3, |ui| ui.visible("下载…"));
+    u.left("下载…");
     u.pump(3, |ui| {
         ui.has("下载确认") && ui.has("主机：") && ui.has("远端源：/home/dev/remote 文件.txt")
     });
@@ -305,8 +305,8 @@ fn transfer_ui_upload_download_conflicts_and_remote_copy_paste_confirm_paths() {
     let conflict_source = local.path().join("remote 文件.txt");
     std::fs::write(&conflict_source, b"NEW-UPLOAD-SHOULD-SKIP").unwrap();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("上传 / 覆盖…（04b 接入）"));
-    u.left("上传 / 覆盖…（04b 接入）");
+    u.pump(3, |ui| ui.visible("上传 / 覆盖…"));
+    u.left("上传 / 覆盖…");
     u.pump(3, |ui| {
         ui.has("上传确认") && ui.has("远端目标目录：/home/dev")
     });
@@ -405,8 +405,8 @@ fn transfer_ui_task_panel_shows_progress_and_pause_resume_cancel_controls() {
 
     let open_upload_dialog = |u: &mut Ui, path: &std::path::Path| {
         u.left("更多");
-        u.pump(3, |ui| ui.visible("上传文件…（04b 接入）"));
-        u.left("上传文件…（04b 接入）");
+        u.pump(3, |ui| ui.visible("上传文件…"));
+        u.left("上传文件…");
         u.pump(3, |ui| ui.has("上传确认"));
         u.left("本地文件或目录路径");
         u.text(&path.display().to_string());

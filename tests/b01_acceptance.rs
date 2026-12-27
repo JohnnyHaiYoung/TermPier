@@ -656,7 +656,8 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
     assert_eq!(config, config_before);
     assert_eq!(runtime.workspace(DEMO_HOST_A_ID).unwrap(), &ws_before);
 
-    // File delete is visible with a reason but has no action in B01; terminal body has no auto-paste action.
+    // M1-T20：演示文件菜单不再列旧 B04 占位（下载/删除/上传等只在真实主机 SFTP 菜单提供）；
+    // 演示文件仅保留只读预览与复制路径，终端正文仍不提供自动粘贴动作。
     let file_menu = build_menu(
         &MenuTarget::FileRow {
             host_id: DEMO_HOST_A_ID.into(),
@@ -664,12 +665,15 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
         },
         &ctx,
     );
-    let delete = file_menu
+    let file_labels: Vec<&str> = file_menu
         .iter()
         .flatten()
-        .find(|e| e.label.contains("删除"))
-        .unwrap();
-    assert!(!delete.enabled && delete.action.is_none() && delete.danger);
+        .map(|e| e.label.as_str())
+        .collect();
+    assert_eq!(file_labels, vec!["只读预览（演示）", "复制路径"]);
+    assert!(file_menu.iter().flatten().all(|e| !e.label.contains("删除")
+        && !e.label.contains("上传")
+        && !e.label.contains("下载")));
     let body_menu = build_menu(
         &MenuTarget::TerminalBody {
             host_id: DEMO_HOST_A_ID.into(),

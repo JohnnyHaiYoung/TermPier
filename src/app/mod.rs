@@ -253,7 +253,7 @@ pub struct TermPierApp {
     pub(super) fonts: FontInstall,
     /// Selected configuration host in normal mode (or a non-demo config selected in demo mode).
     pub(super) selected_ssh_host: Option<String>,
-    /// Active demo workspace host id. Normal mode never has a live workspace in B01.
+    /// Active workspace host id (demo workspace or a connected real SSH host).
     pub(super) active_host: Option<String>,
     pub(super) selected_db: Option<String>,
     pub(super) database_ui: DatabaseUi,
@@ -304,7 +304,7 @@ pub struct TermPierApp {
 type InitResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Entry point called from main. Parses CLI, opens the native window and runs
-/// the B01 desktop application. Does not touch the network.
+/// the desktop application. Startup does not touch the network.
 pub fn run() -> eframe::Result<()> {
     let options: CliOptions = match cli::parse_env_args() {
         Ok(o) => o,
@@ -327,7 +327,7 @@ pub fn run() -> eframe::Result<()> {
     let run_config = RunConfig::from_options(&options);
     let (initial_width, initial_height) = initial_window_size();
     eprintln!(
-        "TermPier B01 | profile={} | data_dir={} | 真实 SSH/数据库连接尚未接入",
+        "TermPier | profile={} | data_dir={}",
         run_config.profile.label(),
         run_config.profile_dir.display()
     );
@@ -1430,7 +1430,7 @@ impl TermPierApp {
                         None if kind == ClipboardEventKind::Paste && !ime_composing => {
                             // Plain Ctrl+V is not bound to terminal.paste by default.
                             // Never let it insert clipboard content into the demo
-                            // input; show the same B01 notice without running an
+                            // input; show the unbound-paste notice without running an
                             // unbound action.
                             unresolved_paste_notice = true;
                         }
@@ -1445,7 +1445,7 @@ impl TermPierApp {
             if unresolved_paste_notice {
                 self.set_notice(
                     NoticeKind::Info,
-                    "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
+                    "Ctrl+V 未绑定为终端粘贴；请使用 Ctrl+Shift+V，或在设置中为「粘贴终端文本」绑定快捷键。",
                 );
             }
             for native in native_actions {
@@ -1706,7 +1706,7 @@ impl TermPierApp {
         } else {
             self.set_notice(
                 NoticeKind::Info,
-                "当前没有打开的 SSH 工作区；真实 SSH 连接将在 B02 批次接入。",
+                "当前没有已连接的 SSH 工作区；请先在主机卡片点击「连接…」。",
             );
         }
     }
@@ -1807,7 +1807,7 @@ impl TermPierApp {
         }
         self.set_notice(
             NoticeKind::Info,
-            "演示终端没有真实文本选区；复制/中断的快捷键路由已生效，真实终端复制随 B02 接入。",
+            "当前没有可复制的终端文本；真实终端请先选中文本再按复制快捷键。",
         );
     }
 
@@ -1815,13 +1815,13 @@ impl TermPierApp {
         if self.real_terminal_focused().is_some() {
             self.set_notice(
                 NoticeKind::Info,
-                "已接收到粘贴事件；B02 通过原生粘贴事件写入当前远端终端。".to_string(),
+                "已接收到粘贴事件；文本将写入当前远端终端。".to_string(),
             );
             return;
         }
         self.set_notice(
             NoticeKind::Info,
-            "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
+            "演示终端不支持粘贴；真实终端聚焦时可直接粘贴剪贴板内容。",
         );
     }
 

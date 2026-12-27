@@ -1,4 +1,4 @@
-//! Left remote-files panel (explicit demo filesystem in B01).
+//! Left remote-files panel for explicit demo hosts (real hosts use `real_files_panel`).
 
 use super::widgets::*;
 use super::TermPierApp;
@@ -107,7 +107,7 @@ impl TermPierApp {
                 });
         });
         ui.add_space(4.0);
-        // Action row (upload/new are intentionally deferred to B04 and live in menus as disabled).
+        // Demo file actions stay read-only: upload/new are not offered for simulated files.
         Frame::new()
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {

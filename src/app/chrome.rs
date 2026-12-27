@@ -206,7 +206,7 @@ impl TermPierApp {
                                 .on_hover_text("演示模式中的模拟登录态；不是真实 SSH 连接");
                         } else {
                             chip(ui, p, "未连接", p.warn, p.warn_soft)
-                                .on_hover_text("B01 不发起真实 SSH 连接；连接能力将在 B02 接入");
+                                .on_hover_text("未连接：在主机卡片点击「连接…」发起 SSH 登录");
                         }
                     }
                 }
@@ -241,7 +241,7 @@ impl TermPierApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(10.0);
                 let settings = toggle_chip(ui, p, "设置", self.settings_open, true)
-                    .on_hover_text("设置（主题、终端字号、隐藏文件、布局恢复、快捷键提示）");
+                    .on_hover_text("设置（主题、终端字号、隐藏文件、布局恢复、快捷键）");
                 if settings.clicked() {
                     if self.settings_open {
                         self.close_settings();
@@ -411,7 +411,7 @@ impl TermPierApp {
                     ui.label(small(self.profile.label().to_string()));
                     ui.label(small("·".to_string()));
                 }
-                ui.label(small("TermPier B01".to_string()));
+                ui.label(small(format!("TermPier {}", crate::VERSION)));
             });
         });
     }

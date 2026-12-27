@@ -275,21 +275,21 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
     // Its context menu explains why following is disabled.
     let link_pos = u.find("link-to-src");
     u.click(link_pos, Btn::Secondary);
-    u.pump(3, |ui| ui.visible("打开符号链接（04a 不跟随）"));
-    assert!(u.visible("打开符号链接（04a 不跟随）"));
-    assert!(u.has("04a 只读"));
-    assert!(u.visible("下载…（04b 接入）"));
+    u.pump(3, |ui| ui.visible("打开符号链接"));
+    assert!(u.visible("打开符号链接"));
+    assert!(u.has("符号链接不跟随"));
+    assert!(u.visible("下载…"));
     eprintln!(
         "SYMLINK MENU: {:?}",
         u.labels
             .iter()
             .map(|(s, _)| s.clone())
-            .filter(|s| s.contains("接入") || s.contains("符号") || s.contains("只读"))
+            .filter(|s| s.contains("符号") || s.contains("不跟随"))
             .collect::<Vec<_>>()
     );
     u.key(Key::Escape, Mods::default());
     u.settle();
-    assert!(!u.visible("下载…（04b 接入）"));
+    assert!(!u.visible("下载…"));
 
     // Enter a directory, go to parent, and refresh (no re-authentication).
     u.left("src");
@@ -311,12 +311,27 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
     u.left("readme.txt");
     u.settle();
     u.left("更多");
-    u.pump(3, |ui| ui.visible("下载…（04b 接入）"));
+    u.pump(3, |ui| ui.visible("下载…"));
     let mut more_menu: Vec<String> = u
         .labels
         .iter()
         .map(|(s, _)| s.clone())
-        .filter(|s| s.contains("（04b 接入）") || s.contains("（04c 接入）") || s == "复制路径")
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "下载…"
+                    | "上传 / 覆盖…"
+                    | "复制（远端）"
+                    | "剪切（远端）"
+                    | "复制路径"
+                    | "重命名 / 移动…"
+                    | "权限 / 删除…"
+                    | "删除…"
+                    | "递归删除…"
+                    | "打开 / 预览文件"
+                    | "版本比较 / 三方合并"
+            )
+        })
         .collect();
     more_menu.sort();
     more_menu.dedup();
@@ -325,18 +340,33 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
     assert!(more_menu.iter().any(|s| s.contains("重命名 / 移动")));
     assert!(more_menu.iter().any(|s| s.contains("权限 / 删除")));
     assert!(more_menu.iter().any(|s| s.contains("下载")));
-    assert!(u.has("04a 只读"));
+    assert!(u.has("当前版本不提供文本比较"));
     u.key(Key::Escape, Mods::default());
     u.settle();
-    assert!(!u.visible("下载…（04b 接入）"));
+    assert!(!u.visible("下载…"));
     let file_pos = u.find("readme.txt");
     u.click(file_pos, Btn::Secondary);
-    u.pump(3, |ui| ui.visible("下载…（04b 接入）"));
+    u.pump(3, |ui| ui.visible("下载…"));
     let mut right_menu: Vec<String> = u
         .labels
         .iter()
         .map(|(s, _)| s.clone())
-        .filter(|s| s.contains("（04b 接入）") || s.contains("（04c 接入）") || s == "复制路径")
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "下载…"
+                    | "上传 / 覆盖…"
+                    | "复制（远端）"
+                    | "剪切（远端）"
+                    | "复制路径"
+                    | "重命名 / 移动…"
+                    | "权限 / 删除…"
+                    | "删除…"
+                    | "递归删除…"
+                    | "打开 / 预览文件"
+                    | "版本比较 / 三方合并"
+            )
+        })
         .collect();
     right_menu.sort();
     right_menu.dedup();
@@ -355,9 +385,7 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
     // Blank-area "更多" is equivalent to right-clicking blank space: it has
     // refresh + hidden-files items and disabled write actions.
     u.left("更多");
-    u.pump(3, |ui| {
-        ui.has("刷新文件列表") && ui.has("新建目录…（04b 接入）")
-    });
+    u.pump(3, |ui| ui.has("刷新文件列表") && ui.has("新建目录…"));
     let blank_more: Vec<String> = u
         .labels
         .iter()
@@ -681,7 +709,7 @@ fn sftp_hidden_filter_clears_invisible_selection_via_toolbar_menu_and_settings()
         "hidden selection survived toolbar filter"
     );
     assert!(!u.has("SFTP 条目 · .hidden"));
-    assert!(u.visible("新建目录…（04b 接入）"));
+    assert!(u.visible("新建目录…"));
     u.key(Key::Escape, Mods::default());
     u.settle();
 
@@ -767,10 +795,10 @@ fn sftp_blank_right_click_covers_entire_panel_for_nonempty_and_empty_directories
     assert!(far.y > u.find("only.txt").y + 100.0);
     u.click(far, Btn::Secondary);
     u.pump(3, |ui| {
-        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+        ui.visible("刷新文件列表") && ui.visible("新建目录…")
     });
     assert!(!u.has("打开 / 预览文件"));
-    assert!(!u.has("下载…（04b 接入）"));
+    assert!(!u.has("下载…"));
     u.key(Key::Escape, Mods::default());
     u.settle();
 
@@ -778,7 +806,7 @@ fn sftp_blank_right_click_covers_entire_panel_for_nonempty_and_empty_directories
     let near = Pos2::new(90.0, u.find("only.txt").y + 55.0);
     u.click(near, Btn::Secondary);
     u.pump(3, |ui| {
-        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+        ui.visible("刷新文件列表") && ui.visible("新建目录…")
     });
     u.key(Key::Escape, Mods::default());
     u.settle();
@@ -788,14 +816,14 @@ fn sftp_blank_right_click_covers_entire_panel_for_nonempty_and_empty_directories
     u.pump(8, |ui| ui.has("/home/dev/empty") && ui.has("空目录"));
     u.click(far, Btn::Secondary);
     u.pump(3, |ui| {
-        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+        ui.visible("刷新文件列表") && ui.visible("新建目录…")
     });
     u.key(Key::Escape, Mods::default());
     u.settle();
     let empty_label = u.find("空目录");
     u.click(Pos2::new(90.0, empty_label.y + 55.0), Btn::Secondary);
     u.pump(3, |ui| {
-        ui.visible("刷新文件列表") && ui.visible("新建目录…（04b 接入）")
+        ui.visible("刷新文件列表") && ui.visible("新建目录…")
     });
     u.key(Key::Escape, Mods::default());
     u.settle();

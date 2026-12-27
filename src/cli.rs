@@ -175,12 +175,11 @@ pub fn data_root_hint() -> &'static str {
 
 pub fn usage() -> String {
     format!(
-        "TermPier（栈港）{version} — 按服务器组织终端、文件和数据库的桌面工作台\n\
-         当前批次：B01 桌面与工作区（不包含真实 SSH 或数据库连接）\n\n\
+        "TermPier（栈港）{version} — 按服务器组织终端、文件和系统信息的 SSH 桌面工作台\n\
          用法:\n  termpier [--demo] [--data-dir <目录>]\n\n\
          选项:\n  --demo               显式进入演示模式：虚构主机 A/B、模拟终端与系统信息，\n                       使用独立配置目录，全程不联网、不执行真实命令\n  --data-dir <目录>    指定配置根目录；程序按 normal/ 与 demo/ 两个子目录隔离保存\n                       默认根目录：{hint}\n  -h, --help           显示本帮助\n  -V, --version        显示版本\n\n\
-         正常启动不包含任何预设主机、分组或数据库连接。\n\
-         真实 SSH 将在 B02 批次接入；演示内容只存在于 --demo 配置目录。",
+         正常启动不包含任何预设主机或分组，也不会在启动时访问网络。\n\
+         演示内容只存在于 --demo 配置目录。",
         version = env!("CARGO_PKG_VERSION"),
         hint = data_root_hint(),
     )
