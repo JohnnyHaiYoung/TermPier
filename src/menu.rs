@@ -6,7 +6,7 @@
 
 use crate::config::ConfigState;
 use crate::demo;
-use crate::m1::actions::ActionId;
+use crate::m1::actions::{ActionContext, ActionGate, ActionId, ActionRegistry, ActionTrigger};
 use crate::model::*;
 use crate::shortcuts::{action_ids, Platform};
 use crate::ssh::SftpEntryKind;
@@ -340,6 +340,16 @@ pub struct MenuContext<'a> {
     pub settings: &'a Settings,
     pub platform: Platform,
     pub has_remote_clipboard: bool,
+    /// M1-07 shared application action registry. When present, menu entries
+    /// whose [`MenuAction::shared_action_id`] resolves to a registered action
+    /// take their enabled state and disabled reason from
+    /// [`ActionRegistry::evaluate`] — the same gate as shortcuts and buttons.
+    /// `None` means the caller did not wire a registry; shared entries are
+    /// then disabled conservatively instead of guessing availability.
+    pub action_registry: Option<&'a ActionRegistry>,
+    /// Shared action context snapshot (IME composition, permissions) used by
+    /// that evaluation.
+    pub action_context: ActionContext,
 }
 
 fn demo_path_exists(host_id: &str, path: &str) -> bool {
@@ -997,7 +1007,63 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
         }
     }
 
+    apply_shared_action_gates(&mut sections, ctx);
     sections
+}
+
+/// Apply the shared M1-07 registry gate to menu entries that map to an already
+/// registered application action. Availability, permission and confirmation
+/// decisions come only from [`ActionRegistry::evaluate`]; this function never
+/// re-implements them. An entry stopped by the gate is made inert (no action)
+/// and carries the user-facing reason, matching the existing menu contract.
+fn apply_shared_action_gates(sections: &mut [MenuSection], ctx: &MenuContext<'_>) {
+    for entry in sections.iter_mut().flatten() {
+        let Some(action) = entry.action.as_ref() else {
+            continue;
+        };
+        let Some(shared) = action.shared_action_id() else {
+            continue;
+        };
+        let Some(registry) = ctx.action_registry else {
+            disable_shared_entry(
+                entry,
+                "动作注册表未接入，无法判定该菜单动作是否可用".to_string(),
+            );
+            continue;
+        };
+        let evaluation = registry.evaluate(&shared, ActionTrigger::Menu, &ctx.action_context);
+        match evaluation.gate {
+            ActionGate::Ready => {}
+            ActionGate::ConfirmationRequired => disable_shared_entry(
+                entry,
+                "该动作需要确认，但确认对话框尚未接入；本次不可执行".to_string(),
+            ),
+            ActionGate::UnknownAction => {
+                disable_shared_entry(entry, "该动作尚未注册，不能从菜单执行".to_string())
+            }
+            ActionGate::TriggerNotSupported { .. } => {
+                disable_shared_entry(entry, "该动作不支持菜单入口".to_string())
+            }
+            ActionGate::ImeComposing => {
+                disable_shared_entry(entry, "输入法组词中，暂不触发动作".to_string())
+            }
+            ActionGate::PermissionDenied { missing } => {
+                let missing = missing
+                    .iter()
+                    .map(|permission| permission.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                disable_shared_entry(entry, format!("权限不足：缺少 {missing}"));
+            }
+            ActionGate::Unavailable { reason } => disable_shared_entry(entry, reason),
+        }
+    }
+}
+
+fn disable_shared_entry(entry: &mut MenuEntry, reason: String) {
+    entry.enabled = false;
+    entry.action = None;
+    entry.reason = Some(reason);
 }
 
 #[cfg(test)]
@@ -1067,6 +1133,8 @@ mod tests {
             settings,
             platform: Platform::WindowsLinux,
             has_remote_clipboard: false,
+            action_registry: None,
+            action_context: ActionContext::default(),
         }
     }
 

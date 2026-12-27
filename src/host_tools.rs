@@ -3,6 +3,7 @@
 //! external commands are executed.
 
 use crate::config::ConfigState;
+use crate::m1::errors::{sanitize_json_text, RedactionTarget};
 use crate::model::*;
 use serde_json::{json, Value};
 
@@ -137,7 +138,12 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
         "groups": groups,
         "ssh_hosts": hosts,
     });
-    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    // M1-08: every exported string passes through the shared redaction layer,
+    // including notes, ProxyJump and any future user-controllable field.
+    let sanitized = sanitize_json_text(RedactionTarget::Export, &text);
+    let value: Value = serde_json::from_str(&sanitized).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

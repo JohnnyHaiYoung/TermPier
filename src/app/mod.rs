@@ -266,14 +266,40 @@ pub struct ActionDispatchRecord {
     pub result: ActionResultKind,
 }
 
+/// Entry-specific captured input for one action dispatch. A keyboard shortcut
+/// has none (it acts on the active workspace/focus); menu and button entries
+/// carry the object they were rendered for.
+#[derive(Clone, Debug)]
+pub(super) enum ActionEntryTarget {
+    Menu(MenuAction),
+    /// Terminal tab-bar "+" button: duplicate a terminal in this host workspace.
+    ButtonNewTerminal {
+        host_id: String,
+    },
+    /// Empty terminal-area "＋ 新建终端" button.
+    ButtonNewTerminalEmptyState {
+        host_id: String,
+    },
+    /// Terminal tab "×" button: close this specific terminal.
+    ButtonCloseTerminal {
+        host_id: String,
+        terminal_id: String,
+    },
+}
+
+/// Build an [`ActionId`] from one of the static application action ids.
+pub(super) fn static_action_id(raw: &str) -> ActionId {
+    ActionId::new(raw).expect("static application action id is valid")
+}
+
 /// Static metadata for one registered application action.
 struct AppActionSpec {
     id: &'static str,
     label: &'static str,
     description: &'static str,
-    /// Entry points wired through the registry **today**. Toolbar/settings
-    /// buttons and the tab +/- buttons still call their old direct methods,
-    /// so `Button` is intentionally not claimed as migrated yet.
+    /// Entry points wired through the registry. A trigger is added only
+    /// after that real entry is migrated; unimplemented entries are never
+    /// claimed here.
     triggers: ActionTriggers,
     windows_linux: &'static [&'static str],
     macos: &'static [&'static str],
@@ -286,12 +312,14 @@ struct AppActionSpec {
 fn app_action_specs() -> [AppActionSpec; 7] {
     let shortcut = ActionTriggers::SHORTCUT;
     let shortcut_and_menu = ActionTriggers::SHORTCUT.union(ActionTriggers::MENU);
+    let shortcut_and_button = ActionTriggers::SHORTCUT.union(ActionTriggers::BUTTON);
+    let shortcut_menu_button = shortcut_and_menu.union(ActionTriggers::BUTTON);
     [
         AppActionSpec {
             id: action_ids::SETTINGS_OPEN,
             label: "打开设置",
             description: "打开设置窗口",
-            triggers: shortcut,
+            triggers: shortcut_and_button,
             windows_linux: &["Ctrl+,"],
             macos: &["Meta+,"],
         },
@@ -299,7 +327,7 @@ fn app_action_specs() -> [AppActionSpec; 7] {
             id: action_ids::TERMINAL_NEW,
             label: "同主机新终端（复制终端）",
             description: "在同一主机内新建独立终端页签，不复制输入或输出",
-            triggers: shortcut_and_menu,
+            triggers: shortcut_menu_button,
             windows_linux: &["Ctrl+Shift+T"],
             macos: &["Meta+T"],
         },
@@ -307,7 +335,7 @@ fn app_action_specs() -> [AppActionSpec; 7] {
             id: action_ids::TERMINAL_CLOSE,
             label: "关闭当前页签",
             description: "关闭当前终端页签或当前普通编辑页",
-            triggers: shortcut_and_menu,
+            triggers: shortcut_menu_button,
             windows_linux: &["Ctrl+Shift+W", "Ctrl+W"],
             macos: &["Meta+W"],
         },
@@ -572,6 +600,8 @@ impl TermPierApp {
             settings: &self.settings,
             platform: self.platform,
             has_remote_clipboard: self.real_ssh.remote_clipboard.is_some(),
+            action_registry: Some(&self.actions.registry),
+            action_context: self.action_context(),
         }
     }
 
@@ -920,7 +950,7 @@ impl TermPierApp {
         &mut self,
         action: &ActionId,
         trigger: ActionTrigger,
-        menu_action: Option<&MenuAction>,
+        entry: Option<&ActionEntryTarget>,
         ctx: &Context,
     ) -> ActionOutcome {
         // A registry executor enqueues the command. Drop anything a direct
@@ -933,7 +963,7 @@ impl TermPierApp {
         let queued = self.actions.drain_queued();
         if matches!(outcome.result, ActionResult::Executed { .. }) {
             for queued_action in queued {
-                self.execute_registered_action(&queued_action, trigger, menu_action, ctx);
+                self.execute_registered_action(&queued_action, entry, ctx);
             }
         }
         self.actions.log.push(ActionDispatchRecord {
@@ -945,6 +975,21 @@ impl TermPierApp {
         if self.actions.log.len() > ACTION_LOG_LIMIT {
             self.actions.log.remove(0);
         }
+        outcome
+    }
+
+    /// Dispatch a registered action from a real clickable control. Uses
+    /// [`ActionTrigger::Button`] and the same registry gate + executor kernel
+    /// as shortcuts (`entry == None`) and menu entries (captured target).
+    pub(super) fn dispatch_button_action(
+        &mut self,
+        action: &ActionId,
+        target: Option<ActionEntryTarget>,
+        ctx: &Context,
+    ) -> ActionOutcome {
+        let outcome =
+            self.dispatch_registered_action(action, ActionTrigger::Button, target.as_ref(), ctx);
+        self.report_action_outcome(&outcome);
         outcome
     }
 
@@ -974,7 +1019,13 @@ impl TermPierApp {
                 // No registered application action requires confirmation yet;
                 // never run the executor implicitly. A future confirmation
                 // dialog adapter consumes the prompt token explicitly.
-                self.set_notice(NoticeKind::Info, prompt.message.clone());
+                self.set_notice(
+                    NoticeKind::Info,
+                    format!(
+                        "「{}」需要确认，但确认对话框尚未接入；本次未执行。",
+                        prompt.action_label
+                    ),
+                );
             }
             ActionResult::UnknownAction | ActionResult::TriggerNotSupported { .. } => {
                 self.set_notice(NoticeKind::Info, "该动作没有通过当前入口注册的有效执行器。");
@@ -993,14 +1044,13 @@ impl TermPierApp {
     fn execute_registered_action(
         &mut self,
         action: &ActionId,
-        trigger: ActionTrigger,
-        menu_action: Option<&MenuAction>,
+        entry: Option<&ActionEntryTarget>,
         ctx: &Context,
     ) {
         match action.as_str() {
             action_ids::SETTINGS_OPEN => self.open_settings(),
-            action_ids::TERMINAL_NEW => self.perform_new_terminal(trigger, menu_action, ctx),
-            action_ids::TERMINAL_CLOSE => self.perform_close_tab(trigger, menu_action),
+            action_ids::TERMINAL_NEW => self.perform_new_terminal(entry, ctx),
+            action_ids::TERMINAL_CLOSE => self.perform_close_tab(entry),
             action_ids::TERMINAL_COPY => self.perform_copy_terminal_text(ctx),
             action_ids::TERMINAL_PASTE => self.perform_paste_terminal_text(),
             action_ids::TERMINAL_INTERRUPT => self.perform_interrupt(),
@@ -1009,16 +1059,11 @@ impl TermPierApp {
         }
     }
 
-    fn perform_new_terminal(
-        &mut self,
-        trigger: ActionTrigger,
-        menu_action: Option<&MenuAction>,
-        ctx: &Context,
-    ) {
-        // The adapted menu entry captured an explicit host; the keyboard
-        // shortcut acts on the active workspace host.
-        if trigger == ActionTrigger::Menu {
-            if let Some(MenuAction::CopyTerminal { host_id }) = menu_action {
+    fn perform_new_terminal(&mut self, entry: Option<&ActionEntryTarget>, ctx: &Context) {
+        // Menu and button entries carry the object they captured; the keyboard
+        // shortcut (`entry == None`) acts on the active workspace host.
+        match entry {
+            Some(ActionEntryTarget::Menu(MenuAction::CopyTerminal { host_id })) => {
                 if let Some(id) = self.runtime.copy_terminal(host_id) {
                     self.pending_focus_terminal = true;
                     self.set_notice(
@@ -1028,6 +1073,27 @@ impl TermPierApp {
                 }
                 return;
             }
+            Some(ActionEntryTarget::ButtonNewTerminal { host_id }) => {
+                if let Some(new_id) = self.runtime.copy_terminal(host_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已复制终端：新建独立页签 {new_id}，未复制输入、输出或目录。"),
+                    );
+                }
+                return;
+            }
+            Some(ActionEntryTarget::ButtonNewTerminalEmptyState { host_id }) => {
+                if let Some(new_id) = self.runtime.copy_terminal(host_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已新建终端页签 {new_id}（同一主机工作区）。"),
+                    );
+                }
+                return;
+            }
+            _ => {}
         }
         if let Some(host) = self.active_workspace_host().map(str::to_string) {
             if self.real_ssh.contains(&host) {
@@ -1044,30 +1110,35 @@ impl TermPierApp {
         }
     }
 
-    fn perform_close_tab(&mut self, trigger: ActionTrigger, menu_action: Option<&MenuAction>) {
-        // The adapted menu entry captured an explicit tab; the keyboard
-        // shortcut closes the active terminal tab.
-        if trigger == ActionTrigger::Menu {
-            if let Some(MenuAction::CloseTerminal {
+    fn perform_close_tab(&mut self, entry: Option<&ActionEntryTarget>) {
+        // The adapted menu entry and the tab × button captured an explicit
+        // tab; the keyboard shortcut (`entry == None`) closes the active one.
+        let explicit_tab = match entry {
+            Some(ActionEntryTarget::Menu(MenuAction::CloseTerminal {
                 host_id,
                 terminal_id,
-            }) = menu_action
-            {
-                let title = self
-                    .runtime
-                    .workspace(host_id)
-                    .and_then(|w| w.terminal(terminal_id))
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| "终端".to_string());
-                if self.runtime.close_terminal(host_id, terminal_id) {
-                    self.pending_focus_terminal = true;
-                    self.set_notice(
-                        NoticeKind::Info,
-                        format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
-                    );
-                }
-                return;
+            }))
+            | Some(ActionEntryTarget::ButtonCloseTerminal {
+                host_id,
+                terminal_id,
+            }) => Some((host_id, terminal_id)),
+            _ => None,
+        };
+        if let Some((host_id, terminal_id)) = explicit_tab {
+            let title = self
+                .runtime
+                .workspace(host_id)
+                .and_then(|w| w.terminal(terminal_id))
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "终端".to_string());
+            if self.runtime.close_terminal(host_id, terminal_id) {
+                self.pending_focus_terminal = true;
+                self.set_notice(
+                    NoticeKind::Info,
+                    format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
+                );
             }
+            return;
         }
         let target = self
             .active_workspace_host()
@@ -1337,10 +1408,11 @@ impl TermPierApp {
                 let shared = action
                     .shared_action_id()
                     .expect("mapped menu action has a registered id");
+                let entry = ActionEntryTarget::Menu(action.clone());
                 let outcome = self.dispatch_registered_action(
                     &shared,
                     ActionTrigger::Menu,
-                    Some(&action),
+                    Some(&entry),
                     ctx,
                 );
                 self.report_action_outcome(&outcome);

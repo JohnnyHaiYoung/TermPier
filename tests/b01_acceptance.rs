@@ -604,6 +604,8 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
         settings: &settings,
         platform: Platform::WindowsLinux,
         has_remote_clipboard: false,
+        action_registry: None,
+        action_context: Default::default(),
     };
     let config_before = config.clone();
     let ws_before = runtime.workspace(DEMO_HOST_A_ID).unwrap().clone();
@@ -688,6 +690,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
     let body_menu = OpenMenu::capture(body_target.clone(), [0.0, 0.0], &ctx);
     let ctx_b = MenuContext {
         active_host: Some(DEMO_HOST_B_ID),
+        action_context: ctx.action_context.clone(),
         ..ctx
     };
     assert!(!body_menu.is_valid(&ctx_b));
@@ -695,6 +698,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
     runtime2.simulate_reconnect(DEMO_HOST_A_ID);
     let ctx_after_reconnect = MenuContext {
         runtime: &runtime2,
+        action_context: ctx.action_context.clone(),
         ..ctx
     };
     assert!(build_menu(&body_target, &ctx_after_reconnect)
@@ -711,6 +715,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
     runtime3.close_terminal(DEMO_HOST_A_ID, &term_id);
     let ctx_closed = MenuContext {
         runtime: &runtime3,
+        action_context: ctx.action_context.clone(),
         ..ctx
     };
     assert!(build_menu(&body_target, &ctx_closed).is_empty());

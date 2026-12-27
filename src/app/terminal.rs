@@ -1,8 +1,9 @@
 //! Center terminal panel for the explicit demo workspace.
 
 use super::widgets::*;
-use super::TermPierApp;
+use super::{static_action_id, ActionEntryTarget, TermPierApp};
 use crate::menu::MenuTarget;
+use crate::shortcuts::action_ids;
 use crate::theme::*;
 use crate::workspace::{LineKind, Terminal};
 use egui::text::TextWrapping;
@@ -231,30 +232,26 @@ impl TermPierApp {
 
         let tab_changed = pending_close.is_some() || pending_activate.is_some() || pending_new_tab;
         if let Some(id) = pending_close {
-            let title = tabs
-                .iter()
-                .find(|(tid, _)| tid == &id)
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(|| "终端".to_string());
-            if self.runtime.close_terminal(host_id, &id) {
-                self.pending_focus_terminal = true;
-                self.set_notice(
-                    super::NoticeKind::Info,
-                    format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
-                );
-            }
+            // M1-07: the real tab × button dispatches the same registered
+            // terminal.close action as the menu entry and Ctrl+Shift+W.
+            let action = static_action_id(action_ids::TERMINAL_CLOSE);
+            let target = ActionEntryTarget::ButtonCloseTerminal {
+                host_id: host_id.to_string(),
+                terminal_id: id,
+            };
+            self.dispatch_button_action(&action, Some(target), ui.ctx());
         } else if let Some(id) = pending_activate {
             if self.runtime.set_active_terminal(host_id, &id) {
                 self.pending_focus_terminal = true;
             }
         } else if pending_new_tab {
-            if let Some(new_id) = self.runtime.copy_terminal(host_id) {
-                self.pending_focus_terminal = true;
-                self.set_notice(
-                    super::NoticeKind::Success,
-                    format!("已复制终端：新建独立页签 {new_id}，未复制输入、输出或目录。"),
-                );
-            }
+            // M1-07: the tab-bar "+" button dispatches the registered
+            // terminal.new action (Button trigger, shared executor kernel).
+            let action = static_action_id(action_ids::TERMINAL_NEW);
+            let target = ActionEntryTarget::ButtonNewTerminal {
+                host_id: host_id.to_string(),
+            };
+            self.dispatch_button_action(&action, Some(target), ui.ctx());
         }
         if let Some((target, pos)) = pending_menu {
             self.open_menu(target, pos);
@@ -311,13 +308,13 @@ impl TermPierApp {
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(0.0, 32.0));
                     if ui.add(button).clicked() {
-                        if let Some(new_id) = self.runtime.copy_terminal(host_id) {
-                            self.pending_focus_terminal = true;
-                            self.set_notice(
-                                super::NoticeKind::Success,
-                                format!("已新建终端页签 {new_id}（同一主机工作区）。"),
-                            );
-                        }
+                        // M1-07: the empty-state new-terminal button dispatches
+                        // the same registered terminal.new action.
+                        let action = static_action_id(action_ids::TERMINAL_NEW);
+                        let target = ActionEntryTarget::ButtonNewTerminalEmptyState {
+                            host_id: host_id.to_string(),
+                        };
+                        self.dispatch_button_action(&action, Some(target), ui.ctx());
                     }
                 },
             );

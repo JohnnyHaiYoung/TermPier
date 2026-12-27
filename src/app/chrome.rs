@@ -1,10 +1,11 @@
 //! Top bar and status bar rendering.
 
 use super::widgets::*;
-use super::{TermPierApp, DATABASE_ENTRY_ENABLED};
+use super::{static_action_id, TermPierApp, DATABASE_ENTRY_ENABLED};
 use crate::config::display_host_address;
 use crate::layout::Side;
 use crate::model::*;
+use crate::shortcuts::action_ids;
 use crate::theme::*;
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -245,7 +246,10 @@ impl TermPierApp {
                     if self.settings_open {
                         self.close_settings();
                     } else {
-                        self.open_settings();
+                        // M1-07: the real settings button dispatches the same
+                        // registered action as Ctrl+, (Button trigger, same gate).
+                        let action = static_action_id(action_ids::SETTINGS_OPEN);
+                        self.dispatch_button_action(&action, None, ui.ctx());
                     }
                 }
                 let has_workspace = active_host.is_some();

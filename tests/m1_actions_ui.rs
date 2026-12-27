@@ -8,18 +8,25 @@
 
 use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tempfile::TempDir;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
+use termpier::config::ConfigState;
+use termpier::demo::DEMO_HOST_A_ID;
 use termpier::m1::actions::{
-    ActionContext, ActionDefinition, ActionGate, ActionId, ActionInvocation,
+    ActionContext, ActionDefinition, ActionGate, ActionId, ActionInvocation, ActionOutput,
     ActionRegistrationError, ActionRegistry, ActionResult, ActionResultKind, ActionTrigger,
-    ShortcutChord, ShortcutDraftError, ShortcutKey, ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
+    ActionTriggers, PermissionId, ShortcutChord, ShortcutDraftError, ShortcutKey,
+    ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
 };
-use termpier::menu::MenuAction;
+use termpier::menu::{build_menu, MenuAction, MenuContext, MenuEntry, MenuSection, MenuTarget};
+use termpier::model::{Mode, Settings};
 use termpier::shortcuts::{
     action_ids, route_key, FocusRegion, Key as RoutedKey, KeyInput, Platform, ShortcutAction,
 };
+use termpier::workspace::Runtime;
 
 struct Ui {
     ctx: Context,
@@ -232,12 +239,35 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
     }
     let new = id(action_ids::TERMINAL_NEW);
     let close = id(action_ids::TERMINAL_CLOSE);
+    let settings = id(action_ids::SETTINGS_OPEN);
     assert!(registry.get(&new).unwrap().supports(ActionTrigger::Menu));
     assert!(registry.get(&close).unwrap().supports(ActionTrigger::Menu));
+    assert!(registry
+        .get(&settings)
+        .unwrap()
+        .supports(ActionTrigger::Button));
     assert!(!registry
-        .get(&id(action_ids::SETTINGS_OPEN))
+        .get(&settings)
         .unwrap()
         .supports(ActionTrigger::Menu));
+    assert!(registry.get(&new).unwrap().supports(ActionTrigger::Button));
+    assert!(registry
+        .get(&close)
+        .unwrap()
+        .supports(ActionTrigger::Button));
+    for action in [
+        action_ids::TERMINAL_COPY,
+        action_ids::TERMINAL_PASTE,
+        action_ids::TERMINAL_INTERRUPT,
+        action_ids::CONTEXT_MENU_OPEN,
+    ] {
+        let definition = registry.get(&id(action)).unwrap();
+        assert!(
+            !definition.supports(ActionTrigger::Button),
+            "{action} has no migrated button entry and must not claim one"
+        );
+        assert!(!definition.supports(ActionTrigger::Menu));
+    }
     // Defaults are real current chords on both platforms.
     let win_default = |action: ActionId| -> Vec<ShortcutChord> {
         registry
@@ -803,4 +833,426 @@ fn unimplemented_find_is_not_registered_or_savable_and_keeps_its_honest_notice()
     );
     assert_eq!(outcome.result, ActionResult::UnknownAction);
     assert_eq!(outcome.kind(), ActionResultKind::UnknownAction);
+}
+
+fn find_menu_entry<'a>(sections: &'a [MenuSection], label: &str) -> &'a MenuEntry {
+    sections
+        .iter()
+        .flatten()
+        .find(|entry| entry.label == label)
+        .unwrap_or_else(|| panic!("missing menu entry {label}"))
+}
+
+fn find_tab_menu_button(ui: &Ui) -> Pos2 {
+    ui.labels
+        .iter()
+        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal tab menu button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1
+}
+
+/// Pure menu-model fixture: a demo workspace with one terminal and a
+/// `MenuContext` whose shared-action gate can be supplied by the test.
+struct MenuFixture {
+    config: ConfigState,
+    runtime: Runtime,
+    settings: Settings,
+    terminal_id: String,
+}
+
+impl MenuFixture {
+    fn demo() -> Self {
+        let config = ConfigState::default();
+        let mut runtime = Runtime::new();
+        runtime.ensure_demo_workspace(DEMO_HOST_A_ID);
+        let terminal_id = runtime
+            .workspace(DEMO_HOST_A_ID)
+            .and_then(|ws| ws.active_terminal.clone())
+            .expect("demo workspace must have an active terminal");
+        Self {
+            config,
+            runtime,
+            settings: Settings::default(),
+            terminal_id,
+        }
+    }
+
+    fn context<'a>(
+        &'a self,
+        registry: Option<&'a ActionRegistry>,
+        action_context: ActionContext,
+    ) -> MenuContext<'a> {
+        MenuContext {
+            active_mode: Mode::Ssh,
+            active_host: Some(DEMO_HOST_A_ID),
+            demo: true,
+            config: &self.config,
+            runtime: &self.runtime,
+            settings: &self.settings,
+            platform: Platform::WindowsLinux,
+            has_remote_clipboard: false,
+            action_registry: registry,
+            action_context,
+        }
+    }
+
+    fn terminal_tab_target(&self) -> MenuTarget {
+        MenuTarget::TerminalTab {
+            host_id: DEMO_HOST_A_ID.into(),
+            terminal_id: self.terminal_id.clone(),
+        }
+    }
+}
+
+#[test]
+fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared_gate() {
+    let mut ui = Ui::new(true);
+    let settings = id(action_ids::SETTINGS_OPEN);
+
+    // The real toolbar 设置 button goes through ActionTrigger::Button and the
+    // same registered executor as Ctrl+,.
+    ui.left_exact("设置");
+    assert!(
+        ui.visible("设置草稿 · 保存后生效"),
+        "settings button did not open the window; tail: {:?}",
+        ui.labels.iter().rev().take(24).collect::<Vec<_>>()
+    );
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, settings);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&settings), 1);
+
+    // Esc dismisses the window (no action); the keyboard shortcut increments the
+    // same executor counter of the same registered action.
+    ui.key(Key::Escape, Mods::default());
+    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    ui.key(Key::Comma, ctrl_command());
+    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert_eq!(ui.app.action_executor_runs(&settings), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, settings);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    ui.key(Key::Escape, Mods::default());
+
+    // While an IME is composing, clicking the real button is suppressed by the
+    // registry gate: no settings window and no executor run.
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+    ui.left_exact("设置");
+    assert!(
+        !ui.visible("设置草稿 · 保存后生效"),
+        "IME composition must suppress the settings button"
+    );
+    assert_eq!(ui.app.action_executor_runs(&settings), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, settings);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::SuppressedByIme);
+    }
+    ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    ui.settle();
+    ui.left_exact("设置");
+    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert_eq!(ui.app.action_executor_runs(&settings), 3);
+    assert_eq!(
+        ui.app.action_dispatch_log().last().unwrap().result,
+        ActionResultKind::Executed
+    );
+}
+
+#[test]
+fn terminal_tab_buttons_dispatch_the_registered_new_and_close_executors() {
+    let mut ui = Ui::new(true);
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+    let close_terminal = id(action_ids::TERMINAL_CLOSE);
+
+    // Tab-bar "+" button → terminal.new (Button trigger).
+    ui.left_exact("＋");
+    assert!(
+        ui.has("已复制终端：新建独立页签"),
+        "the tab + button did not duplicate a terminal; tail: {:?}",
+        ui.labels.iter().rev().take(24).collect::<Vec<_>>()
+    );
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 1);
+
+    // Tab "×" button closes the captured tab through terminal.close.
+    ui.left_exact("×");
+    assert_eq!(ui.app.action_executor_runs(&close_terminal), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, close_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(ui.has("已关闭页签"));
+
+    // Closing the last tab empties the workspace and exposes the empty-state
+    // "＋ 新建终端" button; it dispatches the same terminal.new action.
+    ui.left_exact("×");
+    assert_eq!(ui.app.action_executor_runs(&close_terminal), 2);
+    assert!(
+        ui.visible("＋ 新建终端"),
+        "empty terminal state missing; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    ui.left_exact("＋ 新建终端");
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(ui.has("已新建终端页签"));
+
+    // The keyboard shortcut shares the same executor counter.
+    ui.key(Key::T, ctrl_shift_command());
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 3);
+    let last = ui.app.action_dispatch_log().last().unwrap();
+    assert_eq!(last.action, new_terminal);
+    assert_eq!(last.trigger, ActionTrigger::Shortcut);
+    assert_eq!(last.result, ActionResultKind::Executed);
+}
+
+#[test]
+fn menu_shared_entries_follow_the_registry_ime_gate_and_disabled_click_is_inert() {
+    let mut ui = Ui::new(true);
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+
+    let tab_button = find_tab_menu_button(&ui);
+    ui.click(tab_button, Btn::Primary);
+    assert!(
+        ui.visible("复制终端"),
+        "terminal tab menu did not open; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(
+        ui.has("输入法组词中"),
+        "registry IME gate must disable the shared menu entry; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    // The disabled entry is inert: clicking it never dispatches or runs an executor.
+    let copy_pos = ui
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "复制终端")
+        .unwrap()
+        .1;
+    ui.click(copy_pos, Btn::Primary);
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 0);
+    assert!(
+        ui.app.action_dispatch_log().is_empty(),
+        "a disabled menu entry must not dispatch: {:?}",
+        ui.app.action_dispatch_log()
+    );
+
+    // Leaving composition re-evaluates the still-open menu through the registry.
+    ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    ui.settle();
+    ui.left_exact("复制终端");
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(ui.has("已复制终端：在同一主机内新建独立页签"));
+}
+
+#[test]
+fn menu_shared_entries_take_permission_confirmation_unavailable_and_missing_registry_from_the_gate()
+{
+    let fixture = MenuFixture::demo();
+    let target = fixture.terminal_tab_target();
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+
+    // 1) PermissionDenied comes from registry.evaluate; granting the capability
+    // in the ActionContext makes the same registry entry ready again.
+    {
+        let permission = PermissionId::new("terminal.create").unwrap();
+        let mut registry = ActionRegistry::new();
+        registry
+            .register(
+                ActionDefinition::builder(new_terminal.clone(), "同主机新终端")
+                    .executor(|_| Ok(ActionOutput::new("ok")))
+                    .require_permission(permission.clone())
+                    .build(),
+            )
+            .unwrap();
+        let denied = fixture.context(Some(&registry), ActionContext::new());
+        let sections = build_menu(&target, &denied);
+        let entry = find_menu_entry(&sections, "复制终端");
+        assert!(
+            !entry.enabled,
+            "permission-denied shared entry must be disabled"
+        );
+        assert!(entry.action.is_none(), "a disabled entry must be inert");
+        let reason = entry.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("权限不足"), "{reason}");
+        assert!(reason.contains("terminal.create"), "{reason}");
+        // terminal.close is not registered in this partial registry: the gate
+        // reports it as unavailable instead of using a private fallback path.
+        let close_entry = find_menu_entry(&sections, "关闭当前页");
+        assert!(!close_entry.enabled && close_entry.action.is_none());
+        assert!(close_entry
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("未注册"));
+
+        let granted = fixture.context(Some(&registry), ActionContext::new().grant(permission));
+        let sections = build_menu(&target, &granted);
+        let entry = find_menu_entry(&sections, "复制终端");
+        assert!(entry.enabled);
+        assert_eq!(
+            entry.action,
+            Some(MenuAction::CopyTerminal {
+                host_id: DEMO_HOST_A_ID.into()
+            })
+        );
+    }
+
+    // 2) ConfirmationRequired without a confirmation dialog adapter: the menu
+    // entry is disabled with an explicit reason, and a bare registry dispatch
+    // never runs the executor or pretends the action was confirmed.
+    {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&runs);
+        let mut registry = ActionRegistry::new();
+        registry
+            .register(
+                ActionDefinition::builder(new_terminal.clone(), "同主机新终端")
+                    .executor(move |_| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(ActionOutput::new("ok"))
+                    })
+                    .requires_confirmation()
+                    .build(),
+            )
+            .unwrap();
+        let pending = fixture.context(Some(&registry), ActionContext::new());
+        let sections = build_menu(&target, &pending);
+        let entry = find_menu_entry(&sections, "复制终端");
+        assert!(
+            !entry.enabled,
+            "a confirmation-required entry needs a confirmation adapter first"
+        );
+        assert!(entry.action.is_none());
+        let reason = entry.reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("需要确认") && reason.contains("尚未接入"),
+            "{reason}"
+        );
+        let outcome = registry.dispatch(
+            &ActionInvocation::new(new_terminal.clone(), ActionTrigger::Menu),
+            &ActionContext::new(),
+        );
+        assert!(matches!(
+            outcome.result,
+            ActionResult::ConfirmationRequired { .. }
+        ));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "unconfirmed dispatch must not run the executor"
+        );
+    }
+
+    // 3) Dynamic Unavailable reason and IME composition come from evaluate.
+    {
+        let mut registry = ActionRegistry::new();
+        registry
+            .register(
+                ActionDefinition::builder(new_terminal.clone(), "同主机新终端")
+                    .executor(|_| Ok(ActionOutput::new("ok")))
+                    .available_when(|_| Err("演示模式下禁用".to_string()))
+                    .build(),
+            )
+            .unwrap();
+        let unavailable = fixture.context(Some(&registry), ActionContext::new());
+        let sections = build_menu(&target, &unavailable);
+        let entry = find_menu_entry(&sections, "复制终端");
+        assert!(!entry.enabled && entry.action.is_none());
+        assert_eq!(entry.reason.as_deref(), Some("演示模式下禁用"));
+
+        let composing = fixture.context(Some(&registry), ActionContext::new().composing());
+        let sections = build_menu(&target, &composing);
+        let entry = find_menu_entry(&sections, "复制终端");
+        assert!(!entry.enabled && entry.action.is_none());
+        assert!(
+            entry.reason.as_deref().unwrap_or("").contains("输入法组词"),
+            "{:?}",
+            entry.reason
+        );
+    }
+
+    // 4) No wired registry is conservative for shared entries; menu-only entries
+    // keep their existing availability logic.
+    let no_registry = fixture.context(None, ActionContext::new());
+    let sections = build_menu(&target, &no_registry);
+    let entry = find_menu_entry(&sections, "复制终端");
+    assert!(!entry.enabled && entry.action.is_none());
+    assert!(entry
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("动作注册表未接入"));
+    assert!(
+        find_menu_entry(&sections, "重命名页签…").enabled,
+        "menu-only entries must not be disabled by the shared action gate"
+    );
+}
+
+#[test]
+fn shared_menu_action_triggers_are_declared_for_every_migrated_entry() {
+    let ui = Ui::new(true);
+    let registry = ui.app.action_registry();
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+    let close_terminal = id(action_ids::TERMINAL_CLOSE);
+    for action in [&new_terminal, &close_terminal] {
+        let definition = registry.get(action).unwrap();
+        for trigger in [
+            ActionTrigger::Shortcut,
+            ActionTrigger::Menu,
+            ActionTrigger::Button,
+        ] {
+            assert!(
+                definition.supports(trigger),
+                "{action} must support the migrated {trigger} entry"
+            );
+        }
+    }
+    let settings = registry.get(&id(action_ids::SETTINGS_OPEN)).unwrap();
+    assert!(settings.supports(ActionTrigger::Shortcut));
+    assert!(settings.supports(ActionTrigger::Button));
+    assert!(!settings.supports(ActionTrigger::Menu));
+    let _ = ActionTriggers::ALL;
 }
