@@ -4,6 +4,7 @@
 
 use super::widgets::*;
 use super::*;
+use crate::m1::task_ownership::{BackgroundOperationKind, OperationKey};
 use crate::menu::MenuTarget;
 use crate::ssh::{RequestId, SftpEntry, SftpEntryKind, SftpErrorKind, SshCommand, SshStatus};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
@@ -165,8 +166,9 @@ impl TermPierApp {
         let Some(state) = self.real_ssh.sftp.get_mut(host_id) else {
             return;
         };
-        if state.generation != generation || state.request_id != Some(request_id) || !state.loading
-        {
+        let accepted =
+            state.generation == generation && state.request_id == Some(request_id) && state.loading;
+        if !accepted {
             // Late response for an older directory request: never overwrite newer state.
             return;
         }
@@ -180,6 +182,14 @@ impl TermPierApp {
             if !state.entries.iter().any(|entry| &entry.name == selected) {
                 state.selected = None;
             }
+        }
+        // The accepted response settles exactly its owning SftpList operation.
+        if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+            self.runtime.operation_ledger_mut().finish_request(
+                &key,
+                BackgroundOperationKind::SftpList,
+                true,
+            );
         }
     }
 
@@ -207,6 +217,13 @@ impl TermPierApp {
         state.request_id = None;
         state.truncated = false;
         state.error = Some(SftpUiError { kind, reason });
+        if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+            self.runtime.operation_ledger_mut().finish_request(
+                &key,
+                BackgroundOperationKind::SftpList,
+                false,
+            );
+        }
     }
 
     pub(super) fn real_sftp_on_disconnected(&mut self, host_id: &str, reason: &str) {
@@ -241,6 +258,23 @@ impl TermPierApp {
         }
         let generation = ws.generation;
         let request_id = self.next_ssh_request_id();
+        // A newer listing supersedes the in-flight one: close its record as
+        // failed so a late response cannot remain an active owned operation.
+        let previous_request = self
+            .real_ssh
+            .sftp
+            .get(host_id)
+            .filter(|state| state.generation == generation)
+            .and_then(|state| state.request_id);
+        if let Some(previous) = previous_request {
+            if let Some(key) = OperationKey::request(host_id, generation, previous) {
+                self.runtime.operation_ledger_mut().finish_request(
+                    &key,
+                    BackgroundOperationKind::SftpList,
+                    false,
+                );
+            }
+        }
         let state = self
             .real_ssh
             .sftp
@@ -259,13 +293,22 @@ impl TermPierApp {
         state.loading = true;
         state.error = None;
         state.truncated = false;
-        if let Some(worker) = self.real_ssh.worker.as_ref() {
-            let _ = worker.send(SshCommand::SftpList {
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::SftpList {
                 host_id: host_id.to_string(),
                 generation,
                 request_id,
                 path,
-            });
+            })
+        });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+                self.runtime.operation_ledger_mut().begin(
+                    key,
+                    BackgroundOperationKind::SftpList,
+                    None,
+                );
+            }
         }
     }
 

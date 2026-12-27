@@ -9,3 +9,4 @@ pub mod lifecycle;
 pub mod secret_audit;
 pub mod settings;
 pub mod target;
+pub mod task_ownership;

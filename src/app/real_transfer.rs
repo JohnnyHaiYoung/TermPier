@@ -2,6 +2,7 @@
 //! in-panel task progress/controls. All network/file IO stays in the worker.
 
 use super::*;
+use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_transfer::{
     SftpConflictResolution, SftpTransferKind, SftpTransferPhase, SftpTransferResult,
     SftpTransferSummary,
@@ -177,16 +178,24 @@ impl TermPierApp {
             return false;
         }
         let transfer_id = self.next_ssh_request_id();
-        if let Some(worker) = self.real_ssh.worker.as_ref() {
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
             worker.send(SshCommand::SftpTransferStart {
                 host_id: host_id.to_string(),
                 generation,
                 transfer_id,
                 kind,
             })
-        } else {
-            false
+        });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, transfer_id) {
+                self.runtime.operation_ledger_mut().begin(
+                    key,
+                    BackgroundOperationKind::SftpTransfer,
+                    None,
+                );
+            }
         }
+        sent
     }
 
     pub(super) fn real_transfer_open_upload(&mut self, host_id: &str, remote_dir: &str) {
@@ -302,6 +311,20 @@ impl TermPierApp {
         };
         let host_id = task.host_id.clone();
         let generation = task.generation;
+        if let Some(key) = OperationKey::request(&host_id, generation, transfer_id) {
+            if let Some(operation_id) = self
+                .runtime
+                .operation_ledger()
+                .active_request_id(&key, BackgroundOperationKind::SftpTransfer)
+            {
+                if matches!(
+                    self.cancel_background_operation(&operation_id),
+                    OperationCancelOutcome::Cancelled
+                ) {
+                    return;
+                }
+            }
+        }
         if let Some(worker) = self.real_ssh.worker.as_ref() {
             let _ = worker.send(SshCommand::SftpTransferCancel {
                 host_id,
@@ -316,6 +339,16 @@ impl TermPierApp {
         transfer_id: u64,
         resolution: SftpConflictResolution,
     ) {
+        let active = self.runtime.operation_ledger().iter().any(|operation| {
+            operation.kind == BackgroundOperationKind::SftpTransfer
+                && operation.is_active()
+                && operation
+                    .request_id
+                    .is_some_and(|request| request.get() == transfer_id)
+        });
+        if !active {
+            return;
+        }
         if let Some(worker) = self.real_ssh.worker.as_ref() {
             let _ = worker.send(SshCommand::SftpConflictDecision {
                 transfer_id,
@@ -493,6 +526,28 @@ impl TermPierApp {
                 };
                 if gen != generation {
                     return;
+                }
+                if let Some(key) = OperationKey::request(&host_id, generation, transfer_id) {
+                    let ledger = self.runtime.operation_ledger_mut();
+                    match &result {
+                        SftpTransferResult::Completed(_) => {
+                            ledger.finish_request(
+                                &key,
+                                BackgroundOperationKind::SftpTransfer,
+                                true,
+                            );
+                        }
+                        SftpTransferResult::Failed(_) => {
+                            ledger.finish_request(
+                                &key,
+                                BackgroundOperationKind::SftpTransfer,
+                                false,
+                            );
+                        }
+                        SftpTransferResult::Cancelled(_) => {
+                            ledger.cancel_request(&key, BackgroundOperationKind::SftpTransfer);
+                        }
+                    }
                 }
                 self.real_ssh
                     .transfer_conflicts

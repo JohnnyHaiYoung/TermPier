@@ -14,6 +14,8 @@ use super::widgets::ink_on_accent;
 use super::*;
 use crate::credentials::{credential_ref, CredentialCommand, CredentialResult, CredentialWorker};
 use crate::host_tools::{self, ImportPreview};
+use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
+use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{
@@ -881,31 +883,44 @@ impl TermPierApp {
             ws.username = prompt.username.clone();
             ws.hostname = prompt.display_name.clone();
         }
+        // M1-T11: keep the target registry in step with the real reconnect and
+        // invalidate old-generation task/ownership records for this workspace only.
+        self.runtime
+            .sync_real_generation(&prompt.workspace_id, generation);
         self.active_host = Some(prompt.workspace_id.clone());
         self.real_ops_on_active_host_changed(Some(&prompt.workspace_id));
         self.selected_ssh_host = None;
         self.mode = Mode::Ssh;
         self.real_ssh.focus = None;
         self.close_transient_overlays();
-        let Some(worker) = self.real_ssh.worker.as_ref() else {
-            return;
-        };
-        let _ = worker.send(SshCommand::Connect {
-            host_id: prompt.workspace_id.clone(),
-            generation,
-            host: prompt.host.clone(),
-            port: prompt.port,
-            username: prompt.username.clone(),
-            password,
-            auth_method: prompt.method,
-            identity_file: identity_file.clone(),
-            save_credential_ref,
-            keepalive_secs: self.settings.ssh_keepalive_secs,
-            initial_terminal_id: terminal_id,
-            request_id,
-            cols,
-            rows,
+        let initial_channel = ChannelId::new(terminal_id.as_str()).ok();
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::Connect {
+                host_id: prompt.workspace_id.clone(),
+                generation,
+                host: prompt.host.clone(),
+                port: prompt.port,
+                username: prompt.username.clone(),
+                password,
+                auth_method: prompt.method,
+                identity_file: identity_file.clone(),
+                save_credential_ref,
+                keepalive_secs: self.settings.ssh_keepalive_secs,
+                initial_terminal_id: terminal_id,
+                request_id,
+                cols,
+                rows,
+            })
         });
+        if sent {
+            if let Some(key) = OperationKey::request(&prompt.workspace_id, generation, request_id) {
+                let ledger = self.runtime.operation_ledger_mut();
+                // The initial terminal request shares this numeric request id with
+                // the connect command, so both ownerships are explicit and typed.
+                ledger.begin(key.clone(), BackgroundOperationKind::Connect, None);
+                ledger.begin(key, BackgroundOperationKind::OpenTerminal, initial_channel);
+            }
+        }
     }
 
     pub(super) fn poll_real_ssh(&mut self, ctx: &egui::Context) {
@@ -958,6 +973,267 @@ impl TermPierApp {
             .is_some_and(|ws| ws.generation == generation)
     }
 
+    /// M1-T11: fails every still-active ownership record of the exact captured
+    /// workspace generation after a connection loss. Other workspaces, newer
+    /// generations and other terminals are untouched.
+    fn real_background_operations_failed(&mut self, host_id: &str, generation: u64) {
+        if let Some(key) = OperationKey::generation(host_id, generation) {
+            self.runtime
+                .operation_ledger_mut()
+                .fail_generation(&key.workspace_id, key.generation);
+        }
+    }
+
+    /// M1-T11: cancels exactly the addressed real background operation.
+    ///
+    /// Only an [`OperationId`] leads here. Its record supplies the captured
+    /// workspace, generation and worker correlation id. For the three kinds the
+    /// worker can stop (`SftpTransfer`, `SftpDelete`, `MonitorLog`) the matching
+    /// cancellation command is sent for that record only. Running kinds without
+    /// a cancellation command return [`OperationCancelOutcome::NotCancellable`]
+    /// without changing state; past-boundary and terminal records are reported
+    /// without being rewritten. No active tab or display name is consulted.
+    pub fn cancel_background_operation(
+        &mut self,
+        operation_id: &OperationId,
+    ) -> OperationCancelOutcome {
+        let Some(record) = self.runtime.operation_ledger().get(operation_id).cloned() else {
+            return OperationCancelOutcome::NotFound;
+        };
+        let outcome = self.runtime.operation_ledger_mut().cancel(operation_id);
+        if outcome == OperationCancelOutcome::Cancelled {
+            let Some(request_id) = record.request_id else {
+                return outcome;
+            };
+            if let Some(worker) = self.real_ssh.worker.as_ref() {
+                let host_id = record.workspace_id.as_str().to_string();
+                let generation = record.generation.get();
+                let request = request_id.get();
+                let _ = match record.kind {
+                    BackgroundOperationKind::SftpTransfer => {
+                        worker.send(SshCommand::SftpTransferCancel {
+                            host_id,
+                            generation,
+                            transfer_id: request,
+                        })
+                    }
+                    BackgroundOperationKind::SftpDelete => {
+                        worker.send(SshCommand::SftpDeleteCancel {
+                            host_id,
+                            generation,
+                            task_id: request,
+                        })
+                    }
+                    BackgroundOperationKind::MonitorLog => {
+                        worker.send(SshCommand::MonitorLogStop {
+                            host_id,
+                            generation,
+                            log_id: request,
+                        })
+                    }
+                    _ => false,
+                };
+            }
+        }
+        outcome
+    }
+
+    /// M1-T11: read-only view of the real background ownership ledger
+    /// (diagnostics and integration tests; contains no secrets).
+    pub fn background_operation_ledger(&self) -> &crate::m1::task_ownership::OperationLedger {
+        self.runtime.operation_ledger()
+    }
+
+    /// M1-T11: complete close lifecycle for one captured real workspace
+    /// generation.
+    ///
+    /// Order: cancel this workspace's owned operations via their OperationIds
+    /// (which sends transfer/delete/log cancels for the captured generation),
+    /// ask the worker to disconnect only that workspace/generation, drop its UI
+    /// projection (screens, SFTP, transfers, editor, monitor, prompts), then
+    /// release its runtime records (pending events, target registration, task
+    /// registry, ownership ledger). Another workspace or terminal is untouched.
+    pub fn close_real_workspace_for_generation(&mut self, host_id: &str, generation: u64) -> bool {
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return false;
+        };
+        if ws.generation != generation {
+            return false;
+        }
+        let (Ok(wid), Ok(target_generation)) = (
+            WorkspaceId::new(host_id),
+            ConnectionGeneration::new(generation),
+        ) else {
+            return false;
+        };
+        let terminal_ids: Vec<String> = ws.terminal_requests.keys().cloned().collect();
+        let display_name = ws.display_name.clone();
+        let active_ids: Vec<OperationId> = self
+            .runtime
+            .operation_ledger()
+            .operations_for_generation(&wid, target_generation)
+            .into_iter()
+            .filter(|op| op.is_active())
+            .map(|op| op.operation_id.clone())
+            .collect();
+        for operation_id in active_ids {
+            self.cancel_background_operation(&operation_id);
+        }
+        if let Some(worker) = self.real_ssh.worker.as_ref() {
+            let _ = worker.send(SshCommand::Disconnect {
+                host_id: host_id.to_string(),
+                generation,
+            });
+        }
+        self.real_ssh.workspaces.remove(host_id);
+        for terminal_id in terminal_ids {
+            self.real_ssh.screens.remove(&terminal_id);
+        }
+        if self
+            .real_ssh
+            .auth_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.workspace_id == host_id)
+        {
+            self.real_ssh.auth_prompt = None;
+        }
+        if self
+            .real_ssh
+            .hostkey_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.workspace_id == host_id)
+        {
+            self.real_ssh.hostkey_prompt = None;
+        }
+        if self
+            .real_ssh
+            .ki_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.host_id == host_id)
+        {
+            self.real_ssh.ki_prompt = None;
+        }
+        if self
+            .real_ssh
+            .focus
+            .as_ref()
+            .is_some_and(|(host, _)| host == host_id)
+        {
+            self.real_ssh.focus = None;
+        }
+        self.real_ssh.sftp.remove(host_id);
+        if self
+            .real_ssh
+            .remote_clipboard
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.host_id == host_id)
+        {
+            self.real_ssh.remote_clipboard = None;
+        }
+        if self
+            .real_ssh
+            .transfer_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.host_id == host_id)
+        {
+            self.real_ssh.transfer_dialog = None;
+        }
+        self.real_ssh
+            .transfer_conflicts
+            .retain(|conflict| conflict.host_id != host_id);
+        self.real_ssh
+            .transfers
+            .retain(|task| task.host_id != host_id);
+        if self
+            .real_ssh
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.host_id == host_id)
+        {
+            self.real_ssh.editor = None;
+        }
+        if self
+            .real_ssh
+            .editor_loading
+            .as_ref()
+            .is_some_and(|loading| loading.host_id == host_id)
+        {
+            self.real_ssh.editor_loading = None;
+        }
+        if self
+            .real_ssh
+            .edit_conflict
+            .as_ref()
+            .is_some_and(|conflict| conflict.host_id == host_id)
+        {
+            self.real_ssh.edit_conflict = None;
+        }
+        if self
+            .real_ssh
+            .edit_save_as
+            .as_ref()
+            .is_some_and(|save_as| save_as.host_id == host_id)
+        {
+            self.real_ssh.edit_save_as = None;
+        }
+        if self
+            .real_ssh
+            .fs_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.host_id == host_id)
+        {
+            self.real_ssh.fs_dialog = None;
+        }
+        self.real_ssh.deletes.retain(|task| task.host_id != host_id);
+        self.real_ssh.monitor_hosts.remove(host_id);
+        self.real_ssh.monitor_configs.remove(host_id);
+        if self
+            .real_ssh
+            .monitor_signal_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.host_id == host_id)
+        {
+            self.real_ssh.monitor_signal_dialog = None;
+        }
+        self.runtime.close_workspace(host_id);
+        if self.active_host.as_deref() == Some(host_id) {
+            let next = self.runtime.workspace_ids().first().cloned();
+            self.active_host = next;
+            self.pending_focus_terminal = false;
+        }
+        self.set_notice(
+            NoticeKind::Info,
+            format!("已关闭工作区「{display_name}」并释放其所属后台任务。"),
+        );
+        true
+    }
+
+    /// M1-T11: closes every real workspace through the owned close path.
+    /// Called from the app exit hooks and idempotent: after the first call
+    /// there are no real workspaces or owned operation records left to close.
+    pub fn shutdown_real_background_work(&mut self) {
+        let workspaces: Vec<(String, u64)> = self
+            .real_ssh
+            .workspaces
+            .iter()
+            .map(|(host_id, ws)| (host_id.clone(), ws.generation))
+            .collect();
+        for (host_id, generation) in workspaces {
+            self.close_real_workspace_for_generation(&host_id, generation);
+        }
+        let leftover: Vec<WorkspaceId> = self
+            .runtime
+            .operation_ledger()
+            .iter()
+            .map(|op| op.workspace_id.clone())
+            .collect();
+        for workspace_id in leftover {
+            self.runtime
+                .operation_ledger_mut()
+                .close_workspace(&workspace_id);
+        }
+    }
+
     fn handle_real_ssh_event(&mut self, _ctx: &egui::Context, event: SshEvent) {
         match event {
             SshEvent::Status {
@@ -1001,6 +1277,13 @@ impl TermPierApp {
                     }
                 }
                 if matches!(status, SshStatus::Connected) {
+                    if let Some(key) = OperationKey::generation(&host_id, generation) {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::Connect,
+                            true,
+                        );
+                    }
                     self.real_sftp_on_connected(&host_id, generation);
                     if let Some(config_host_id) = self
                         .real_ssh
@@ -1014,6 +1297,10 @@ impl TermPierApp {
                     status,
                     SshStatus::Interrupted { .. } | SshStatus::Failed { .. } | SshStatus::Closed
                 ) {
+                    // Connection lost: every still-active operation of this exact
+                    // workspace generation is failed; other workspaces/generations
+                    // stay untouched.
+                    self.real_background_operations_failed(&host_id, generation);
                     if let Some(ws) = self.real_ssh.workspaces.get(&host_id) {
                         if ws.generation == generation {
                             let reason = super::real_ssh::status_text(&status);
@@ -1067,6 +1354,13 @@ impl TermPierApp {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                    let channel = ChannelId::new(terminal_id.as_str()).ok();
+                    let ledger = self.runtime.operation_ledger_mut();
+                    ledger.finish_request(&key, BackgroundOperationKind::OpenTerminal, true);
+                    // The opened terminal is now a long-lived owned channel.
+                    ledger.begin(key, BackgroundOperationKind::TerminalStream, channel);
+                }
                 let pending = self.real_ssh.workspaces.get_mut(&host_id).and_then(|ws| {
                     if ws.connecting_request == Some(request_id) {
                         ws.connecting_request = None;
@@ -1114,6 +1408,13 @@ impl TermPierApp {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                    self.runtime.operation_ledger_mut().finish_request(
+                        &key,
+                        BackgroundOperationKind::OpenTerminal,
+                        false,
+                    );
+                }
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
                     ws.pending_opens.remove(&request_id);
                     if ws.connecting_request == Some(request_id) {
@@ -1158,6 +1459,17 @@ impl TermPierApp {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                if let (Some(key), Ok(channel)) = (
+                    OperationKey::generation(&host_id, generation),
+                    ChannelId::new(terminal_id.as_str()),
+                ) {
+                    self.runtime.operation_ledger_mut().finish_channel(
+                        &key.workspace_id,
+                        &channel,
+                        BackgroundOperationKind::TerminalStream,
+                        true,
+                    );
+                }
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
                     ws.read_only.insert(terminal_id.clone());
                 }
@@ -1187,6 +1499,7 @@ impl TermPierApp {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                self.real_background_operations_failed(&host_id, generation);
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
                     ws.status = SshStatus::Interrupted {
                         reason: reason.clone(),
@@ -1396,17 +1709,26 @@ impl TermPierApp {
             .insert(request_id, PendingOpen { cols, rows });
         // Keep the previous behavior: a missing worker leaves the pending open
         // recorded; the command uses the captured generation, not a later one.
-        let Some(worker) = self.real_ssh.worker.as_ref() else {
-            return;
-        };
-        let _ = worker.send(SshCommand::OpenTerminal {
-            host_id: host_id.to_string(),
-            generation,
-            terminal_id,
-            request_id,
-            cols,
-            rows,
+        let terminal_channel = ChannelId::new(terminal_id.as_str()).ok();
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::OpenTerminal {
+                host_id: host_id.to_string(),
+                generation,
+                terminal_id: terminal_id.clone(),
+                request_id,
+                cols,
+                rows,
+            })
         });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+                self.runtime.operation_ledger_mut().begin(
+                    key,
+                    BackgroundOperationKind::OpenTerminal,
+                    terminal_channel,
+                );
+            }
+        }
     }
 
     pub(super) fn real_ssh_close_terminal(&mut self, host_id: &str, terminal_id: &str) {

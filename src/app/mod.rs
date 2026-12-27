@@ -2644,6 +2644,20 @@ impl eframe::App for TermPierApp {
             FocusRegion::Other
         };
     }
+
+    /// M1-T11: eframe exit hook. Cancels and releases only the real
+    /// workspace generations that this app owns, then lets the worker drop.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_real_background_work();
+    }
+}
+
+impl Drop for TermPierApp {
+    fn drop(&mut self) {
+        // Also covers exits that do not pass through eframe::App::on_exit
+        // (tests, startup recovery wrapper). The shutdown path is idempotent.
+        self.shutdown_real_background_work();
+    }
 }
 
 #[cfg(test)]

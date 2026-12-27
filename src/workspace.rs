@@ -7,9 +7,10 @@
 //! applied to the exact session that issued it.
 
 use crate::demo;
-use crate::m1::ids::{ConnectionGeneration, OperationId, RequestId, WorkspaceId};
-use crate::m1::lifecycle::{TaskCancelOutcome, TaskRegistry, TaskState};
+use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, RequestId, WorkspaceId};
+use crate::m1::lifecycle::{TaskCancelOutcome, TaskRegistry, TaskState, WorkspaceCloseReport};
 use crate::m1::target::{GenerationRegistry, TargetOutcome, TargetSnapshot};
+use crate::m1::task_ownership::{OperationLedger, OwnershipCloseReport};
 use crate::model::new_id;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -210,6 +211,8 @@ pub struct Runtime {
     target_registry: GenerationRegistry,
     /// M1-04 in-memory task ownership. Deliberately never persisted/replayed.
     task_registry: TaskRegistry,
+    /// M1-T11 in-memory ownership for real SSH/SFTP/transfer/monitor work.
+    operation_ledger: OperationLedger,
 }
 
 impl Default for Runtime {
@@ -227,6 +230,7 @@ impl Runtime {
             next_request_id: 1,
             target_registry: GenerationRegistry::new(),
             task_registry: TaskRegistry::new(),
+            operation_ledger: OperationLedger::new(),
         }
     }
 
@@ -257,6 +261,9 @@ impl Runtime {
             applied_events: 0,
         };
         let wid = runtime_workspace_id(host_id);
+        // A re-opened workspace must not inherit ownership records from an
+        // earlier runtime that used the same host id.
+        self.operation_ledger.close_workspace(&wid);
         self.target_registry.unregister(&wid);
         self.target_registry
             .register(&wid, ConnectionGeneration::FIRST)
@@ -413,6 +420,10 @@ impl Runtime {
                 Some(ws.terminals[next].id.clone())
             };
         }
+        if let (Ok(wid), Ok(channel)) = (WorkspaceId::new(host_id), ChannelId::new(terminal_id)) {
+            // M1-T11: closing this page releases only operations bound to it.
+            self.operation_ledger.close_terminal(&wid, &channel);
+        }
         true
     }
 
@@ -422,9 +433,22 @@ impl Runtime {
         if !ws.terminals.iter().any(|t| t.id == keep_id) {
             return None;
         }
+        let removed: Vec<String> = ws
+            .terminals
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id.clone())
+            .collect();
         let before = ws.terminals.len();
         ws.terminals.retain(|t| t.id == keep_id);
         ws.active_terminal = Some(keep_id.to_string());
+        if let Ok(wid) = WorkspaceId::new(host_id) {
+            for terminal_id in &removed {
+                if let Ok(channel) = ChannelId::new(terminal_id.as_str()) {
+                    self.operation_ledger.close_terminal(&wid, &channel);
+                }
+            }
+        }
         Some(before - 1)
     }
 
@@ -467,6 +491,8 @@ impl Runtime {
         // M1-04: reconnect invalidates only old-generation work records; it
         // never replays their results and other workspaces are untouched.
         self.task_registry
+            .invalidate_generations_before(&wid, generation);
+        self.operation_ledger
             .invalidate_generations_before(&wid, generation);
         let ws = self.workspaces.get_mut(host_id)?;
         ws.generation = generation.get();
@@ -511,6 +537,73 @@ impl Runtime {
     /// Mutable task entry point for real runtime operations/tests.
     pub fn task_registry_mut(&mut self) -> &mut TaskRegistry {
         &mut self.task_registry
+    }
+
+    /// M1-T11 ownership ledger for real background operations.
+    pub fn operation_ledger(&self) -> &OperationLedger {
+        &self.operation_ledger
+    }
+
+    /// Mutable ownership ledger entry point used by the real SSH paths.
+    pub fn operation_ledger_mut(&mut self) -> &mut OperationLedger {
+        &mut self.operation_ledger
+    }
+
+    /// M1-T11: aligns the target registry with the generation a real SSH
+    /// workspace entered (initial 1 or an incremented reconnect), then
+    /// invalidates older-generation task and ownership records. It never moves
+    /// a registered generation backwards.
+    pub fn sync_real_generation(&mut self, host_id: &str, generation: u64) -> bool {
+        let (Ok(wid), Ok(target)) = (
+            WorkspaceId::new(host_id),
+            ConnectionGeneration::new(generation),
+        ) else {
+            return false;
+        };
+        loop {
+            match self.target_registry.current(&wid) {
+                Some(current) if current == target => break,
+                Some(current) if current < target => {
+                    if self.target_registry.reconnect(&wid).is_err() {
+                        return false;
+                    }
+                }
+                Some(_) => return false,
+                None => {
+                    if self.target_registry.register(&wid, target).is_err() {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        self.task_registry
+            .invalidate_generations_before(&wid, target);
+        self.operation_ledger
+            .invalidate_generations_before(&wid, target);
+        true
+    }
+
+    /// M1-T11: closes one runtime workspace on the owning side. Pending events
+    /// for it are dropped, its target generation is unregistered, and its task
+    /// and operation records are released. Other workspaces are untouched.
+    /// Returns the task and ownership close reports when the workspace existed.
+    pub fn close_workspace(
+        &mut self,
+        host_id: &str,
+    ) -> Option<(WorkspaceCloseReport, OwnershipCloseReport)> {
+        let wid = WorkspaceId::new(host_id).ok()?;
+        if !self.workspaces.contains_key(host_id) {
+            return None;
+        }
+        self.workspaces.remove(host_id);
+        self.order.retain(|id| id != host_id);
+        self.pending
+            .retain(|pending| pending.event.host_id != host_id);
+        self.target_registry.unregister(&wid);
+        let tasks = self.task_registry.close_workspace(&wid);
+        let operations = self.operation_ledger.close_workspace(&wid);
+        Some((tasks, operations))
     }
 
     fn next_request(&mut self) -> u64 {

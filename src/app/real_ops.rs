@@ -2,6 +2,7 @@
 //! and a UTF-8 text editor with baseline conflict protection and Save As.
 
 use super::*;
+use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_ops::{
     RemoteTextDocument, RemoteTextSnapshot, SftpDeleteSummary, SftpFsAction, SftpFsOutcome,
     SftpPathExpectation, SftpSaveConflictKind, SftpTextSaveRequest,
@@ -174,15 +175,33 @@ impl TermPierApp {
         request_id: u64,
         action: SftpFsAction,
     ) -> bool {
-        let Some(worker) = self.real_ssh.worker.as_ref() else {
-            return false;
+        let kind = match &action {
+            SftpFsAction::OpenText { .. } => BackgroundOperationKind::SftpReadText,
+            SftpFsAction::SaveText { .. } => BackgroundOperationKind::SftpSaveText,
+            SftpFsAction::PrepareDelete { .. } => BackgroundOperationKind::SftpPrepareDelete,
+            SftpFsAction::Mkdir { .. }
+            | SftpFsAction::CreateFile { .. }
+            | SftpFsAction::Rename { .. }
+            | SftpFsAction::SetPermissions { .. } => BackgroundOperationKind::SftpFsMutation,
         };
-        worker.send(SshCommand::SftpFsOp {
-            host_id: host_id.to_string(),
-            generation,
-            request_id,
-            action,
-        })
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::SftpFsOp {
+                host_id: host_id.to_string(),
+                generation,
+                request_id,
+                action,
+            })
+        });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+                let ledger = self.runtime.operation_ledger_mut();
+                let operation = ledger.begin(key, kind, None);
+                if kind.crosses_irreversible_boundary_on_send() {
+                    ledger.mark_past_cancel_boundary(&operation);
+                }
+            }
+        }
+        sent
     }
 
     pub(super) fn real_ops_open_editor(&mut self, host_id: &str, path: &str, reload: bool) {
@@ -510,6 +529,18 @@ impl TermPierApp {
                 {
                     return;
                 }
+                if let Some(key) = OperationKey::request(&host_id, generation, task_id) {
+                    let ledger = self.runtime.operation_ledger_mut();
+                    if result.cancelled {
+                        ledger.cancel_request(&key, BackgroundOperationKind::SftpDelete);
+                    } else {
+                        ledger.finish_request(
+                            &key,
+                            BackgroundOperationKind::SftpDelete,
+                            result.failures.is_empty(),
+                        );
+                    }
+                }
                 if let Some(task) = self
                     .real_ssh
                     .deletes
@@ -552,6 +583,18 @@ impl TermPierApp {
         request_id: u64,
         outcome: SftpFsOutcome,
     ) {
+        // M1-T11: the response completes exactly the request recorded for this
+        // workspace generation and numeric request id. Cancelled/already
+        // settled records are not overwritten by a late response.
+        if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+            let success = !matches!(
+                outcome,
+                SftpFsOutcome::Error { .. } | SftpFsOutcome::SaveConflict { .. }
+            );
+            self.runtime
+                .operation_ledger_mut()
+                .finish_request_any(&key, success);
+        }
         // 1. A text-load request (open/reload).
         if self
             .real_ssh
@@ -956,12 +999,29 @@ impl TermPierApp {
                     });
                 });
             if cancel {
-                if let Some(worker) = self.real_ssh.worker.as_ref() {
-                    let _ = worker.send(SshCommand::SftpDeleteCancel {
-                        host_id: task.host_id.clone(),
-                        generation: task.generation,
-                        task_id: task.task_id,
-                    });
+                let mut cancelled_via_owned = false;
+                if let Some(key) =
+                    OperationKey::request(&task.host_id, task.generation, task.task_id)
+                {
+                    if let Some(operation_id) = self
+                        .runtime
+                        .operation_ledger()
+                        .active_request_id(&key, BackgroundOperationKind::SftpDelete)
+                    {
+                        cancelled_via_owned = matches!(
+                            self.cancel_background_operation(&operation_id),
+                            OperationCancelOutcome::Cancelled
+                        );
+                    }
+                }
+                if !cancelled_via_owned {
+                    if let Some(worker) = self.real_ssh.worker.as_ref() {
+                        let _ = worker.send(SshCommand::SftpDeleteCancel {
+                            host_id: task.host_id.clone(),
+                            generation: task.generation,
+                            task_id: task.task_id,
+                        });
+                    }
                 }
             }
             if clear {
@@ -1513,6 +1573,15 @@ impl TermPierApp {
                                     expected,
                                 });
                                 if sent {
+                                    if let Some(key) =
+                                        OperationKey::request(&host_id, generation, task_id)
+                                    {
+                                        self.runtime.operation_ledger_mut().begin(
+                                            key,
+                                            BackgroundOperationKind::SftpDelete,
+                                            None,
+                                        );
+                                    }
                                     self.real_ssh.deletes.push(DeleteTaskUi {
                                         task_id,
                                         host_id: host_id.clone(),

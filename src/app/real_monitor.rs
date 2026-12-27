@@ -4,6 +4,7 @@
 
 use super::widgets::chip;
 use super::*;
+use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::monitor::{
     self, DockerAvailability, DockerStat, MonitorContainersData, MonitorFastData, MonitorLogSource,
     MonitorProcessesData, MonitorSystemData, MonitorUpdateState, ProcessIdentity,
@@ -186,18 +187,35 @@ impl TermPierApp {
         entry
     }
 
-    fn send_monitor_config(&self, host_id: &str, config: MonitorUiConfig) {
+    fn send_monitor_config(&mut self, host_id: &str, config: MonitorUiConfig) {
         let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
             return;
         };
-        if let Some(worker) = self.real_ssh.worker.as_ref() {
-            let _ = worker.send(SshCommand::MonitorConfigure {
+        let generation = ws.generation;
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::MonitorConfigure {
                 host_id: host_id.to_string(),
-                generation: ws.generation,
+                generation,
                 visible: config.visible,
                 processes_expanded: config.processes_expanded,
                 containers_expanded: config.containers_expanded,
-            });
+            })
+        });
+        if !sent {
+            return;
+        }
+        if let Some(key) = OperationKey::generation(host_id, generation) {
+            let ledger = self.runtime.operation_ledger_mut();
+            if config.visible {
+                if ledger
+                    .active_request_id(&key, BackgroundOperationKind::MonitorSubscription)
+                    .is_none()
+                {
+                    ledger.begin(key, BackgroundOperationKind::MonitorSubscription, None);
+                }
+            } else {
+                ledger.finish_request(&key, BackgroundOperationKind::MonitorSubscription, true);
+            }
         }
     }
 
@@ -358,14 +376,21 @@ impl TermPierApp {
             SshEvent::MonitorDockerStats {
                 host_id,
                 generation,
+                request_id,
                 captured_at_ms,
                 ok,
                 error,
                 data,
-                ..
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                    self.runtime.operation_ledger_mut().finish_request(
+                        &key,
+                        BackgroundOperationKind::MonitorDockerStats,
+                        ok,
+                    );
                 }
                 let ui = self.host_monitor_mut(&host_id, generation);
                 ui.docker_stats_pending = false;
@@ -388,6 +413,13 @@ impl TermPierApp {
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                    self.runtime.operation_ledger_mut().finish_request(
+                        &key,
+                        BackgroundOperationKind::MonitorSignal,
+                        outcome == ProcessSignalOutcome::Accepted,
+                    );
                 }
                 let Some(ui) = self.real_ssh.monitor_hosts.get_mut(&host_id) else {
                     return;
@@ -464,6 +496,18 @@ impl TermPierApp {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                if let Some(key) = OperationKey::request(&host_id, generation, log_id) {
+                    let ledger = self.runtime.operation_ledger_mut();
+                    if stopped {
+                        ledger.cancel_request(&key, BackgroundOperationKind::MonitorLog);
+                    } else {
+                        ledger.finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorLog,
+                            error.is_none(),
+                        );
+                    }
+                }
                 if let Some(ui) = self.real_ssh.monitor_hosts.get_mut(&host_id) {
                     if let Some(log) = ui.log.as_mut() {
                         if log.log_id == log_id {
@@ -509,19 +553,26 @@ impl TermPierApp {
             return;
         };
         let request_id = self.next_ssh_request_id();
-        if let Some(worker) = self.real_ssh.worker.as_ref() {
-            if worker.send(SshCommand::MonitorDockerStats {
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::MonitorDockerStats {
                 host_id: host_id.to_string(),
                 generation,
                 request_id,
-            }) {
-                if let Some(ui) = self.real_ssh.monitor_hosts.get_mut(host_id) {
-                    ui.docker_stats_pending = true;
-                    ui.docker_stats_error = None;
-                }
+            })
+        });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+                self.runtime.operation_ledger_mut().begin(
+                    key,
+                    BackgroundOperationKind::MonitorDockerStats,
+                    None,
+                );
+            }
+            if let Some(ui) = self.real_ssh.monitor_hosts.get_mut(host_id) {
+                ui.docker_stats_pending = true;
+                ui.docker_stats_error = None;
             }
         }
-        let _ = request_id;
     }
 
     fn real_monitor_start_log(&mut self, host_id: &str, source: MonitorLogSource) {
@@ -535,20 +586,35 @@ impl TermPierApp {
         };
         let log_id = self.next_ssh_request_id();
         // UI shows one active log per host; stop any previous active stream first.
-        if let Some(old) = self
+        let old_log = self
             .real_ssh
             .monitor_hosts
             .get(host_id)
             .and_then(|ui| ui.log.as_ref())
             .filter(|log| !log.finished)
-            .map(|log| log.log_id)
-        {
-            if let Some(worker) = self.real_ssh.worker.as_ref() {
-                let _ = worker.send(SshCommand::MonitorLogStop {
-                    host_id: host_id.to_string(),
-                    generation,
-                    log_id: old,
-                });
+            .map(|log| log.log_id);
+        if let Some(old) = old_log {
+            let mut cancelled_via_owned = false;
+            if let Some(key) = OperationKey::request(host_id, generation, old) {
+                if let Some(operation_id) = self
+                    .runtime
+                    .operation_ledger()
+                    .active_request_id(&key, BackgroundOperationKind::MonitorLog)
+                {
+                    cancelled_via_owned = matches!(
+                        self.cancel_background_operation(&operation_id),
+                        OperationCancelOutcome::Cancelled
+                    );
+                }
+            }
+            if !cancelled_via_owned {
+                if let Some(worker) = self.real_ssh.worker.as_ref() {
+                    let _ = worker.send(SshCommand::MonitorLogStop {
+                        host_id: host_id.to_string(),
+                        generation,
+                        log_id: old,
+                    });
+                }
             }
         }
         let label = source.label();
@@ -559,6 +625,13 @@ impl TermPierApp {
                 log_id,
                 source: source.clone(),
             }) {
+                if let Some(key) = OperationKey::request(host_id, generation, log_id) {
+                    self.runtime.operation_ledger_mut().begin(
+                        key,
+                        BackgroundOperationKind::MonitorLog,
+                        None,
+                    );
+                }
                 let ui = self.host_monitor_mut(host_id, generation);
                 ui.log = Some(MonitorLogUi {
                     log_id,
@@ -595,12 +668,27 @@ impl TermPierApp {
             .filter(|log| !log.finished)
             .cloned()
         {
-            if let Some(worker) = self.real_ssh.worker.as_ref() {
-                let _ = worker.send(SshCommand::MonitorLogStop {
-                    host_id: host_id.to_string(),
-                    generation,
-                    log_id: log.log_id,
-                });
+            let mut cancelled_via_owned = false;
+            if let Some(key) = OperationKey::request(host_id, generation, log.log_id) {
+                if let Some(operation_id) = self
+                    .runtime
+                    .operation_ledger()
+                    .active_request_id(&key, BackgroundOperationKind::MonitorLog)
+                {
+                    cancelled_via_owned = matches!(
+                        self.cancel_background_operation(&operation_id),
+                        OperationCancelOutcome::Cancelled
+                    );
+                }
+            }
+            if !cancelled_via_owned {
+                if let Some(worker) = self.real_ssh.worker.as_ref() {
+                    let _ = worker.send(SshCommand::MonitorLogStop {
+                        host_id: host_id.to_string(),
+                        generation,
+                        log_id: log.log_id,
+                    });
+                }
             }
         }
     }
@@ -699,6 +787,12 @@ impl TermPierApp {
             identity: identity.clone(),
         }) {
             return false;
+        }
+        if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+            let ledger = self.runtime.operation_ledger_mut();
+            let operation = ledger.begin(key, BackgroundOperationKind::MonitorSignal, None);
+            // A sent signal cannot be recalled; only report its result.
+            ledger.mark_past_cancel_boundary(&operation);
         }
         let ui = self.host_monitor_mut(host_id, generation);
         ui.awaiting_signal = Some(AwaitingSignalUi {
