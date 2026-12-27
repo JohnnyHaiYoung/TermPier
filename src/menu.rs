@@ -6,8 +6,9 @@
 
 use crate::config::ConfigState;
 use crate::demo;
+use crate::m1::actions::ActionId;
 use crate::model::*;
-use crate::shortcuts::Platform;
+use crate::shortcuts::{action_ids, Platform};
 use crate::ssh::SftpEntryKind;
 use crate::workspace::Runtime;
 
@@ -247,6 +248,28 @@ pub enum MenuAction {
     ResetLayoutForHost {
         host_id: String,
     },
+}
+
+impl MenuAction {
+    /// M1-07 shared application action for the menu entries whose real
+    /// executor is already registered. Parameterised variants keep their
+    /// captured target (`host_id`, `terminal_id`); the adapter in
+    /// `app::TermPierApp` forwards that target to the same registered
+    /// executor the keyboard shortcut uses.
+    ///
+    /// TODO(M1-07 follow-up): migrate the remaining menu-only actions
+    /// (clear, rename, SFTP, layout, ...) to registered `ActionDefinition`s
+    /// and reuse `ActionRegistry::evaluate` for `build_menu` availability.
+    /// Until then those entries still call the existing menu handler
+    /// directly; only the two terminal entries below share the registry.
+    pub fn shared_action_id(&self) -> Option<ActionId> {
+        let id = match self {
+            MenuAction::CopyTerminal { .. } => action_ids::TERMINAL_NEW,
+            MenuAction::CloseTerminal { .. } => action_ids::TERMINAL_CLOSE,
+            _ => return None,
+        };
+        Some(ActionId::new(id).expect("static application action id is valid"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -31,11 +31,15 @@ use crate::config::{
 };
 use crate::demo;
 use crate::layout::{self, Side};
+use crate::m1::actions::{
+    ActionContext, ActionDefinition, ActionId, ActionInvocation, ActionOutcome, ActionOutput,
+    ActionRegistry, ActionResult, ActionResultKind, ActionTrigger, ActionTriggers, ShortcutChord,
+};
 use crate::m1::settings::{SettingsDismissReason, SettingsDraft, SettingsSavedEvent};
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
 use crate::shortcuts::{
-    self, ClipboardEventKind, FocusRegion, Key, KeyInput, Platform, ShortcutAction,
+    self, action_ids, ClipboardEventKind, FocusRegion, Key, KeyInput, Platform, ShortcutAction,
 };
 use crate::store::{Profile, Store, StoreError};
 use crate::theme::{self, FontInstall, Palette};
@@ -44,7 +48,7 @@ use eframe::CreationContext;
 use egui::{Context, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// M1-01：数据库产品入口已退出 1.0 界面。旧数据库配置数据与 `Mode::Database`
@@ -100,6 +104,8 @@ pub struct TermPierApp {
     pub(super) profile: Profile,
     pub(super) demo: bool,
     pub(super) platform: Platform,
+    /// M1-07 application-level action registry and dispatch observability.
+    actions: AppActionRuntime,
     pub(super) runtime: Runtime,
     pub(super) mode: Mode,
     pub(super) settings: Settings,
@@ -248,6 +254,186 @@ pub(super) enum DeleteConfirmOutcome {
     Rejected(String),
 }
 
+// ---------------------------------------------------------------------------
+// M1-07 application action registry
+// ---------------------------------------------------------------------------
+
+/// One real dispatch observed through the application-level action registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionDispatchRecord {
+    pub action: ActionId,
+    pub trigger: ActionTrigger,
+    pub result: ActionResultKind,
+}
+
+/// Static metadata for one registered application action.
+struct AppActionSpec {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    /// Entry points wired through the registry **today**. Toolbar/settings
+    /// buttons and the tab +/- buttons still call their old direct methods,
+    /// so `Button` is intentionally not claimed as migrated yet.
+    triggers: ActionTriggers,
+    windows_linux: &'static [&'static str],
+    macos: &'static [&'static str],
+}
+
+/// The seven actions that have a real implementation today. `terminal.find`
+/// is deliberately absent: Ctrl+Shift+F is still routed to its honest
+/// "尚未实现" notice, but an action without a real executor must not be
+/// registered or offered in a savable shortcut draft.
+fn app_action_specs() -> [AppActionSpec; 7] {
+    let shortcut = ActionTriggers::SHORTCUT;
+    let shortcut_and_menu = ActionTriggers::SHORTCUT.union(ActionTriggers::MENU);
+    [
+        AppActionSpec {
+            id: action_ids::SETTINGS_OPEN,
+            label: "打开设置",
+            description: "打开设置窗口",
+            triggers: shortcut,
+            windows_linux: &["Ctrl+,"],
+            macos: &["Meta+,"],
+        },
+        AppActionSpec {
+            id: action_ids::TERMINAL_NEW,
+            label: "同主机新终端（复制终端）",
+            description: "在同一主机内新建独立终端页签，不复制输入或输出",
+            triggers: shortcut_and_menu,
+            windows_linux: &["Ctrl+Shift+T"],
+            macos: &["Meta+T"],
+        },
+        AppActionSpec {
+            id: action_ids::TERMINAL_CLOSE,
+            label: "关闭当前页签",
+            description: "关闭当前终端页签或当前普通编辑页",
+            triggers: shortcut_and_menu,
+            windows_linux: &["Ctrl+Shift+W", "Ctrl+W"],
+            macos: &["Meta+W"],
+        },
+        AppActionSpec {
+            id: action_ids::TERMINAL_COPY,
+            label: "复制终端所选文本",
+            description: "复制真实终端当前屏幕选中的文本",
+            triggers: shortcut,
+            windows_linux: &["Ctrl+Shift+C"],
+            macos: &["Meta+C"],
+        },
+        AppActionSpec {
+            id: action_ids::TERMINAL_PASTE,
+            label: "粘贴终端文本（多行先预览）",
+            description: "向终端粘贴文本；多行粘贴先预览",
+            triggers: shortcut,
+            windows_linux: &["Ctrl+Shift+V"],
+            macos: &["Meta+V"],
+        },
+        AppActionSpec {
+            id: action_ids::TERMINAL_INTERRUPT,
+            label: "中断远端程序",
+            description: "向当前终端发送中断（Ctrl+C）",
+            triggers: shortcut,
+            windows_linux: &["Ctrl+C"],
+            macos: &["Ctrl+C"],
+        },
+        AppActionSpec {
+            id: action_ids::CONTEXT_MENU_OPEN,
+            label: "打开当前对象菜单",
+            description: "打开当前焦点对象（终端、分组或空白区）的上下文菜单",
+            triggers: shortcut,
+            windows_linux: &["Shift+F10"],
+            macos: &["Shift+F10"],
+        },
+    ]
+}
+
+/// Shared executor plumbing for the application-level registry.
+///
+/// [`crate::m1::actions::ActionExecutor`] is `Fn(&ActionContext)` and cannot
+/// borrow `TermPierApp`, so each registered executor is a command sink: it
+/// counts the run and enqueues the action id. The application drains that
+/// queue synchronously in the same dispatch call and runs the real UI-bound
+/// implementation via `execute_registered_action`. An `Executed` outcome is
+/// therefore only recorded when the real action ran.
+struct AppActionRuntime {
+    registry: ActionRegistry,
+    queue: Arc<Mutex<Vec<ActionId>>>,
+    executor_runs: Arc<Mutex<HashMap<ActionId, usize>>>,
+    log: Vec<ActionDispatchRecord>,
+}
+
+impl AppActionRuntime {
+    fn new() -> Self {
+        let queue: Arc<Mutex<Vec<ActionId>>> = Arc::new(Mutex::new(Vec::new()));
+        let executor_runs: Arc<Mutex<HashMap<ActionId, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut registry = ActionRegistry::new();
+        for spec in app_action_specs() {
+            let id = ActionId::new(spec.id).expect("application action id must be valid");
+            let queued_id = id.clone();
+            let counted_id = id.clone();
+            let queue_sink = Arc::clone(&queue);
+            let run_counter = Arc::clone(&executor_runs);
+            let mut builder = ActionDefinition::builder(id, spec.label)
+                .description(spec.description)
+                .triggers(spec.triggers)
+                .executor(move |_context| {
+                    *run_counter
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .entry(counted_id.clone())
+                        .or_insert(0) += 1;
+                    queue_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(queued_id.clone());
+                    Ok(ActionOutput::new("dispatched to application executor"))
+                });
+            for text in spec.windows_linux {
+                let chord = ShortcutChord::parse(text).expect("default shortcut must parse");
+                builder = builder.default_shortcut(Platform::WindowsLinux, chord);
+            }
+            for text in spec.macos {
+                let chord = ShortcutChord::parse(text).expect("default shortcut must parse");
+                builder = builder.default_shortcut(Platform::MacOs, chord);
+            }
+            registry
+                .register(builder.build())
+                .expect("application action registration must succeed");
+        }
+        Self {
+            registry,
+            queue,
+            executor_runs,
+            log: Vec::new(),
+        }
+    }
+
+    fn clear_queued(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn drain_queued(&self) -> Vec<ActionId> {
+        std::mem::take(
+            &mut *self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn runs(&self, action: &ActionId) -> usize {
+        self.executor_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(action)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 impl TermPierApp {
     pub fn new(cc: &CreationContext<'_>, run: RunConfig) -> InitResult<Self> {
         let fonts = theme::install_fonts(&cc.egui_ctx);
@@ -301,6 +487,7 @@ impl TermPierApp {
             profile: run.profile,
             demo: run.demo,
             platform: Platform::current(),
+            actions: AppActionRuntime::new(),
             runtime,
             mode: Mode::Ssh,
             settings,
@@ -693,145 +880,328 @@ impl TermPierApp {
         }
     }
 
+    // ------------------------------------------------- M1-07 action dispatch
+
+    /// Read-only view of the application-level M1-07 [`ActionRegistry`] used by
+    /// the real shortcut entry and the mapped menu entries. Diagnostics and
+    /// focused tests may call [`ActionRegistry::evaluate`]; entries must go
+    /// through the application dispatch path so the queued command is actually
+    /// executed.
+    pub fn action_registry(&self) -> &ActionRegistry {
+        &self.actions.registry
+    }
+
+    /// Recent dispatches that went through the application action registry
+    /// (newest last, capped at 128 entries).
+    pub fn action_dispatch_log(&self) -> &[ActionDispatchRecord] {
+        &self.actions.log
+    }
+
+    /// How many times the registered executor of `action` has run. Unknown or
+    /// IME-suppressed invocations never reach an executor.
+    pub fn action_executor_runs(&self, action: &ActionId) -> usize {
+        self.actions.runs(action)
+    }
+
+    /// Context facts every registered entry shares for one dispatch.
+    /// Permissions are empty today because no registered action requires a
+    /// capability; the future permission layer must fill this snapshot instead
+    /// of branching inside an entry adapter.
+    fn action_context(&self) -> ActionContext {
+        ActionContext::new().with_ime_composing(self.ime_composing)
+    }
+
+    /// The one application dispatch path shared by shortcuts and the adapted
+    /// menu entries. The registry decides every gate (unknown action, trigger
+    /// support, IME, permission, availability, confirmation) and runs the
+    /// registered executor; only an `Executed` outcome drains the command the
+    /// executor queued and runs the real UI-bound implementation.
+    fn dispatch_registered_action(
+        &mut self,
+        action: &ActionId,
+        trigger: ActionTrigger,
+        menu_action: Option<&MenuAction>,
+        ctx: &Context,
+    ) -> ActionOutcome {
+        // A registry executor enqueues the command. Drop anything a direct
+        // diagnostic dispatch may have left queued so stale commands never run
+        // on a later keyboard or menu entry.
+        self.actions.clear_queued();
+        let context = self.action_context();
+        let invocation = ActionInvocation::new(action.clone(), trigger);
+        let outcome = self.actions.registry.dispatch(&invocation, &context);
+        let queued = self.actions.drain_queued();
+        if matches!(outcome.result, ActionResult::Executed { .. }) {
+            for queued_action in queued {
+                self.execute_registered_action(&queued_action, trigger, menu_action, ctx);
+            }
+        }
+        self.actions.log.push(ActionDispatchRecord {
+            action: outcome.action.clone(),
+            trigger,
+            result: outcome.kind(),
+        });
+        const ACTION_LOG_LIMIT: usize = 128;
+        if self.actions.log.len() > ACTION_LOG_LIMIT {
+            self.actions.log.remove(0);
+        }
+        outcome
+    }
+
+    /// Translate a registry outcome into user-facing feedback. The executor
+    /// reports its own success notice; gates that stopped an action without
+    /// running it are surfaced here instead of pretending it worked.
+    fn report_action_outcome(&mut self, outcome: &ActionOutcome) {
+        match &outcome.result {
+            ActionResult::Failed { error } => {
+                self.set_notice(NoticeKind::Warn, error.message().to_string());
+            }
+            ActionResult::Unavailable { reason } => {
+                self.set_notice(NoticeKind::Info, reason.clone());
+            }
+            ActionResult::PermissionDenied { missing } => {
+                let missing = missing
+                    .iter()
+                    .map(|permission| permission.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                self.set_notice(
+                    NoticeKind::Warn,
+                    format!("当前没有执行该动作的权限：缺少 {missing}"),
+                );
+            }
+            ActionResult::ConfirmationRequired { prompt } => {
+                // No registered application action requires confirmation yet;
+                // never run the executor implicitly. A future confirmation
+                // dialog adapter consumes the prompt token explicitly.
+                self.set_notice(NoticeKind::Info, prompt.message.clone());
+            }
+            ActionResult::UnknownAction | ActionResult::TriggerNotSupported { .. } => {
+                self.set_notice(NoticeKind::Info, "该动作没有通过当前入口注册的有效执行器。");
+            }
+            ActionResult::Executed { .. }
+            | ActionResult::Cancelled
+            | ActionResult::ConfirmationInvalid
+            | ActionResult::SuppressedByIme => {}
+        }
+    }
+
+    /// Run the real implementation behind one registered action id. This is
+    /// the only body that mutates application state for an action; both the
+    /// shortcut entry and the adapted menu entry reach it through
+    /// `dispatch_registered_action`.
+    fn execute_registered_action(
+        &mut self,
+        action: &ActionId,
+        trigger: ActionTrigger,
+        menu_action: Option<&MenuAction>,
+        ctx: &Context,
+    ) {
+        match action.as_str() {
+            action_ids::SETTINGS_OPEN => self.open_settings(),
+            action_ids::TERMINAL_NEW => self.perform_new_terminal(trigger, menu_action, ctx),
+            action_ids::TERMINAL_CLOSE => self.perform_close_tab(trigger, menu_action),
+            action_ids::TERMINAL_COPY => self.perform_copy_terminal_text(ctx),
+            action_ids::TERMINAL_PASTE => self.perform_paste_terminal_text(),
+            action_ids::TERMINAL_INTERRUPT => self.perform_interrupt(),
+            action_ids::CONTEXT_MENU_OPEN => self.perform_open_context_menu(ctx),
+            _ => {}
+        }
+    }
+
+    fn perform_new_terminal(
+        &mut self,
+        trigger: ActionTrigger,
+        menu_action: Option<&MenuAction>,
+        ctx: &Context,
+    ) {
+        // The adapted menu entry captured an explicit host; the keyboard
+        // shortcut acts on the active workspace host.
+        if trigger == ActionTrigger::Menu {
+            if let Some(MenuAction::CopyTerminal { host_id }) = menu_action {
+                if let Some(id) = self.runtime.copy_terminal(host_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Success,
+                        format!("已复制终端：在同一主机内新建独立页签（{id}）。"),
+                    );
+                }
+                return;
+            }
+        }
+        if let Some(host) = self.active_workspace_host().map(str::to_string) {
+            if self.real_ssh.contains(&host) {
+                self.real_ssh_new_terminal(ctx, &host);
+            } else if let Some(id) = self.runtime.copy_terminal(&host) {
+                self.pending_focus_terminal = true;
+                self.set_notice(NoticeKind::Success, format!("已复制终端：在同一主机内新建独立页签（{id} 为演示页，不会复制输入或输出）。"));
+            }
+        } else {
+            self.set_notice(
+                NoticeKind::Info,
+                "当前没有打开的 SSH 工作区；真实 SSH 连接将在 B02 批次接入。",
+            );
+        }
+    }
+
+    fn perform_close_tab(&mut self, trigger: ActionTrigger, menu_action: Option<&MenuAction>) {
+        // The adapted menu entry captured an explicit tab; the keyboard
+        // shortcut closes the active terminal tab.
+        if trigger == ActionTrigger::Menu {
+            if let Some(MenuAction::CloseTerminal {
+                host_id,
+                terminal_id,
+            }) = menu_action
+            {
+                let title = self
+                    .runtime
+                    .workspace(host_id)
+                    .and_then(|w| w.terminal(terminal_id))
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "终端".to_string());
+                if self.runtime.close_terminal(host_id, terminal_id) {
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
+                    );
+                }
+                return;
+            }
+        }
+        let target = self
+            .active_workspace_host()
+            .map(str::to_string)
+            .and_then(|host| {
+                self.runtime
+                    .workspace(&host)
+                    .and_then(|ws| ws.active_terminal.clone())
+                    .map(|tid| (host, tid))
+            });
+        if let Some((host, tid)) = target {
+            if self.real_ssh.contains(&host) {
+                self.real_ssh_close_terminal(&host, &tid);
+            } else if let Some(ws) = self.runtime.workspace(&host) {
+                if let Some(title) = ws.terminal(&tid).map(|t| t.title.clone()) {
+                    self.runtime.close_terminal(&host, &tid);
+                    self.pending_focus_terminal = true;
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!("已关闭当前页签「{title}」；其余页签和主机保持不变。"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn perform_interrupt(&mut self) {
+        if self.real_terminal_focused().is_some() {
+            self.real_ssh_interrupt();
+            return;
+        }
+        let host = self.active_workspace_host().map(str::to_string);
+        if let Some(host) = host {
+            if let Some(ws) = self.runtime.workspace_mut(&host) {
+                if let Some(term) = ws.active_terminal_mut() {
+                    term.input.clear();
+                    term.lines.push(crate::workspace::TerminalLine::new(
+                        crate::workspace::LineKind::System,
+                        "^C",
+                    ));
+                    term.scroll_to_bottom = true;
+                }
+            }
+            self.set_notice(
+                NoticeKind::Info,
+                "已向演示终端发送中断（^C）；不涉及任何真实进程。",
+            );
+        }
+    }
+
+    fn perform_copy_terminal_text(&mut self, ctx: &Context) {
+        if self.real_ssh_copy_screen(ctx) {
+            return;
+        }
+        self.set_notice(
+            NoticeKind::Info,
+            "演示终端没有真实文本选区；复制/中断的快捷键路由已生效，真实终端复制随 B02 接入。",
+        );
+    }
+
+    fn perform_paste_terminal_text(&mut self) {
+        if self.real_terminal_focused().is_some() {
+            self.set_notice(
+                NoticeKind::Info,
+                "已接收到粘贴事件；B02 通过原生粘贴事件写入当前远端终端。".to_string(),
+            );
+            return;
+        }
+        self.set_notice(
+            NoticeKind::Info,
+            "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
+        );
+    }
+
+    fn perform_open_context_menu(&mut self, ctx: &Context) {
+        if self.open_menu.is_none() {
+            let pos = [ctx.screen_rect().center().x - 60.0, 140.0];
+            let target = if self.mode == Mode::Ssh {
+                match (
+                    self.active_workspace_host(),
+                    self.runtime
+                        .workspace(self.active_workspace_host().unwrap_or(""))
+                        .and_then(|w| w.active_terminal.clone()),
+                ) {
+                    (Some(host), Some(term)) => {
+                        // Shift+F10 targets the focused terminal object:
+                        // the body while the terminal input/body has focus,
+                        // otherwise the active tab. Body menus also expose
+                        // rename/close actions so tab operations stay reachable.
+                        if self.last_focus_region == FocusRegion::Terminal {
+                            Some(MenuTarget::TerminalBody {
+                                host_id: host.to_string(),
+                                terminal_id: term,
+                            })
+                        } else {
+                            Some(MenuTarget::TerminalTab {
+                                host_id: host.to_string(),
+                                terminal_id: term,
+                            })
+                        }
+                    }
+                    _ => Some(MenuTarget::TreeBlank {
+                        kind: GroupKind::Ssh,
+                    }),
+                }
+            } else if DATABASE_ENTRY_ENABLED {
+                Some(MenuTarget::TreeBlank {
+                    kind: GroupKind::Database,
+                })
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                self.open_menu(target, pos);
+            }
+        }
+    }
+
     fn apply_shortcut(&mut self, action: ShortcutAction, ctx: &Context) {
-        use ShortcutAction::*;
-        match action {
-            OpenSettings => self.open_settings(),
-            NewTerminal => {
-                if let Some(host) = self.active_workspace_host().map(str::to_string) {
-                    if self.real_ssh.contains(&host) {
-                        self.real_ssh_new_terminal(ctx, &host);
-                    } else if let Some(id) = self.runtime.copy_terminal(&host) {
-                        self.pending_focus_terminal = true;
-                        self.set_notice(NoticeKind::Success, format!("已复制终端：在同一主机内新建独立页签（{id} 为演示页，不会复制输入或输出）。"));
-                    }
-                } else {
-                    self.set_notice(
-                        NoticeKind::Info,
-                        "当前没有打开的 SSH 工作区；真实 SSH 连接将在 B02 批次接入。",
-                    );
-                }
-            }
-            CloseTab => {
-                let target = self
-                    .active_workspace_host()
-                    .map(str::to_string)
-                    .and_then(|host| {
-                        self.runtime
-                            .workspace(&host)
-                            .and_then(|ws| ws.active_terminal.clone())
-                            .map(|tid| (host, tid))
-                    });
-                if let Some((host, tid)) = target {
-                    if self.real_ssh.contains(&host) {
-                        self.real_ssh_close_terminal(&host, &tid);
-                    } else if let Some(ws) = self.runtime.workspace(&host) {
-                        if let Some(title) = ws.terminal(&tid).map(|t| t.title.clone()) {
-                            self.runtime.close_terminal(&host, &tid);
-                            self.pending_focus_terminal = true;
-                            self.set_notice(
-                                NoticeKind::Info,
-                                format!("已关闭当前页签「{title}」；其余页签和主机保持不变。"),
-                            );
-                        }
-                    }
-                }
-            }
-            Interrupt => {
-                if self.real_terminal_focused().is_some() {
-                    self.real_ssh_interrupt();
-                    return;
-                }
-                let host = self.active_workspace_host().map(str::to_string);
-                if let Some(host) = host {
-                    if let Some(ws) = self.runtime.workspace_mut(&host) {
-                        if let Some(term) = ws.active_terminal_mut() {
-                            term.input.clear();
-                            term.lines.push(crate::workspace::TerminalLine::new(
-                                crate::workspace::LineKind::System,
-                                "^C",
-                            ));
-                            term.scroll_to_bottom = true;
-                        }
-                    }
-                    self.set_notice(
-                        NoticeKind::Info,
-                        "已向演示终端发送中断（^C）；不涉及任何真实进程。",
-                    );
-                }
-            }
-            CopyTerminalText => {
-                if self.real_ssh_copy_screen(ctx) {
-                    return;
-                }
-                self.set_notice(
-                    NoticeKind::Info,
-                    "演示终端没有真实文本选区；复制/中断的快捷键路由已生效，真实终端复制随 B02 接入。",
-                );
-            }
-            PasteTerminalText => {
-                if self.real_terminal_focused().is_some() {
-                    self.set_notice(
-                        NoticeKind::Info,
-                        "已接收到粘贴事件；B02 通过原生粘贴事件写入当前远端终端。".to_string(),
-                    );
-                    return;
-                }
-                self.set_notice(
-                    NoticeKind::Info,
-                    "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
-                );
-            }
-            Find => {
+        let Some(action_id) = action.action_id() else {
+            // Ctrl+Shift+F is still classified so the app can explain the
+            // gap, but an action without a real implementation is not
+            // registered and never appears in a savable shortcut draft.
+            if action == ShortcutAction::Find {
                 self.set_notice(
                     NoticeKind::Info,
                     "终端查找尚未实现，不影响当前会话输入输出。",
                 );
             }
-            ContextMenu => {
-                if self.open_menu.is_none() {
-                    let pos = [ctx.screen_rect().center().x - 60.0, 140.0];
-                    let target = if self.mode == Mode::Ssh {
-                        match (
-                            self.active_workspace_host(),
-                            self.runtime
-                                .workspace(self.active_workspace_host().unwrap_or(""))
-                                .and_then(|w| w.active_terminal.clone()),
-                        ) {
-                            (Some(host), Some(term)) => {
-                                // Shift+F10 targets the focused terminal object:
-                                // the body while the terminal input/body has focus,
-                                // otherwise the active tab. Body menus also expose
-                                // rename/close actions so tab operations stay reachable.
-                                if self.last_focus_region == FocusRegion::Terminal {
-                                    Some(MenuTarget::TerminalBody {
-                                        host_id: host.to_string(),
-                                        terminal_id: term,
-                                    })
-                                } else {
-                                    Some(MenuTarget::TerminalTab {
-                                        host_id: host.to_string(),
-                                        terminal_id: term,
-                                    })
-                                }
-                            }
-                            _ => Some(MenuTarget::TreeBlank {
-                                kind: GroupKind::Ssh,
-                            }),
-                        }
-                    } else if DATABASE_ENTRY_ENABLED {
-                        Some(MenuTarget::TreeBlank {
-                            kind: GroupKind::Database,
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(target) = target {
-                        self.open_menu(target, pos);
-                    }
-                }
-            }
-        }
+            return;
+        };
+        let outcome =
+            self.dispatch_registered_action(&action_id, ActionTrigger::Shortcut, None, ctx);
+        self.report_action_outcome(&outcome);
     }
 
     fn handle_escape(&mut self) {
@@ -958,32 +1328,22 @@ impl TermPierApp {
                 self.switcher_rect = None;
                 self.open_ssh_host(&id);
             }
-            MenuAction::CopyTerminal { host_id } => {
-                if let Some(id) = self.runtime.copy_terminal(&host_id) {
-                    self.pending_focus_terminal = true;
-                    self.set_notice(
-                        NoticeKind::Success,
-                        format!("已复制终端：在同一主机内新建独立页签（{id}）。"),
-                    );
-                }
-            }
-            MenuAction::CloseTerminal {
-                host_id,
-                terminal_id,
-            } => {
-                let title = self
-                    .runtime
-                    .workspace(&host_id)
-                    .and_then(|w| w.terminal(&terminal_id))
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| "终端".to_string());
-                if self.runtime.close_terminal(&host_id, &terminal_id) {
-                    self.pending_focus_terminal = true;
-                    self.set_notice(
-                        NoticeKind::Info,
-                        format!("已关闭页签「{title}」；其余页签与主机不受影响。"),
-                    );
-                }
+            action @ (MenuAction::CopyTerminal { .. } | MenuAction::CloseTerminal { .. }) => {
+                // M1-07 menu adapter: these two menu entries already have a
+                // registered application action. Dispatch through the same
+                // ActionRegistry/executor as the keyboard shortcut; the
+                // captured menu target (`host_id`, `terminal_id`) is forwarded
+                // to the shared implementation unchanged.
+                let shared = action
+                    .shared_action_id()
+                    .expect("mapped menu action has a registered id");
+                let outcome = self.dispatch_registered_action(
+                    &shared,
+                    ActionTrigger::Menu,
+                    Some(&action),
+                    ctx,
+                );
+                self.report_action_outcome(&outcome);
             }
             MenuAction::CloseOtherTerminals { host_id, keep_id } => {
                 if let Some(count) = self.runtime.close_other_terminals(&host_id, &keep_id) {

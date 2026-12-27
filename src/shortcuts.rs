@@ -4,6 +4,8 @@
 //! It is shared by the egui event loop and unit tests so macOS mappings can be
 //! verified on Windows without pretending to be a real macOS run.
 
+use crate::m1::actions::ActionId;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     WindowsLinux,
@@ -113,6 +115,52 @@ pub enum ShortcutAction {
     Find,
     OpenSettings,
     ContextMenu,
+}
+
+/// Stable M1-07 action ids for the implemented application shortcut actions.
+/// The application registry builds its [`crate::m1::actions::ActionDefinition`]s
+/// from these ids; the generic `m1::actions` core intentionally knows no
+/// UI-specific ids.
+pub mod action_ids {
+    pub const SETTINGS_OPEN: &str = "settings.open";
+    pub const TERMINAL_NEW: &str = "terminal.new";
+    pub const TERMINAL_CLOSE: &str = "terminal.close";
+    pub const TERMINAL_COPY: &str = "terminal.copy";
+    pub const TERMINAL_PASTE: &str = "terminal.paste";
+    pub const TERMINAL_INTERRUPT: &str = "terminal.interrupt";
+    pub const CONTEXT_MENU_OPEN: &str = "context_menu.open";
+}
+
+impl ShortcutAction {
+    /// Every routed keyboard action, including the not-yet-implemented find.
+    pub const ALL: [ShortcutAction; 8] = [
+        ShortcutAction::CopyTerminalText,
+        ShortcutAction::PasteTerminalText,
+        ShortcutAction::Interrupt,
+        ShortcutAction::NewTerminal,
+        ShortcutAction::CloseTab,
+        ShortcutAction::Find,
+        ShortcutAction::OpenSettings,
+        ShortcutAction::ContextMenu,
+    ];
+
+    /// Stable M1-07 action id for an implemented action. `Find` has no real
+    /// executor yet: its routed key press still shows the honest
+    /// "尚未实现" notice but it is never registered and never appears in a
+    /// savable shortcut draft.
+    pub fn action_id(self) -> Option<ActionId> {
+        let id = match self {
+            ShortcutAction::CopyTerminalText => action_ids::TERMINAL_COPY,
+            ShortcutAction::PasteTerminalText => action_ids::TERMINAL_PASTE,
+            ShortcutAction::Interrupt => action_ids::TERMINAL_INTERRUPT,
+            ShortcutAction::NewTerminal => action_ids::TERMINAL_NEW,
+            ShortcutAction::CloseTab => action_ids::TERMINAL_CLOSE,
+            ShortcutAction::OpenSettings => action_ids::SETTINGS_OPEN,
+            ShortcutAction::ContextMenu => action_ids::CONTEXT_MENU_OPEN,
+            ShortcutAction::Find => return None,
+        };
+        Some(ActionId::new(id).expect("static action id is valid"))
+    }
 }
 
 /// Route one key press. None means the event belongs to the focused control,

@@ -1,0 +1,806 @@
+//! M1-07 focused integration tests: real application entries dispatch through
+//! the application-level `ActionRegistry`.
+//!
+//! Every UI session uses an isolated temporary data directory. The tests feed
+//! real egui key/pointer events through `TermPierApp::update`, then assert both
+//! the real visible result and the registry dispatch observability
+//! (`action_dispatch_log` / `action_executor_runs`).
+
+use eframe::App;
+use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
+use tempfile::TempDir;
+use termpier::app::TermPierApp;
+use termpier::cli::{CliOptions, RunConfig};
+use termpier::m1::actions::{
+    ActionContext, ActionDefinition, ActionGate, ActionId, ActionInvocation,
+    ActionRegistrationError, ActionRegistry, ActionResult, ActionResultKind, ActionTrigger,
+    ShortcutChord, ShortcutDraftError, ShortcutKey, ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
+};
+use termpier::menu::MenuAction;
+use termpier::shortcuts::{
+    action_ids, route_key, FocusRegion, Key as RoutedKey, KeyInput, Platform, ShortcutAction,
+};
+
+struct Ui {
+    ctx: Context,
+    app: TermPierApp,
+    frame: eframe::Frame,
+    w: f32,
+    h: f32,
+    t: f64,
+    labels: Vec<(String, Pos2)>,
+    _dir: TempDir,
+}
+
+impl Ui {
+    fn new(demo: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunConfig::from_options(&CliOptions {
+            demo,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let ctx = Context::default();
+        let app =
+            TermPierApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), run).unwrap();
+        let mut ui = Self {
+            ctx,
+            app,
+            frame: eframe::Frame::_new_kittest(),
+            w: 1440.0,
+            h: 900.0,
+            t: 1.0,
+            labels: vec![],
+            _dir: dir,
+        };
+        ui.settle();
+        ui
+    }
+
+    fn step(&mut self, events: Vec<Event>, modifiers: Mods) {
+        self.t += 0.025;
+        let input = egui::RawInput {
+            time: Some(self.t),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.w, self.h))),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let out = self
+            .ctx
+            .run(input, |ctx| self.app.update(ctx, &mut self.frame));
+        self.labels.clear();
+        for cs in out.shapes {
+            if let egui::Shape::Text(t) = cs.shape {
+                if t.visual_bounding_rect().intersects(cs.clip_rect) {
+                    self.labels.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, events: Vec<Event>) {
+        self.step(events, Mods::default());
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..12 {
+            self.tick(vec![]);
+        }
+    }
+
+    fn find_exact(&self, name: &str) -> Pos2 {
+        self.labels
+            .iter()
+            .rev()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing exact label {name}; visible tail: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                )
+            })
+            .1
+    }
+
+    fn has(&self, text: &str) -> bool {
+        self.labels.iter().any(|(label, _)| label.contains(text))
+    }
+
+    fn visible(&self, text: &str) -> bool {
+        self.labels.iter().any(|(label, _)| label == text)
+    }
+
+    fn click(&mut self, pos: Pos2, button: Btn) {
+        self.tick(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.tick(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Mods::default(),
+                },
+            ]);
+        }
+        self.settle();
+    }
+
+    fn left_exact(&mut self, name: &str) {
+        let pos = self.find_exact(name);
+        self.click(pos, Btn::Primary);
+    }
+
+    fn key(&mut self, key: Key, modifiers: Mods) {
+        for pressed in [true, false] {
+            self.step(
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+        }
+        self.settle();
+    }
+}
+
+fn id(raw: &str) -> ActionId {
+    ActionId::new(raw).unwrap()
+}
+
+fn chord(raw: &str) -> ShortcutChord {
+    ShortcutChord::parse(raw).unwrap()
+}
+
+fn ctrl_command() -> Mods {
+    Mods {
+        ctrl: true,
+        command: true,
+        ..Mods::default()
+    }
+}
+
+fn ctrl_shift_command() -> Mods {
+    Mods {
+        ctrl: true,
+        shift: true,
+        command: true,
+        ..Mods::default()
+    }
+}
+
+fn input_for_chord(platform: Platform, chord: ShortcutChord, focus: FocusRegion) -> KeyInput {
+    let key = match chord.key {
+        ShortcutKey::Character(c) => RoutedKey::Char(c),
+        ShortcutKey::Function(10) => RoutedKey::F10,
+        other => panic!("unexpected test shortcut key: {other:?}"),
+    };
+    KeyInput {
+        platform,
+        key,
+        ctrl: chord.ctrl,
+        shift: chord.shift,
+        alt: chord.alt,
+        meta: chord.meta,
+        focus,
+        ime_composing: false,
+    }
+}
+
+#[test]
+fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defaults() {
+    let ui = Ui::new(true);
+    let registry = ui.app.action_registry();
+    let ids: Vec<&str> = registry.ids().map(ActionId::as_str).collect();
+    assert_eq!(
+        ids,
+        vec![
+            action_ids::SETTINGS_OPEN,
+            action_ids::TERMINAL_NEW,
+            action_ids::TERMINAL_CLOSE,
+            action_ids::TERMINAL_COPY,
+            action_ids::TERMINAL_PASTE,
+            action_ids::TERMINAL_INTERRUPT,
+            action_ids::CONTEXT_MENU_OPEN,
+        ],
+        "the application registry must contain exactly the implemented actions"
+    );
+    for action in registry.ids() {
+        let definition = registry.get(action).unwrap();
+        assert!(definition.has_executor(), "{action} needs a real executor");
+        assert!(definition.supports(ActionTrigger::Shortcut));
+    }
+    // The unimplemented find gesture cannot be registered, cannot be saved and
+    // cannot be reached from any entry.
+    assert_eq!(ShortcutAction::Find.action_id(), None);
+    assert!(!registry.contains(&id("terminal.find")));
+    for action in ShortcutAction::ALL {
+        let registered = action.action_id().is_some_and(|id| registry.contains(&id));
+        assert_eq!(
+            registered,
+            action != ShortcutAction::Find,
+            "{action:?} registration mismatch"
+        );
+    }
+    let new = id(action_ids::TERMINAL_NEW);
+    let close = id(action_ids::TERMINAL_CLOSE);
+    assert!(registry.get(&new).unwrap().supports(ActionTrigger::Menu));
+    assert!(registry.get(&close).unwrap().supports(ActionTrigger::Menu));
+    assert!(!registry
+        .get(&id(action_ids::SETTINGS_OPEN))
+        .unwrap()
+        .supports(ActionTrigger::Menu));
+    // Defaults are real current chords on both platforms.
+    let win_default = |action: ActionId| -> Vec<ShortcutChord> {
+        registry
+            .default_shortcuts_for(&action, Platform::WindowsLinux)
+            .unwrap()
+            .to_vec()
+    };
+    let mac_default = |action: ActionId| -> Vec<ShortcutChord> {
+        registry
+            .default_shortcuts_for(&action, Platform::MacOs)
+            .unwrap()
+            .to_vec()
+    };
+    assert_eq!(
+        win_default(id(action_ids::SETTINGS_OPEN)),
+        vec![chord("Ctrl+,")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::TERMINAL_NEW)),
+        vec![chord("Ctrl+Shift+T")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::TERMINAL_CLOSE)),
+        vec![chord("Ctrl+Shift+W"), chord("Ctrl+W")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::TERMINAL_COPY)),
+        vec![chord("Ctrl+Shift+C")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::TERMINAL_PASTE)),
+        vec![chord("Ctrl+Shift+V")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::TERMINAL_INTERRUPT)),
+        vec![chord("Ctrl+C")]
+    );
+    assert_eq!(
+        win_default(id(action_ids::CONTEXT_MENU_OPEN)),
+        vec![chord("Shift+F10")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::SETTINGS_OPEN)),
+        vec![chord("Meta+,")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::TERMINAL_NEW)),
+        vec![chord("Meta+T")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::TERMINAL_CLOSE)),
+        vec![chord("Meta+W")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::TERMINAL_COPY)),
+        vec![chord("Meta+C")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::TERMINAL_PASTE)),
+        vec![chord("Meta+V")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::TERMINAL_INTERRUPT)),
+        vec![chord("Ctrl+C")]
+    );
+    assert_eq!(
+        mac_default(id(action_ids::CONTEXT_MENU_OPEN)),
+        vec![chord("Shift+F10")]
+    );
+
+    // Unimplemented actions are unknown/unavailable and cannot be registered
+    // without a real executor.
+    let unknown = registry.evaluate(
+        &id("terminal.find"),
+        ActionTrigger::Shortcut,
+        &ActionContext::new(),
+    );
+    assert_eq!(unknown.gate, ActionGate::UnknownAction);
+    assert!(!unknown.is_enabled());
+    let outcome = registry.dispatch(
+        &ActionInvocation::new(id("terminal.find"), ActionTrigger::Shortcut),
+        &ActionContext::new(),
+    );
+    assert_eq!(outcome.result, ActionResult::UnknownAction);
+    let mut standalone = ActionRegistry::new();
+    let error = standalone
+        .register(ActionDefinition::builder(id("terminal.find"), "终端查找").build())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ActionRegistrationError::MissingExecutor(ref action) if action == &id("terminal.find")
+    ));
+}
+
+#[test]
+fn registered_defaults_match_the_real_routed_key_gestures_on_both_platforms() {
+    let ui = Ui::new(true);
+    let registry = ui.app.action_registry();
+    let win_cases = [
+        (
+            action_ids::SETTINGS_OPEN,
+            "Ctrl+,",
+            FocusRegion::Other,
+            ShortcutAction::OpenSettings,
+        ),
+        (
+            action_ids::TERMINAL_NEW,
+            "Ctrl+Shift+T",
+            FocusRegion::Terminal,
+            ShortcutAction::NewTerminal,
+        ),
+        (
+            action_ids::TERMINAL_CLOSE,
+            "Ctrl+Shift+W",
+            FocusRegion::Terminal,
+            ShortcutAction::CloseTab,
+        ),
+        (
+            action_ids::TERMINAL_CLOSE,
+            "Ctrl+W",
+            FocusRegion::TextInput,
+            ShortcutAction::CloseTab,
+        ),
+        (
+            action_ids::TERMINAL_COPY,
+            "Ctrl+Shift+C",
+            FocusRegion::Terminal,
+            ShortcutAction::CopyTerminalText,
+        ),
+        (
+            action_ids::TERMINAL_PASTE,
+            "Ctrl+Shift+V",
+            FocusRegion::Terminal,
+            ShortcutAction::PasteTerminalText,
+        ),
+        (
+            action_ids::TERMINAL_INTERRUPT,
+            "Ctrl+C",
+            FocusRegion::Terminal,
+            ShortcutAction::Interrupt,
+        ),
+        (
+            action_ids::CONTEXT_MENU_OPEN,
+            "Shift+F10",
+            FocusRegion::Other,
+            ShortcutAction::ContextMenu,
+        ),
+    ];
+    for (action, raw, focus, routed) in win_cases {
+        assert_eq!(
+            route_key(input_for_chord(Platform::WindowsLinux, chord(raw), focus)),
+            Some(routed),
+            "{raw} must still route to {routed:?}"
+        );
+        assert_eq!(
+            routed.action_id(),
+            Some(id(action)),
+            "{raw} action id mismatch"
+        );
+        assert!(
+            registry
+                .default_shortcuts_for(&id(action), Platform::WindowsLinux)
+                .unwrap()
+                .contains(&chord(raw)),
+            "{raw} is routed but missing from the registry defaults"
+        );
+    }
+    let mac_cases = [
+        (
+            action_ids::SETTINGS_OPEN,
+            "Meta+,",
+            FocusRegion::TextInput,
+            ShortcutAction::OpenSettings,
+        ),
+        (
+            action_ids::TERMINAL_NEW,
+            "Meta+T",
+            FocusRegion::Terminal,
+            ShortcutAction::NewTerminal,
+        ),
+        (
+            action_ids::TERMINAL_CLOSE,
+            "Meta+W",
+            FocusRegion::Terminal,
+            ShortcutAction::CloseTab,
+        ),
+        (
+            action_ids::TERMINAL_COPY,
+            "Meta+C",
+            FocusRegion::Terminal,
+            ShortcutAction::CopyTerminalText,
+        ),
+        (
+            action_ids::TERMINAL_PASTE,
+            "Meta+V",
+            FocusRegion::Terminal,
+            ShortcutAction::PasteTerminalText,
+        ),
+        (
+            action_ids::TERMINAL_INTERRUPT,
+            "Ctrl+C",
+            FocusRegion::Terminal,
+            ShortcutAction::Interrupt,
+        ),
+        (
+            action_ids::CONTEXT_MENU_OPEN,
+            "Shift+F10",
+            FocusRegion::Other,
+            ShortcutAction::ContextMenu,
+        ),
+    ];
+    for (action, raw, focus, routed) in mac_cases {
+        assert_eq!(
+            route_key(input_for_chord(Platform::MacOs, chord(raw), focus)),
+            Some(routed),
+            "{raw} must still route to {routed:?} on macOS"
+        );
+        assert_eq!(
+            routed.action_id(),
+            Some(id(action)),
+            "{raw} action id mismatch"
+        );
+        assert!(
+            registry
+                .default_shortcuts_for(&id(action), Platform::MacOs)
+                .unwrap()
+                .contains(&chord(raw)),
+            "{raw} is routed on macOS but missing from the registry defaults"
+        );
+    }
+}
+
+#[test]
+fn real_keyboard_shortcut_dispatches_through_the_registered_executor_with_real_effect() {
+    let mut ui = Ui::new(true);
+    let settings = id(action_ids::SETTINGS_OPEN);
+    assert_eq!(ui.app.action_executor_runs(&settings), 0);
+
+    // Ctrl+, really opens the settings draft through the registered executor.
+    ui.key(Key::Comma, ctrl_command());
+    assert!(
+        ui.visible("设置草稿 · 保存后生效"),
+        "settings did not open from the real shortcut; tail: {:?}",
+        ui.labels.iter().rev().take(20).collect::<Vec<_>>()
+    );
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, settings);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&settings), 1);
+
+    // Esc dismisses settings; the same shortcut dispatches a second time.
+    ui.key(Key::Escape, Mods::default());
+    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    ui.key(Key::Comma, ctrl_command());
+    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert_eq!(ui.app.action_executor_runs(&settings), 2);
+    assert_eq!(
+        ui.app
+            .action_dispatch_log()
+            .iter()
+            .filter(|record| record.action == settings
+                && record.trigger == ActionTrigger::Shortcut
+                && record.result == ActionResultKind::Executed)
+            .count(),
+        2
+    );
+
+    // A second registered action (Ctrl+Shift+T) really duplicates the active
+    // demo terminal, and its count/log prove it went through the registry.
+    ui.key(Key::Escape, Mods::default());
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 0);
+    ui.key(Key::T, ctrl_shift_command());
+    assert!(
+        ui.has("已复制终端"),
+        "Ctrl+Shift+T did not duplicate the terminal; tail: {:?}",
+        ui.labels.iter().rev().take(20).collect::<Vec<_>>()
+    );
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 1);
+}
+
+#[test]
+fn ime_composition_blocks_the_real_shortcut_and_the_registry_gate_agrees() {
+    let mut ui = Ui::new(true);
+    let settings = id(action_ids::SETTINGS_OPEN);
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+
+    // Candidate confirmation may deliver Ctrl+, (or any chord); while composing
+    // the real shortcut must neither open settings nor reach the executor.
+    ui.key(Key::Comma, ctrl_command());
+    assert!(
+        !ui.visible("设置草稿 · 保存后生效"),
+        "IME composition must suppress the real Ctrl+, shortcut"
+    );
+    assert!(
+        ui.app.action_dispatch_log().is_empty(),
+        "a suppressed shortcut must not be dispatched at all: {:?}",
+        ui.app.action_dispatch_log()
+    );
+    assert_eq!(ui.app.action_executor_runs(&settings), 0);
+
+    // The same gate exists inside the registry for both evaluation and dispatch.
+    let composing = ActionContext::new().composing();
+    let evaluation =
+        ui.app
+            .action_registry()
+            .evaluate(&settings, ActionTrigger::Shortcut, &composing);
+    assert_eq!(evaluation.gate, ActionGate::ImeComposing);
+    assert!(!evaluation.is_enabled());
+    let outcome = ui.app.action_registry().dispatch(
+        &ActionInvocation::new(settings.clone(), ActionTrigger::Shortcut),
+        &composing,
+    );
+    assert_eq!(outcome.result, ActionResult::SuppressedByIme);
+    assert_eq!(
+        ui.app.action_executor_runs(&settings),
+        0,
+        "a registry-suppressed dispatch must not run the executor"
+    );
+
+    // Leaving composition restores the normal gated shortcut path.
+    ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    ui.settle();
+    ui.key(Key::Comma, ctrl_command());
+    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert_eq!(ui.app.action_executor_runs(&settings), 1);
+    let last = ui.app.action_dispatch_log().last().unwrap();
+    assert_eq!(last.action, settings);
+    assert_eq!(last.result, ActionResultKind::Executed);
+}
+
+#[test]
+fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
+    let mut ui = Ui::new(true);
+    let new_terminal = id(action_ids::TERMINAL_NEW);
+    let close_terminal = id(action_ids::TERMINAL_CLOSE);
+
+    // Only the two terminal menu entries with a registered action are adapted.
+    assert_eq!(
+        MenuAction::CopyTerminal {
+            host_id: "host-a".into()
+        }
+        .shared_action_id(),
+        Some(new_terminal.clone())
+    );
+    assert_eq!(
+        MenuAction::CloseTerminal {
+            host_id: "host-a".into(),
+            terminal_id: "term-1".into(),
+        }
+        .shared_action_id(),
+        Some(close_terminal.clone())
+    );
+    assert_eq!(
+        MenuAction::ClearTerminal {
+            host_id: "host-a".into(),
+            terminal_id: "term-1".into(),
+        }
+        .shared_action_id(),
+        None
+    );
+
+    // Both triggers evaluate the same definition to the same gate.
+    let plain = ActionContext::new();
+    let registry = ui.app.action_registry();
+    for action in [&new_terminal, &close_terminal] {
+        let shortcut = registry.evaluate(action, ActionTrigger::Shortcut, &plain);
+        let menu = registry.evaluate(action, ActionTrigger::Menu, &plain);
+        assert_eq!(shortcut.gate, ActionGate::Ready);
+        assert_eq!(shortcut.gate, menu.gate);
+        assert_eq!(shortcut.is_enabled(), menu.is_enabled());
+    }
+
+    // Open the active terminal menu through the real 页签 button and click 复制终端.
+    let tab_button = ui
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal tab menu button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1;
+    ui.click(tab_button, Btn::Primary);
+    assert!(
+        ui.visible("复制终端"),
+        "terminal tab menu did not open; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    ui.left_exact("复制终端");
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 1);
+    assert!(
+        ui.has("已复制终端：在同一主机内新建独立页签"),
+        "menu copy terminal did not perform its real effect; tail: {:?}",
+        ui.labels.iter().rev().take(20).collect::<Vec<_>>()
+    );
+
+    // The keyboard shortcut increments the same executor counter of the same
+    // action; only the recorded trigger differs.
+    ui.key(Key::T, ctrl_shift_command());
+    assert_eq!(ui.app.action_executor_runs(&new_terminal), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, new_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+
+    // Close two tabs: first through the 页签 menu, then through Ctrl+Shift+W
+    // with real terminal focus. Both reach the same terminal.close executor.
+    let tab_button = ui
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
+        .expect("terminal tab menu button vanished")
+        .1;
+    ui.click(tab_button, Btn::Primary);
+    assert!(
+        ui.visible("关闭当前页"),
+        "tab close entry must stay reachable"
+    );
+    ui.left_exact("关闭当前页");
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, close_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert_eq!(ui.app.action_executor_runs(&close_terminal), 1);
+    assert!(ui.has("已关闭页签"));
+
+    ui.click(pos2(660.0, 500.0), Btn::Primary);
+    ui.key(Key::W, ctrl_shift_command());
+    assert_eq!(ui.app.action_executor_runs(&close_terminal), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, close_terminal);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(ui.has("已关闭当前页签"));
+}
+
+#[test]
+fn shortcut_draft_from_the_app_registry_detects_global_conflicts_and_enforces_binding_rules() {
+    let ui = Ui::new(true);
+    let registry = ui.app.action_registry();
+    for platform in [Platform::WindowsLinux, Platform::MacOs] {
+        let draft = registry.shortcut_draft(platform);
+        assert!(
+            draft.conflict_free(),
+            "registered defaults conflict on {}: {:?}",
+            platform.label(),
+            draft.conflicts()
+        );
+        assert_eq!(draft.action_ids().count(), registry.len());
+        assert!(draft
+            .action_ids()
+            .all(|action| action.as_str() != "terminal.find"));
+        let (conflict_chord, other_action) = match platform {
+            Platform::WindowsLinux => (chord("Ctrl+,"), id(action_ids::TERMINAL_COPY)),
+            Platform::MacOs => (chord("Meta+C"), id(action_ids::TERMINAL_PASTE)),
+        };
+        let mut conflicting = draft.clone();
+        conflicting
+            .add_binding(&other_action, conflict_chord)
+            .unwrap();
+        let conflicts = conflicting.conflicts();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].chord, conflict_chord);
+        assert_eq!(conflicts[0].platform, platform);
+        assert!(conflicts[0].actions.contains(&other_action));
+        assert!(!conflicting.conflict_free());
+        // Removing the newly added binding restores the conflict-free draft.
+        conflicting
+            .remove_binding(&other_action, &conflict_chord)
+            .unwrap();
+        assert!(conflicting.conflict_free());
+        // Defaults in the registry were never mutated by draft edits.
+        assert!(registry
+            .default_shortcuts_for(&other_action, platform)
+            .unwrap()
+            .iter()
+            .all(|bound| *bound != conflict_chord));
+    }
+
+    let mut draft = registry.shortcut_draft(Platform::WindowsLinux);
+    let copy = id(action_ids::TERMINAL_COPY);
+    assert_eq!(draft.binding_count(&copy), 1);
+    for raw in ["Ctrl+Shift+X", "Ctrl+Shift+Y", "Ctrl+Shift+Z"] {
+        draft.add_binding(&copy, chord(raw)).unwrap();
+    }
+    assert_eq!(draft.binding_count(&copy), MAX_SHORTCUTS_PER_ACTION);
+    let limit = draft.add_binding(&copy, chord("Ctrl+Shift+Q")).unwrap_err();
+    assert!(
+        matches!(limit, ShortcutDraftError::BindingLimitReached { limit, .. } if limit == MAX_SHORTCUTS_PER_ACTION),
+        "unexpected binding-limit error: {limit:?}"
+    );
+    let plain = draft
+        .add_binding(&copy, ShortcutChord::new(ShortcutKey::Character('q')))
+        .unwrap_err();
+    assert!(
+        matches!(
+            plain,
+            ShortcutDraftError::InvalidChord {
+                violation: ShortcutViolation::ModifierRequired,
+                ..
+            }
+        ),
+        "unexpected plain-key error: {plain:?}"
+    );
+}
+
+#[test]
+fn unimplemented_find_is_not_registered_or_savable_and_keeps_its_honest_notice() {
+    let mut ui = Ui::new(true);
+    // Make the terminal body focused so Ctrl+Shift+F is classified on Windows/Linux.
+    ui.click(pos2(660.0, 500.0), Btn::Primary);
+    ui.key(Key::F, ctrl_shift_command());
+    assert!(
+        ui.has("终端查找尚未实现"),
+        "the honest not-implemented notice must be preserved; tail: {:?}",
+        ui.labels.iter().rev().take(20).collect::<Vec<_>>()
+    );
+    assert!(
+        ui.app.action_dispatch_log().is_empty(),
+        "an unimplemented gesture must not go through an executor: {:?}",
+        ui.app.action_dispatch_log()
+    );
+    assert!(!ui.app.action_registry().contains(&id("terminal.find")));
+    let draft = ui
+        .app
+        .action_registry()
+        .shortcut_draft(Platform::WindowsLinux);
+    assert!(draft
+        .action_ids()
+        .all(|action| action.as_str() != "terminal.find"));
+    // Dispatching the missing action directly is rejected and runs nothing.
+    let outcome = ui.app.action_registry().dispatch(
+        &ActionInvocation::new(id("terminal.find"), ActionTrigger::Shortcut),
+        &ActionContext::new(),
+    );
+    assert_eq!(outcome.result, ActionResult::UnknownAction);
+    assert_eq!(outcome.kind(), ActionResultKind::UnknownAction);
+}
