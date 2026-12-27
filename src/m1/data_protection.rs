@@ -1379,3 +1379,109 @@ pub fn verify_migration_precondition(
         backup,
     })
 }
+
+/// Result of a guarded corrupt-database recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptRecoveryReport {
+    /// The verified restoration that replaced the corrupt target.
+    pub restore: RestoreReport,
+    /// Byte-for-byte copy of the corrupt original, retained in the backup dir.
+    pub corrupt_copy: Option<PathBuf>,
+    /// SHA-256 of that corrupt copy (equals the pre-recovery corrupt target).
+    pub corrupt_copy_sha256: Option<String>,
+    /// Byte length of that corrupt copy.
+    pub corrupt_copy_byte_len: Option<u64>,
+}
+
+/// Guards the explicit "backup corrupt original, then restore" flow.
+///
+/// The backup receipt is verified before touching the target. If the target is
+/// a damaged/invalid SQLite file it is first copied byte-for-byte into
+/// backup_dir and its digest verified; only then does the verified backup
+/// replace it. A valid database is never overwritten by this helper (use
+/// restore_backup with explicit permission for that). Missing targets can be
+/// restored without a corrupt-original copy.
+pub fn restore_corrupt_database(
+    backup_dir: &Path,
+    receipt: &BackupReceipt,
+    target: &Path,
+) -> Result<CorruptRecoveryReport, DataProtectionError> {
+    let _verified = verify_backup(backup_dir, receipt)?;
+    let before = classify_target(target)?;
+    let mut corrupt_copy = None;
+    let mut corrupt_copy_sha256 = None;
+    let mut corrupt_copy_byte_len = None;
+    if let TargetState::Invalid { sha256, byte_len } = &before {
+        let copy = copy_corrupt_target(target, backup_dir, sha256, *byte_len)?;
+        corrupt_copy = Some(copy);
+        corrupt_copy_sha256 = Some(sha256.clone());
+        corrupt_copy_byte_len = Some(*byte_len);
+    }
+    let restore = restore_backup(backup_dir, receipt, target, OverwritePermission::Protected)?;
+    Ok(CorruptRecoveryReport {
+        restore,
+        corrupt_copy,
+        corrupt_copy_sha256,
+        corrupt_copy_byte_len,
+    })
+}
+
+fn copy_corrupt_target(
+    target: &Path,
+    backup_dir: &Path,
+    expected_sha256: &str,
+    expected_len: u64,
+) -> Result<PathBuf, DataProtectionError> {
+    fs::create_dir_all(backup_dir).map_err(|e| io_error("创建损坏原库备份目录", backup_dir, e))?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for attempt in 0..UNIQUE_NAME_ATTEMPTS {
+        let candidate = backup_dir.join(format!("corrupt-target-{timestamp}-{attempt}.sqlite3"));
+        let mut output = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error("创建损坏原库备份", &candidate, error)),
+        };
+        let result = (|| -> Result<(), DataProtectionError> {
+            let mut input =
+                File::open(target).map_err(|e| io_error("读取损坏的恢复目标以备份", target, e))?;
+            io::copy(&mut input, &mut output)
+                .map_err(|e| io_error("复制损坏原库", &candidate, e))?;
+            output
+                .flush()
+                .map_err(|e| io_error("刷新损坏原库备份", &candidate, e))?;
+            output
+                .sync_all()
+                .map_err(|e| io_error("同步损坏原库备份", &candidate, e))?;
+            let (actual_sha, actual_len) = digest_file(&candidate, "校验损坏原库备份的指纹")?;
+            let after_len = fs::metadata(target)
+                .map_err(|e| io_error("复核损坏原库大小", target, e))?
+                .len();
+            if actual_len != expected_len
+                || after_len != expected_len
+                || actual_sha != expected_sha256
+            {
+                return Err(DataProtectionError::SourceChanged {
+                    path: target.to_path_buf(),
+                });
+            }
+            Ok(())
+        })();
+        drop(output);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&candidate);
+            return Err(error);
+        }
+        return Ok(candidate);
+    }
+    Err(DataProtectionError::UniqueNameExhausted {
+        directory: backup_dir.to_path_buf(),
+        prefix: "corrupt-target-".to_string(),
+    })
+}
