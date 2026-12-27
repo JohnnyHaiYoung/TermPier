@@ -249,4 +249,10 @@ fn export_defaults_to_non_secret_fields_and_warns_about_address_sensitivity() {
     assert!(!exported.contains("keyring:termpier:"));
     // Addresses/usernames remain in export by design, hence the explicit warning.
     assert!(exported.contains("export-user"));
+    // M1-05B/M1-03: non-secret new fields are exported, while notes warning is explicit.
+    assert_eq!(host_json["notes"], "");
+    assert!(host_json.get("proxy_jump").is_some());
+    assert!(host_json.get("initial_directory").is_some());
+    assert!(host_json.get("connection_overrides").is_some());
+    assert!(parsed["warning"].as_str().unwrap().contains("备注"));
 }

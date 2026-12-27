@@ -717,8 +717,8 @@ fn sftp_hidden_filter_clears_invisible_selection_via_toolbar_menu_and_settings()
     u.pump(4, |ui| ui.has("显示隐藏文件（点文件）"));
     u.left("显示隐藏文件（点文件）");
     u.settle();
-    // The checkbox label stays visible after toggling; close/save the modal.
-    u.left("完成");
+    // The checkbox label stays visible after toggling; M1-06 requires explicit save.
+    u.left("保存");
     u.pump(4, |ui| !ui.has("显示隐藏文件（点文件）"));
     assert!(!u.visible(".hidden"));
     u.left("更多");

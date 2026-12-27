@@ -31,6 +31,7 @@ use crate::config::{
 };
 use crate::demo;
 use crate::layout::{self, Side};
+use crate::m1::settings::{SettingsDismissReason, SettingsDraft, SettingsSavedEvent};
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
 use crate::shortcuts::{
@@ -102,6 +103,11 @@ pub struct TermPierApp {
     pub(super) runtime: Runtime,
     pub(super) mode: Mode,
     pub(super) settings: Settings,
+    /// 当前设置窗口的独立草稿会话。打开窗口时由有效配置新建，
+    /// 取消/Esc/关闭或成功保存后释放；编辑它不会修改 `settings`。
+    pub(super) settings_draft: Option<SettingsDraft>,
+    /// 设置保存管线在完整成功后才发出的最近一次已保存事件。
+    settings_saved_event: Option<SettingsSavedEvent>,
     pub(super) layouts: HashMap<String, LayoutPrefs>,
     pub(super) fonts: FontInstall,
     /// Selected configuration host in normal mode (or a non-demo config selected in demo mode).
@@ -298,6 +304,8 @@ impl TermPierApp {
             runtime,
             mode: Mode::Ssh,
             settings,
+            settings_draft: None,
+            settings_saved_event: None,
             layouts,
             fonts,
             selected_ssh_host,
@@ -840,7 +848,7 @@ impl TermPierApp {
             return;
         }
         if self.settings_open {
-            self.settings_open = false;
+            self.dismiss_settings(SettingsDismissReason::Escape);
             return;
         }
         if self.open_menu.is_some() {
@@ -1130,16 +1138,17 @@ impl TermPierApp {
         self.close_menu();
         self.host_switcher_open = false;
         self.open_drawer = None;
+        // 首次打开（或 selftest 直接置位后的补建）必须从有效设置建立全新
+        // 草稿；如果窗口已经打开，保留用户正在编辑的同一份草稿。
+        if !self.settings_open || self.settings_draft.is_none() {
+            self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
+        }
         self.settings_open = true;
     }
 
     pub(super) fn close_settings(&mut self) {
-        self.settings_open = false;
-        self.save_settings();
-        if let Some(host) = self.active_workspace_host().map(str::to_string) {
-            let _ = host;
-            self.pending_focus_terminal = true;
-        }
+        // 关闭窗口/再次点击工具栏“设置”与 Esc 一样丢弃草稿，绝不隐式保存。
+        self.dismiss_settings(SettingsDismissReason::CloseWindow);
     }
 
     /// Applies a mutation that creates a new object or is not bound to an

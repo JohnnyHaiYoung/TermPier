@@ -283,10 +283,10 @@ fn top_level_navigation_and_context_menu_offer_no_database_entry() {
     assert!(!u.visible("SSH 连接与分组"));
     // 设置入口（按钮与 Ctrl+,）仍可用，且不含数据库入口。
     u.left_exact("设置");
-    assert!(u.visible("基础设置 · 更改即时生效"));
+    assert!(u.visible("设置草稿 · 保存后生效"));
     assert!(no_database_ui(&u));
     u.key(Key::Escape, Mods::default());
-    assert!(!u.visible("基础设置 · 更改即时生效"));
+    assert!(!u.visible("设置草稿 · 保存后生效"));
     u.key(
         Key::Comma,
         Mods {
@@ -295,7 +295,7 @@ fn top_level_navigation_and_context_menu_offer_no_database_entry() {
             ..Mods::default()
         },
     );
-    assert!(u.visible("基础设置 · 更改即时生效"));
+    assert!(u.visible("设置草稿 · 保存后生效"));
 }
 
 #[test]

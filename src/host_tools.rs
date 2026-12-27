@@ -114,6 +114,10 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
                 "favorite": h.favorite,
                 "last_used_at": h.last_used_at,
                 "tags": h.tags,
+                "notes": h.notes,
+                "proxy_jump": h.proxy_jump,
+                "initial_directory": h.initial_directory,
+                "connection_overrides": h.connection_overrides,
             })
         })
         .collect();
@@ -122,7 +126,7 @@ pub fn export_safe_config(config: &ConfigState) -> Result<String, String> {
     let doc = json!({
         "format": SAFE_EXPORT_FORMAT,
         "version": SAFE_EXPORT_VERSION,
-        "warning": "非敏感配置导出；不包含密码、私钥正文、验证码、系统凭据库内容或凭据引用。地址、用户名、主机名与私钥文件路径也可能敏感。",
+        "warning": "非敏感配置导出；不包含密码、私钥正文、验证码、系统凭据库内容或凭据引用。地址、用户名、主机名、备注与私钥文件路径也可能敏感。",
         "groups": groups,
         "ssh_hosts": hosts,
         "db_configs": db_configs,
