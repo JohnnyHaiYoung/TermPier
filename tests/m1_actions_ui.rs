@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use termpier::app::TermPierApp;
+use termpier::app::{default_application_action_registry, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
 use termpier::demo::DEMO_HOST_A_ID;
@@ -26,7 +26,7 @@ use termpier::m1::actions::{
     ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
 };
 use termpier::menu::{build_menu, MenuAction, MenuContext, MenuEntry, MenuSection, MenuTarget};
-use termpier::model::{Mode, Settings};
+use termpier::model::{GroupKind, Mode, Settings};
 use termpier::shortcuts::{
     action_ids, route_key, FocusRegion, Key as RoutedKey, KeyInput, Platform, ShortcutAction,
 };
@@ -253,8 +253,13 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
     let registry = ui.app.action_registry();
     let ids: Vec<&str> = registry.ids().map(ActionId::as_str).collect();
     assert_eq!(
-        ids,
-        vec![
+        ids.len(),
+        40,
+        "7 shortcut/button actions + 33 real menu-only actions"
+    );
+    assert_eq!(
+        &ids[..7],
+        [
             action_ids::SETTINGS_OPEN,
             action_ids::TERMINAL_NEW,
             action_ids::TERMINAL_CLOSE,
@@ -262,13 +267,31 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
             action_ids::TERMINAL_PASTE,
             action_ids::TERMINAL_INTERRUPT,
             action_ids::CONTEXT_MENU_OPEN,
-        ],
-        "the application registry must contain exactly the implemented actions"
+        ]
     );
     for action in registry.ids() {
         let definition = registry.get(action).unwrap();
         assert!(definition.has_executor(), "{action} needs a real executor");
-        assert!(definition.supports(ActionTrigger::Shortcut));
+        assert!(
+            definition.supports(ActionTrigger::Shortcut)
+                || definition.supports(ActionTrigger::Menu),
+            "{action} must be reachable from a real entry"
+        );
+    }
+    let menu_only: Vec<&ActionId> = registry
+        .ids()
+        .filter(|action| {
+            !registry
+                .get(action)
+                .unwrap()
+                .supports(ActionTrigger::Shortcut)
+        })
+        .collect();
+    assert_eq!(menu_only.len(), 33);
+    for action in menu_only {
+        let definition = registry.get(action).unwrap();
+        assert!(definition.supports(ActionTrigger::Menu));
+        assert!(!definition.supports(ActionTrigger::Button));
     }
     // The unimplemented find gesture cannot be registered, cannot be saved and
     // cannot be reached from any entry.
@@ -669,12 +692,13 @@ fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
     let new_terminal = id(action_ids::TERMINAL_NEW);
     let close_terminal = id(action_ids::TERMINAL_CLOSE);
 
-    // Only the two terminal menu entries with a registered action are adapted.
+    // Shared shortcut ids keep their MenuAction mapping; all real menu-only
+    // actions now map to their own registered ids. Withdrawn DB menus stay None.
     assert_eq!(
         MenuAction::CopyTerminal {
             host_id: "host-a".into()
         }
-        .shared_action_id(),
+        .action_id(),
         Some(new_terminal.clone())
     );
     assert_eq!(
@@ -682,7 +706,7 @@ fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
             host_id: "host-a".into(),
             terminal_id: "term-1".into(),
         }
-        .shared_action_id(),
+        .action_id(),
         Some(close_terminal.clone())
     );
     assert_eq!(
@@ -690,9 +714,10 @@ fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
             host_id: "host-a".into(),
             terminal_id: "term-1".into(),
         }
-        .shared_action_id(),
-        None
+        .action_id(),
+        Some(id(action_ids::TERMINAL_CLEAR))
     );
+    assert_eq!(MenuAction::AddDbConfig { group_id: None }.action_id(), None);
 
     // Both triggers evaluate the same definition to the same gate.
     let plain = ActionContext::new();
@@ -795,7 +820,17 @@ fn shortcut_draft_from_the_app_registry_detects_global_conflicts_and_enforces_bi
             platform.label(),
             draft.conflicts()
         );
-        assert_eq!(draft.action_ids().count(), registry.len());
+        let shortcut_capable = registry
+            .ids()
+            .filter(|action| {
+                registry
+                    .get(action)
+                    .unwrap()
+                    .supports(ActionTrigger::Shortcut)
+            })
+            .count();
+        assert_eq!(shortcut_capable, 7);
+        assert_eq!(draft.action_ids().count(), shortcut_capable);
         assert!(draft
             .action_ids()
             .all(|action| action.as_str() != "terminal.find"));
@@ -1281,8 +1316,8 @@ fn menu_shared_entries_take_permission_confirmation_unavailable_and_missing_regi
         );
     }
 
-    // 4) No wired registry is conservative for shared entries; menu-only entries
-    // keep their existing availability logic.
+    // 4) No wired registry is conservative for every registered menu entry,
+    // including the menu-only actions registered in the application registry.
     let no_registry = fixture.context(None, ActionContext::new());
     let sections = build_menu(&target, &no_registry);
     let entry = find_menu_entry(&sections, "复制终端");
@@ -1292,10 +1327,13 @@ fn menu_shared_entries_take_permission_confirmation_unavailable_and_missing_regi
         .as_deref()
         .unwrap_or("")
         .contains("动作注册表未接入"));
-    assert!(
-        find_menu_entry(&sections, "重命名页签…").enabled,
-        "menu-only entries must not be disabled by the shared action gate"
-    );
+    let rename = find_menu_entry(&sections, "重命名页签…");
+    assert!(!rename.enabled && rename.action.is_none());
+    assert!(rename
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("动作注册表未接入"));
 }
 
 #[test]
@@ -1534,4 +1572,450 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
         assert_eq!(last.trigger, ActionTrigger::Button);
         assert_eq!(last.result, ActionResultKind::Executed);
     }
+}
+
+#[test]
+fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unregistered() {
+    let registry = default_application_action_registry();
+    assert_eq!(registry.len(), 40);
+    let samples: Vec<(&str, MenuAction)> = vec![
+        (
+            action_ids::GROUP_NEW,
+            MenuAction::NewGroup {
+                kind: GroupKind::Ssh,
+                parent_id: None,
+            },
+        ),
+        (
+            action_ids::GROUP_RENAME,
+            MenuAction::RenameGroup {
+                kind: GroupKind::Ssh,
+                id: "group-1".into(),
+            },
+        ),
+        (
+            action_ids::GROUP_MOVE,
+            MenuAction::MoveGroup {
+                kind: GroupKind::Ssh,
+                id: "group-1".into(),
+            },
+        ),
+        (
+            action_ids::GROUP_DELETE,
+            MenuAction::DeleteGroup {
+                kind: GroupKind::Ssh,
+                id: "group-1".into(),
+            },
+        ),
+        (
+            action_ids::HOST_ADD,
+            MenuAction::AddSshHost { group_id: None },
+        ),
+        (
+            action_ids::HOST_EDIT,
+            MenuAction::EditSshHost {
+                id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::HOST_MOVE,
+            MenuAction::MoveSshHost {
+                id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::HOST_OPEN,
+            MenuAction::OpenSshHost {
+                id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_NEW,
+            MenuAction::CopyTerminal {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_CLOSE,
+            MenuAction::CloseTerminal {
+                host_id: "host-1".into(),
+                terminal_id: "term-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_CLOSE_OTHERS,
+            MenuAction::CloseOtherTerminals {
+                host_id: "host-1".into(),
+                keep_id: "term-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_RENAME,
+            MenuAction::RenameTerminal {
+                host_id: "host-1".into(),
+                terminal_id: "term-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_SIMULATE_RECONNECT,
+            MenuAction::SimulateReconnect {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_NEW_AT_DIR,
+            MenuAction::NewTerminalAtDir {
+                host_id: "host-1".into(),
+                dir: "/srv".into(),
+            },
+        ),
+        (
+            action_ids::TERMINAL_CLEAR,
+            MenuAction::ClearTerminal {
+                host_id: "host-1".into(),
+                terminal_id: "term-1".into(),
+            },
+        ),
+        (
+            action_ids::LAYOUT_RESET_HOST,
+            MenuAction::ResetLayoutForHost {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::FILE_OPEN_DIRECTORY,
+            MenuAction::OpenDirectory {
+                host_id: "host-1".into(),
+                path: "/srv".into(),
+            },
+        ),
+        (
+            action_ids::FILE_PREVIEW,
+            MenuAction::OpenFilePreview {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::FILE_COPY_PATH,
+            MenuAction::CopyFilePath {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::FILE_REFRESH,
+            MenuAction::RefreshFiles {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::SETTINGS_TOGGLE_HIDDEN_FILES,
+            MenuAction::ToggleHiddenFiles,
+        ),
+        (
+            action_ids::SFTP_OPEN_DIRECTORY,
+            MenuAction::RealOpenDirectory {
+                host_id: "host-1".into(),
+                path: "/srv".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_COPY_PATH,
+            MenuAction::RealCopyPath {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_REFRESH_FILES,
+            MenuAction::RealRefreshFiles {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_DOWNLOAD,
+            MenuAction::RealDownload {
+                host_id: "host-1".into(),
+                remote_path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_UPLOAD_HERE,
+            MenuAction::RealUploadHere {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_COPY,
+            MenuAction::RealCopy {
+                host_id: "host-1".into(),
+                paths: vec!["/srv/a".into()],
+            },
+        ),
+        (
+            action_ids::SFTP_CUT,
+            MenuAction::RealCut {
+                host_id: "host-1".into(),
+                paths: vec!["/srv/a".into()],
+            },
+        ),
+        (
+            action_ids::SFTP_PASTE,
+            MenuAction::RealPaste {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_EDIT_OPEN,
+            MenuAction::RealEditOpen {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_RENAME_OPEN,
+            MenuAction::RealRenameOpen {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_PERMISSIONS_OPEN,
+            MenuAction::RealPermissionsOpen {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_DELETE_OPEN,
+            MenuAction::RealDeleteOpen {
+                host_id: "host-1".into(),
+                path: "/srv/a".into(),
+                is_dir: false,
+            },
+        ),
+        (
+            action_ids::SFTP_MKDIR_OPEN,
+            MenuAction::RealMkdirOpen {
+                host_id: "host-1".into(),
+            },
+        ),
+        (
+            action_ids::SFTP_CREATE_FILE_OPEN,
+            MenuAction::RealCreateFileOpen {
+                host_id: "host-1".into(),
+            },
+        ),
+    ];
+    let mut unique = std::collections::BTreeSet::new();
+    for (expected, action) in &samples {
+        let mapped = action
+            .action_id()
+            .unwrap_or_else(|| panic!("real menu action {expected} must map to an action id"));
+        assert_eq!(mapped.as_str(), *expected, "MenuAction mapping mismatch");
+        let definition = registry
+            .get(&mapped)
+            .unwrap_or_else(|| panic!("menu action {expected} is not registered"));
+        assert!(
+            definition.has_executor(),
+            "{expected} needs a real executor"
+        );
+        assert!(definition.supports(ActionTrigger::Menu));
+        unique.insert(mapped);
+    }
+    assert_eq!(
+        unique.len(),
+        35,
+        "35 real menu actions (33 menu-only + 2 shared with terminal.new/close) map to distinct ids"
+    );
+    let draft = registry.shortcut_draft(Platform::WindowsLinux);
+    let shortcut_ids: Vec<&str> = draft.action_ids().map(ActionId::as_str).collect();
+    assert_eq!(shortcut_ids.len(), 7);
+    for action_id in &unique {
+        let definition = registry.get(action_id).unwrap();
+        if definition.supports(ActionTrigger::Shortcut) {
+            assert!(shortcut_ids.contains(&action_id.as_str()));
+        } else {
+            assert!(
+                definition
+                    .default_shortcuts(Platform::WindowsLinux)
+                    .is_empty()
+                    && definition.default_shortcuts(Platform::MacOs).is_empty(),
+                "menu-only action {action_id} must not gain default shortcuts"
+            );
+            assert!(
+                !shortcut_ids.contains(&action_id.as_str()),
+                "menu-only action {action_id} must not appear in the savable shortcut list"
+            );
+            assert!(!definition.supports(ActionTrigger::Button));
+        }
+    }
+    // Withdrawn database menu variants have no action id: they stay inert and
+    // cannot be dispatched through the registry.
+    for action in [
+        MenuAction::AddDbConfig { group_id: None },
+        MenuAction::EditDbConfig { id: "db-1".into() },
+        MenuAction::MoveDbConfig { id: "db-1".into() },
+        MenuAction::NewGroup {
+            kind: GroupKind::Database,
+            parent_id: None,
+        },
+        MenuAction::RenameGroup {
+            kind: GroupKind::Database,
+            id: "g".into(),
+        },
+        MenuAction::MoveGroup {
+            kind: GroupKind::Database,
+            id: "g".into(),
+        },
+        MenuAction::DeleteGroup {
+            kind: GroupKind::Database,
+            id: "g".into(),
+        },
+    ] {
+        assert!(
+            action.action_id().is_none(),
+            "withdrawn database menu {action:?} must not have a registered action"
+        );
+    }
+}
+
+#[test]
+fn registered_menu_only_actions_follow_the_registry_ime_gate_and_real_clicks_execute_them() {
+    let mut ui = Ui::new(true);
+    let rename = id(action_ids::TERMINAL_RENAME);
+    let clear = id(action_ids::TERMINAL_CLEAR);
+
+    // Open the real 页签 menu and freeze it with IME composition active: the
+    // menu-only rename entry is disabled by registry.evaluate, and clicking it
+    // must not dispatch or open the dialog.
+    ui.click(find_tab_menu_button(&ui), Btn::Primary);
+    assert!(ui.visible("重命名页签…"));
+    let log_before = ui.app.action_dispatch_log().len();
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+    assert!(
+        ui.has("输入法组词中"),
+        "registry IME gate must disable menu-only entries; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    let rename_pos = ui
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "重命名页签…")
+        .unwrap()
+        .1;
+    ui.click(rename_pos, Btn::Primary);
+    assert_eq!(ui.app.action_executor_runs(&rename), 0);
+    assert_eq!(ui.app.action_dispatch_log().len(), log_before);
+
+    // Ending composition re-evaluates the menu through the registry and the
+    // real click now executes the registered terminal.rename handler.
+    ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    ui.settle();
+    ui.left_exact("重命名页签…");
+    assert_eq!(ui.app.action_executor_runs(&rename), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, rename);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(
+        ui.visible("重命名页签"),
+        "the legacy rename dialog must still open; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    ui.key(Key::Escape, Mods::default());
+
+    // Another real menu-only action (terminal.clear from the terminal body ⋯
+    // menu) executes through the same registry path.
+    let more = ui
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal ⋯ button; tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1;
+    ui.click(more, Btn::Primary);
+    assert!(ui.visible("清屏"));
+    ui.left_exact("清屏");
+    assert_eq!(ui.app.action_executor_runs(&clear), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, clear);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+}
+
+#[test]
+fn menu_only_action_availability_permission_and_ime_gate_come_from_registry_evaluate() {
+    let fixture = MenuFixture::demo();
+    let target = fixture.terminal_tab_target();
+    let rename = id(action_ids::TERMINAL_RENAME);
+
+    // With the real application registry the real terminal.rename entry is
+    // enabled and keeps its captured MenuAction payload.
+    let registry = default_application_action_registry();
+    let ready = fixture.context(Some(&registry), ActionContext::new());
+    let sections = build_menu(&target, &ready);
+    let entry = find_menu_entry(&sections, "重命名页签…");
+    assert!(entry.enabled);
+    assert_eq!(
+        entry.action.as_ref().and_then(MenuAction::action_id),
+        Some(rename.clone())
+    );
+    assert_eq!(
+        registry
+            .evaluate(&rename, ActionTrigger::Menu, &ActionContext::new())
+            .gate,
+        ActionGate::Ready
+    );
+
+    // IME composition disables the menu-only entry through evaluate.
+    let composing = fixture.context(Some(&registry), ActionContext::new().composing());
+    let sections = build_menu(&target, &composing);
+    let entry = find_menu_entry(&sections, "重命名页签…");
+    assert!(!entry.enabled && entry.action.is_none());
+    assert!(entry.reason.as_deref().unwrap_or("").contains("输入法组词"));
+
+    // A permission requirement on the registered action disables the menu-only
+    // entry; granting the same permission in ActionContext makes it ready.
+    let permission = PermissionId::new("terminal.rename").unwrap();
+    let mut custom = ActionRegistry::new();
+    custom
+        .register(
+            ActionDefinition::builder(rename.clone(), "重命名页签")
+                .executor(|_| Ok(ActionOutput::new("ok")))
+                .require_permission(permission.clone())
+                .build(),
+        )
+        .unwrap();
+    let denied = fixture.context(Some(&custom), ActionContext::new());
+    let sections = build_menu(&target, &denied);
+    let entry = find_menu_entry(&sections, "重命名页签…");
+    assert!(!entry.enabled && entry.action.is_none());
+    let reason = entry.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("权限不足") && reason.contains("terminal.rename"),
+        "{reason}"
+    );
+    let granted = fixture.context(Some(&custom), ActionContext::new().grant(permission));
+    let sections = build_menu(&target, &granted);
+    let entry = find_menu_entry(&sections, "重命名页签…");
+    assert!(entry.enabled);
+    assert_eq!(
+        entry.action.as_ref().and_then(MenuAction::action_id),
+        Some(rename.clone())
+    );
 }

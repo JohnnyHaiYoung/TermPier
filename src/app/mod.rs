@@ -537,6 +537,149 @@ fn app_action_specs() -> [AppActionSpec; 7] {
     ]
 }
 
+/// Every real menu-only action (already implemented by the existing menu
+/// handlers) registered with the application registry. They are Menu-trigger
+/// only, carry no default shortcuts and never claim shortcut/button entries.
+fn menu_action_specs() -> [AppActionSpec; 33] {
+    fn spec(id: &'static str, label: &'static str, description: &'static str) -> AppActionSpec {
+        AppActionSpec {
+            id,
+            label,
+            description,
+            triggers: ActionTriggers::MENU,
+            windows_linux: &[],
+            macos: &[],
+        }
+    }
+    [
+        spec(action_ids::GROUP_NEW, "新建分组", "新建 SSH 分组"),
+        spec(
+            action_ids::GROUP_RENAME,
+            "重命名分组",
+            "重命名选中的 SSH 分组",
+        ),
+        spec(
+            action_ids::GROUP_MOVE,
+            "移至分组",
+            "把 SSH 分组移动到另一个分组",
+        ),
+        spec(
+            action_ids::GROUP_DELETE,
+            "删除分组",
+            "删除选中的 SSH 分组（带作用域与版本确认）",
+        ),
+        spec(action_ids::HOST_ADD, "添加 SSH 主机", "新建 SSH 主机配置"),
+        spec(
+            action_ids::HOST_EDIT,
+            "编辑主机配置",
+            "编辑选中的 SSH 主机配置",
+        ),
+        spec(
+            action_ids::HOST_MOVE,
+            "移动主机分组",
+            "把 SSH 主机移动到另一个分组",
+        ),
+        spec(
+            action_ids::HOST_OPEN,
+            "打开主机",
+            "打开选中的 SSH 主机工作区",
+        ),
+        spec(
+            action_ids::TERMINAL_CLOSE_OTHERS,
+            "关闭其他页签",
+            "关闭同一主机内除当前页签外的其它终端页签",
+        ),
+        spec(
+            action_ids::TERMINAL_RENAME,
+            "重命名页签",
+            "重命名当前终端页签",
+        ),
+        spec(
+            action_ids::TERMINAL_SIMULATE_RECONNECT,
+            "模拟重连",
+            "演示工作区：推进连接代际并丢弃旧代际延迟事件",
+        ),
+        spec(
+            action_ids::TERMINAL_NEW_AT_DIR,
+            "在此目录新开终端",
+            "在指定目录新建独立终端页签",
+        ),
+        spec(
+            action_ids::TERMINAL_CLEAR,
+            "清屏",
+            "清空当前终端输出（仅界面显示）",
+        ),
+        spec(
+            action_ids::LAYOUT_RESET_HOST,
+            "恢复此主机默认布局",
+            "重置该主机的左右布局分栏为默认值",
+        ),
+        spec(
+            action_ids::FILE_OPEN_DIRECTORY,
+            "打开目录",
+            "进入演示文件目录",
+        ),
+        spec(action_ids::FILE_PREVIEW, "只读预览", "只读预览演示文件"),
+        spec(action_ids::FILE_COPY_PATH, "复制路径", "复制演示文件路径"),
+        spec(action_ids::FILE_REFRESH, "刷新文件列表", "刷新演示文件列表"),
+        spec(
+            action_ids::SETTINGS_TOGGLE_HIDDEN_FILES,
+            "显示/隐藏点文件",
+            "切换是否显示隐藏文件（保存设置）",
+        ),
+        spec(
+            action_ids::SFTP_OPEN_DIRECTORY,
+            "打开远程目录",
+            "在真实 SFTP 面板打开远程目录",
+        ),
+        spec(
+            action_ids::SFTP_COPY_PATH,
+            "复制远程路径",
+            "复制真实远程路径",
+        ),
+        spec(
+            action_ids::SFTP_REFRESH_FILES,
+            "刷新远程目录",
+            "刷新真实 SFTP 文件列表",
+        ),
+        spec(action_ids::SFTP_DOWNLOAD, "下载…", "下载远端文件或目录"),
+        spec(
+            action_ids::SFTP_UPLOAD_HERE,
+            "上传到此处",
+            "上传本地文件到当前远端目录",
+        ),
+        spec(action_ids::SFTP_COPY, "复制", "复制远端条目到远端剪贴板"),
+        spec(action_ids::SFTP_CUT, "剪切", "剪切远端条目到远端剪贴板"),
+        spec(
+            action_ids::SFTP_PASTE,
+            "粘贴到此处",
+            "把远端剪贴板内容粘贴到当前目录",
+        ),
+        spec(action_ids::SFTP_EDIT_OPEN, "编辑…", "打开远端文本编辑器"),
+        spec(
+            action_ids::SFTP_RENAME_OPEN,
+            "重命名…",
+            "打开远端重命名对话框",
+        ),
+        spec(
+            action_ids::SFTP_PERMISSIONS_OPEN,
+            "权限…",
+            "打开远端权限对话框",
+        ),
+        spec(action_ids::SFTP_DELETE_OPEN, "删除…", "打开远端删除确认"),
+        spec(
+            action_ids::SFTP_MKDIR_OPEN,
+            "新建目录…",
+            "打开新建远端目录对话框",
+        ),
+        spec(
+            action_ids::SFTP_CREATE_FILE_OPEN,
+            "新建文件…",
+            "打开新建远端文件对话框",
+        ),
+    ]
+}
+
 /// Shared executor plumbing for the application-level registry.
 ///
 /// [`crate::m1::actions::ActionExecutor`] is `Fn(&ActionContext)` and cannot
@@ -558,7 +701,7 @@ impl AppActionRuntime {
         let executor_runs: Arc<Mutex<HashMap<ActionId, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mut registry = ActionRegistry::new();
-        for spec in app_action_specs() {
+        for spec in app_action_specs().into_iter().chain(menu_action_specs()) {
             let id = ActionId::new(spec.id).expect("application action id must be valid");
             let queued_id = id.clone();
             let counted_id = id.clone();
@@ -630,6 +773,13 @@ impl AppActionRuntime {
 /// persist these; tests compare snapshot baselines against the same source.
 pub fn default_application_shortcuts(platform: Platform) -> ShortcutsSettings {
     default_shortcut_settings(&AppActionRuntime::new().registry, platform)
+}
+
+/// Fresh default application registry (registration order preserved). Used by
+/// pure menu-model tests that need to evaluate entries without building a
+/// full `TermPierApp`.
+pub fn default_application_action_registry() -> ActionRegistry {
+    AppActionRuntime::new().registry
 }
 
 /// Focus class for user-added shortcut chords. Default chords keep the finer
@@ -1471,7 +1621,18 @@ impl TermPierApp {
             action_ids::TERMINAL_PASTE => self.perform_paste_terminal_text(),
             action_ids::TERMINAL_INTERRUPT => self.perform_interrupt(),
             action_ids::CONTEXT_MENU_OPEN => self.perform_open_context_menu(entry, ctx),
-            _ => {}
+            _ => {
+                // Menu-only registered actions carry their captured
+                // `MenuAction` payload in `entry` and execute the existing
+                // handler through the queued executor command. The payload
+                // must map back to this exact action id, so a misrouted or
+                // withdrawn MenuAction can never execute another handler.
+                if let Some(ActionEntryTarget::Menu(menu_action)) = entry {
+                    if menu_action.action_id().as_ref() == Some(action) {
+                        self.perform_menu_only_action(menu_action.clone(), ctx);
+                    }
+                }
+            }
         }
     }
 
@@ -1779,35 +1940,32 @@ impl TermPierApp {
 
     pub(super) fn perform_action(&mut self, action: MenuAction, ctx: &Context) {
         self.close_menu();
-        // M1-01：数据库菜单已从产品界面撤下；即使旧菜单动作在内存中残留，
-        // 也不执行任何数据库配置变更。
-        if !DATABASE_ENTRY_ENABLED
-            && matches!(
-                &action,
-                MenuAction::AddDbConfig { .. }
-                    | MenuAction::EditDbConfig { .. }
-                    | MenuAction::MoveDbConfig { .. }
-                    | MenuAction::NewGroup {
-                        kind: GroupKind::Database,
-                        ..
-                    }
-                    | MenuAction::RenameGroup {
-                        kind: GroupKind::Database,
-                        ..
-                    }
-                    | MenuAction::MoveGroup {
-                        kind: GroupKind::Database,
-                        ..
-                    }
-                    | MenuAction::DeleteGroup {
-                        kind: GroupKind::Database,
-                        ..
-                    }
-            )
-        {
+        // Withdrawn database menu variants (M1-01) have no registered id and
+        // stay inert even when an old in-memory MenuAction is dispatched.
+        let Some(action_id) = action.action_id() else {
             return;
-        }
+        };
+        // Every real menu entry shares the registry gate and executor queue
+        // with shortcuts/buttons. The captured MenuAction travels as entry
+        // payload, so the legacy task functions never read an active-tab guess.
+        let entry = ActionEntryTarget::Menu(action);
+        let outcome =
+            self.dispatch_registered_action(&action_id, ActionTrigger::Menu, Some(&entry), ctx);
+        self.report_action_outcome(&outcome);
+    }
+
+    /// Executes one registered menu-only action. Reached only from the
+    /// registry executor queue (`execute_registered_action`), so permission,
+    /// confirmation, IME and known-action gates are the shared M1-07 ones.
+    /// The dialog, confirmation-token and version-bound flows below are the
+    /// same implementations the old direct match used.
+    fn perform_menu_only_action(&mut self, action: MenuAction, ctx: &Context) {
         match action {
+            MenuAction::CopyTerminal { .. } | MenuAction::CloseTerminal { .. } => {
+                // These ids route to the shared terminal.new/close kernels in
+                // `execute_registered_action`; the menu-only fallback never sees
+                // them.
+            }
             MenuAction::NewGroup { kind, parent_id } => {
                 self.open_group_dialog(kind, None, parent_id);
             }
@@ -1829,41 +1987,21 @@ impl TermPierApp {
             MenuAction::AddSshHost { group_id } => {
                 self.open_ssh_host_dialog(None, group_id);
             }
-            MenuAction::AddDbConfig { group_id } => {
-                self.open_db_dialog(None, group_id);
-            }
             MenuAction::EditSshHost { id } => {
                 let group = self.config.host(&id).and_then(|h| h.group_id.clone());
                 self.open_ssh_host_dialog(Some(id), group);
             }
-            MenuAction::EditDbConfig { id } => {
-                let group = self.config.db_config(&id).and_then(|c| c.group_id.clone());
-                self.open_db_dialog(Some(id), group);
-            }
+            // Withdrawn database menu variants have no registered id
+            // (MenuAction::action_id is None) and can never reach the registry
+            // executor. Kept inert here to preserve an exhaustive match.
+            MenuAction::AddDbConfig { .. }
+            | MenuAction::EditDbConfig { .. }
+            | MenuAction::MoveDbConfig { .. } => {}
             MenuAction::MoveSshHost { id } => self.open_move_ssh_host_dialog(id),
-            MenuAction::MoveDbConfig { id } => self.open_move_db_config_dialog(id),
             MenuAction::OpenSshHost { id } => {
                 self.host_switcher_open = false;
                 self.switcher_rect = None;
                 self.open_ssh_host(&id);
-            }
-            action @ (MenuAction::CopyTerminal { .. } | MenuAction::CloseTerminal { .. }) => {
-                // M1-07 menu adapter: these two menu entries already have a
-                // registered application action. Dispatch through the same
-                // ActionRegistry/executor as the keyboard shortcut; the
-                // captured menu target (`host_id`, `terminal_id`) is forwarded
-                // to the shared implementation unchanged.
-                let shared = action
-                    .shared_action_id()
-                    .expect("mapped menu action has a registered id");
-                let entry = ActionEntryTarget::Menu(action.clone());
-                let outcome = self.dispatch_registered_action(
-                    &shared,
-                    ActionTrigger::Menu,
-                    Some(&entry),
-                    ctx,
-                );
-                self.report_action_outcome(&outcome);
             }
             MenuAction::CloseOtherTerminals { host_id, keep_id } => {
                 if let Some(count) = self.runtime.close_other_terminals(&host_id, &keep_id) {

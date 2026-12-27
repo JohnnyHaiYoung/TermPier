@@ -181,6 +181,42 @@ pub mod action_ids {
     pub const TERMINAL_PASTE: &str = "terminal.paste";
     pub const TERMINAL_INTERRUPT: &str = "terminal.interrupt";
     pub const CONTEXT_MENU_OPEN: &str = "context_menu.open";
+
+    // Menu-only real actions. They are registered with the application
+    // registry (Menu trigger only) and execute the same menu handlers.
+    pub const GROUP_NEW: &str = "group.new";
+    pub const GROUP_RENAME: &str = "group.rename";
+    pub const GROUP_MOVE: &str = "group.move";
+    pub const GROUP_DELETE: &str = "group.delete";
+    pub const HOST_ADD: &str = "host.add";
+    pub const HOST_EDIT: &str = "host.edit";
+    pub const HOST_MOVE: &str = "host.move";
+    pub const HOST_OPEN: &str = "host.open";
+    pub const TERMINAL_CLOSE_OTHERS: &str = "terminal.close_others";
+    pub const TERMINAL_RENAME: &str = "terminal.rename";
+    pub const TERMINAL_SIMULATE_RECONNECT: &str = "terminal.simulate_reconnect";
+    pub const TERMINAL_NEW_AT_DIR: &str = "terminal.new_at_dir";
+    pub const TERMINAL_CLEAR: &str = "terminal.clear";
+    pub const LAYOUT_RESET_HOST: &str = "layout.reset_host";
+    pub const FILE_OPEN_DIRECTORY: &str = "file.open_directory";
+    pub const FILE_PREVIEW: &str = "file.preview";
+    pub const FILE_COPY_PATH: &str = "file.copy_path";
+    pub const FILE_REFRESH: &str = "file.refresh";
+    pub const SETTINGS_TOGGLE_HIDDEN_FILES: &str = "settings.toggle_hidden_files";
+    pub const SFTP_OPEN_DIRECTORY: &str = "sftp.open_directory";
+    pub const SFTP_COPY_PATH: &str = "sftp.copy_path";
+    pub const SFTP_REFRESH_FILES: &str = "sftp.refresh_files";
+    pub const SFTP_DOWNLOAD: &str = "sftp.download";
+    pub const SFTP_UPLOAD_HERE: &str = "sftp.upload_here";
+    pub const SFTP_COPY: &str = "sftp.copy";
+    pub const SFTP_CUT: &str = "sftp.cut";
+    pub const SFTP_PASTE: &str = "sftp.paste";
+    pub const SFTP_EDIT_OPEN: &str = "sftp.edit_open";
+    pub const SFTP_RENAME_OPEN: &str = "sftp.rename_open";
+    pub const SFTP_PERMISSIONS_OPEN: &str = "sftp.permissions_open";
+    pub const SFTP_DELETE_OPEN: &str = "sftp.delete_open";
+    pub const SFTP_MKDIR_OPEN: &str = "sftp.mkdir_open";
+    pub const SFTP_CREATE_FILE_OPEN: &str = "sftp.create_file_open";
 }
 
 impl ShortcutAction {

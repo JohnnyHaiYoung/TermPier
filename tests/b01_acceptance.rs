@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+use termpier::app::default_application_action_registry;
 use termpier::cli::{parse_args, RunConfig};
 use termpier::config::ConfigState;
 use termpier::demo::*;
@@ -595,6 +596,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
     runtime.ensure_demo_workspace(DEMO_HOST_A_ID);
     runtime.ensure_demo_workspace(DEMO_HOST_B_ID);
     let settings = Settings::default();
+    let default_registry = default_application_action_registry();
     let ctx = MenuContext {
         active_mode: Mode::Ssh,
         active_host: Some(DEMO_HOST_A_ID),
@@ -604,7 +606,7 @@ fn a05_menu_capture_is_pure_and_bound_to_scope_target_and_generation() {
         settings: &settings,
         platform: Platform::WindowsLinux,
         has_remote_clipboard: false,
-        action_registry: None,
+        action_registry: Some(&default_registry),
         action_context: Default::default(),
     };
     let config_before = config.clone();

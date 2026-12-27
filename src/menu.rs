@@ -251,22 +251,63 @@ pub enum MenuAction {
 }
 
 impl MenuAction {
-    /// M1-07 shared application action for the menu entries whose real
-    /// executor is already registered. Parameterised variants keep their
-    /// captured target (`host_id`, `terminal_id`); the adapter in
-    /// `app::TermPierApp` forwards that target to the same registered
-    /// executor the keyboard shortcut uses.
+    /// Single source for the MenuAction → stable application action id
+    /// mapping. Every implemented, product-visible menu action maps to one
+    /// registered `ActionDefinition`; parameterised variants keep their
+    /// captured payload in `MenuAction` (the app adapter forwards it).
     ///
-    /// TODO(M1-07 follow-up): migrate the remaining menu-only actions
-    /// (clear, rename, SFTP, layout, ...) to registered `ActionDefinition`s
-    /// and reuse `ActionRegistry::evaluate` for `build_menu` availability.
-    /// Until then those entries still call the existing menu handler
-    /// directly; only the two terminal entries below share the registry.
-    pub fn shared_action_id(&self) -> Option<ActionId> {
+    /// `CopyTerminal` / `CloseTerminal` intentionally share the keyboard
+    /// `terminal.new` / `terminal.close` ids so every entry uses one executor.
+    /// The withdrawn legacy database menu variants return `None`: they are not
+    /// registered and `perform_action` keeps them inert (M1-01).
+    pub fn action_id(&self) -> Option<ActionId> {
         let id = match self {
+            MenuAction::NewGroup { kind, .. } if *kind == GroupKind::Ssh => action_ids::GROUP_NEW,
+            MenuAction::RenameGroup { kind, .. } if *kind == GroupKind::Ssh => {
+                action_ids::GROUP_RENAME
+            }
+            MenuAction::MoveGroup { kind, .. } if *kind == GroupKind::Ssh => action_ids::GROUP_MOVE,
+            MenuAction::DeleteGroup { kind, .. } if *kind == GroupKind::Ssh => {
+                action_ids::GROUP_DELETE
+            }
+            MenuAction::NewGroup { .. }
+            | MenuAction::RenameGroup { .. }
+            | MenuAction::MoveGroup { .. }
+            | MenuAction::DeleteGroup { .. }
+            | MenuAction::AddDbConfig { .. }
+            | MenuAction::EditDbConfig { .. }
+            | MenuAction::MoveDbConfig { .. } => return None,
+            MenuAction::AddSshHost { .. } => action_ids::HOST_ADD,
+            MenuAction::EditSshHost { .. } => action_ids::HOST_EDIT,
+            MenuAction::MoveSshHost { .. } => action_ids::HOST_MOVE,
+            MenuAction::OpenSshHost { .. } => action_ids::HOST_OPEN,
             MenuAction::CopyTerminal { .. } => action_ids::TERMINAL_NEW,
             MenuAction::CloseTerminal { .. } => action_ids::TERMINAL_CLOSE,
-            _ => return None,
+            MenuAction::CloseOtherTerminals { .. } => action_ids::TERMINAL_CLOSE_OTHERS,
+            MenuAction::RenameTerminal { .. } => action_ids::TERMINAL_RENAME,
+            MenuAction::SimulateReconnect { .. } => action_ids::TERMINAL_SIMULATE_RECONNECT,
+            MenuAction::NewTerminalAtDir { .. } => action_ids::TERMINAL_NEW_AT_DIR,
+            MenuAction::ClearTerminal { .. } => action_ids::TERMINAL_CLEAR,
+            MenuAction::ResetLayoutForHost { .. } => action_ids::LAYOUT_RESET_HOST,
+            MenuAction::OpenDirectory { .. } => action_ids::FILE_OPEN_DIRECTORY,
+            MenuAction::OpenFilePreview { .. } => action_ids::FILE_PREVIEW,
+            MenuAction::CopyFilePath { .. } => action_ids::FILE_COPY_PATH,
+            MenuAction::RefreshFiles { .. } => action_ids::FILE_REFRESH,
+            MenuAction::ToggleHiddenFiles => action_ids::SETTINGS_TOGGLE_HIDDEN_FILES,
+            MenuAction::RealOpenDirectory { .. } => action_ids::SFTP_OPEN_DIRECTORY,
+            MenuAction::RealCopyPath { .. } => action_ids::SFTP_COPY_PATH,
+            MenuAction::RealRefreshFiles { .. } => action_ids::SFTP_REFRESH_FILES,
+            MenuAction::RealDownload { .. } => action_ids::SFTP_DOWNLOAD,
+            MenuAction::RealUploadHere { .. } => action_ids::SFTP_UPLOAD_HERE,
+            MenuAction::RealCopy { .. } => action_ids::SFTP_COPY,
+            MenuAction::RealCut { .. } => action_ids::SFTP_CUT,
+            MenuAction::RealPaste { .. } => action_ids::SFTP_PASTE,
+            MenuAction::RealEditOpen { .. } => action_ids::SFTP_EDIT_OPEN,
+            MenuAction::RealRenameOpen { .. } => action_ids::SFTP_RENAME_OPEN,
+            MenuAction::RealPermissionsOpen { .. } => action_ids::SFTP_PERMISSIONS_OPEN,
+            MenuAction::RealDeleteOpen { .. } => action_ids::SFTP_DELETE_OPEN,
+            MenuAction::RealMkdirOpen { .. } => action_ids::SFTP_MKDIR_OPEN,
+            MenuAction::RealCreateFileOpen { .. } => action_ids::SFTP_CREATE_FILE_OPEN,
         };
         Some(ActionId::new(id).expect("static application action id is valid"))
     }
@@ -341,7 +382,7 @@ pub struct MenuContext<'a> {
     pub platform: Platform,
     pub has_remote_clipboard: bool,
     /// M1-07 shared application action registry. When present, menu entries
-    /// whose [`MenuAction::shared_action_id`] resolves to a registered action
+    /// whose [`MenuAction::action_id`] resolves to a registered action
     /// take their enabled state and disabled reason from
     /// [`ActionRegistry::evaluate`] — the same gate as shortcuts and buttons.
     /// `None` means the caller did not wire a registry; shared entries are
@@ -1007,45 +1048,49 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
         }
     }
 
-    apply_shared_action_gates(&mut sections, ctx);
+    apply_registered_action_gates(&mut sections, ctx);
     sections
 }
 
-/// Apply the shared M1-07 registry gate to menu entries that map to an already
-/// registered application action. Availability, permission and confirmation
-/// decisions come only from [`ActionRegistry::evaluate`]; this function never
-/// re-implements them. An entry stopped by the gate is made inert (no action)
-/// and carries the user-facing reason, matching the existing menu contract.
-fn apply_shared_action_gates(sections: &mut [MenuSection], ctx: &MenuContext<'_>) {
+/// Apply the M1-07 registry gate to every menu entry whose [`MenuAction`] maps
+/// to a registered application action (`MenuAction::action_id`). Permission,
+/// confirmation, IME, trigger-support and unknown-action decisions come only
+/// from [`ActionRegistry::evaluate`]. Target-dependent availability (for
+/// example "no other tabs" or "remote clipboard empty") is still produced by
+/// the menu builder above, because the registry's `ActionContext` carries no
+/// menu target facts; disabled entries there carry no action at all.
+/// An entry stopped by the registry gate is made inert (no action) and carries
+/// the user-facing reason, matching the existing menu contract.
+fn apply_registered_action_gates(sections: &mut [MenuSection], ctx: &MenuContext<'_>) {
     for entry in sections.iter_mut().flatten() {
         let Some(action) = entry.action.as_ref() else {
             continue;
         };
-        let Some(shared) = action.shared_action_id() else {
+        let Some(action_id) = action.action_id() else {
             continue;
         };
         let Some(registry) = ctx.action_registry else {
-            disable_shared_entry(
+            disable_registered_entry(
                 entry,
                 "动作注册表未接入，无法判定该菜单动作是否可用".to_string(),
             );
             continue;
         };
-        let evaluation = registry.evaluate(&shared, ActionTrigger::Menu, &ctx.action_context);
+        let evaluation = registry.evaluate(&action_id, ActionTrigger::Menu, &ctx.action_context);
         match evaluation.gate {
             ActionGate::Ready => {}
-            ActionGate::ConfirmationRequired => disable_shared_entry(
+            ActionGate::ConfirmationRequired => disable_registered_entry(
                 entry,
                 "该动作需要确认，但确认对话框尚未接入；本次不可执行".to_string(),
             ),
             ActionGate::UnknownAction => {
-                disable_shared_entry(entry, "该动作尚未注册，不能从菜单执行".to_string())
+                disable_registered_entry(entry, "该动作尚未注册，不能从菜单执行".to_string())
             }
             ActionGate::TriggerNotSupported { .. } => {
-                disable_shared_entry(entry, "该动作不支持菜单入口".to_string())
+                disable_registered_entry(entry, "该动作不支持菜单入口".to_string())
             }
             ActionGate::ImeComposing => {
-                disable_shared_entry(entry, "输入法组词中，暂不触发动作".to_string())
+                disable_registered_entry(entry, "输入法组词中，暂不触发动作".to_string())
             }
             ActionGate::PermissionDenied { missing } => {
                 let missing = missing
@@ -1053,14 +1098,14 @@ fn apply_shared_action_gates(sections: &mut [MenuSection], ctx: &MenuContext<'_>
                     .map(|permission| permission.as_str())
                     .collect::<Vec<_>>()
                     .join("、");
-                disable_shared_entry(entry, format!("权限不足：缺少 {missing}"));
+                disable_registered_entry(entry, format!("权限不足：缺少 {missing}"));
             }
-            ActionGate::Unavailable { reason } => disable_shared_entry(entry, reason),
+            ActionGate::Unavailable { reason } => disable_registered_entry(entry, reason),
         }
     }
 }
 
-fn disable_shared_entry(entry: &mut MenuEntry, reason: String) {
+fn disable_registered_entry(entry: &mut MenuEntry, reason: String) {
     entry.enabled = false;
     entry.action = None;
     entry.reason = Some(reason);
