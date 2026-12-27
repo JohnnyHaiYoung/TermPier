@@ -100,3 +100,59 @@ fn runtime_reconnect_invalidates_only_old_generation_tasks() {
     assert_eq!(rt.task_registry().state(&other), Some(TaskState::Running));
     assert_eq!(rt.task_registry().get(&old).unwrap().generation.get(), 1);
 }
+
+#[test]
+fn cancelling_one_runtime_delivery_suppresses_only_that_result_and_settles_tasks() {
+    use std::time::{Duration, Instant};
+    use termpier::workspace::{Runtime, WorkspaceSeed};
+    let mut rt = Runtime::new();
+    rt.open_workspace(WorkspaceSeed {
+        host_id: "A".into(),
+        home_dir: "/srv".into(),
+        username: "dev".into(),
+        hostname: "h".into(),
+        banner: vec![],
+    });
+    let term = rt.workspace("A").unwrap().terminals[0].id.clone();
+    let first = rt
+        .enqueue_delayed_output("A", &term, "cancelled-result", Duration::from_millis(300))
+        .unwrap();
+    let second = rt
+        .enqueue_delayed_output("A", &term, "delivered-result", Duration::from_millis(300))
+        .unwrap();
+    let op1 = rt
+        .pending_operation_for_request(first.request_id)
+        .unwrap()
+        .clone();
+    let op2 = rt
+        .pending_operation_for_request(second.request_id)
+        .unwrap()
+        .clone();
+    assert_eq!(rt.task_registry().state(&op1), Some(TaskState::Running));
+    assert_eq!(
+        rt.cancel_pending_request(first.request_id),
+        TaskCancelOutcome::Cancelled
+    );
+    assert_eq!(rt.task_registry().state(&op1), Some(TaskState::Cancelled));
+    assert_eq!(rt.task_registry().state(&op2), Some(TaskState::Running));
+    let report = rt.deliver_due(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        (
+            report.applied,
+            report.cancelled,
+            report.stale,
+            report.unknown
+        ),
+        (1, 1, 0, 0)
+    );
+    let lines: Vec<String> = rt.workspace("A").unwrap().terminals[0]
+        .lines
+        .iter()
+        .map(|l| l.text.clone())
+        .collect();
+    assert!(!lines.iter().any(|t| t == "cancelled-result"));
+    assert!(lines.iter().any(|t| t == "delivered-result"));
+    assert_eq!(rt.task_registry().state(&op1), Some(TaskState::Cancelled));
+    assert_eq!(rt.task_registry().state(&op2), Some(TaskState::Succeeded));
+    assert_eq!(rt.pending_count(), 0);
+}

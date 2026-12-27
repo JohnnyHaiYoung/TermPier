@@ -7,8 +7,8 @@
 //! applied to the exact session that issued it.
 
 use crate::demo;
-use crate::m1::ids::{ConnectionGeneration, RequestId, WorkspaceId};
-use crate::m1::lifecycle::TaskRegistry;
+use crate::m1::ids::{ConnectionGeneration, OperationId, RequestId, WorkspaceId};
+use crate::m1::lifecycle::{TaskCancelOutcome, TaskRegistry, TaskState};
 use crate::m1::target::{GenerationRegistry, TargetOutcome, TargetSnapshot};
 use crate::model::new_id;
 use std::collections::HashMap;
@@ -178,6 +178,8 @@ pub enum EventOutcome {
 pub struct PendingEvent {
     pub due: Instant,
     pub event: WorkspaceEvent,
+    /// M1-04 task for this queued delivery; None only for boundary-invalid ids.
+    pub operation: Option<OperationId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,11 +187,13 @@ pub struct DeliveryReport {
     pub applied: usize,
     pub stale: usize,
     pub unknown: usize,
+    /// Expired events suppressed because the owning OperationId was cancelled.
+    pub cancelled: usize,
 }
 
 impl DeliveryReport {
     pub fn total(&self) -> usize {
-        self.applied + self.stale + self.unknown
+        self.applied + self.stale + self.unknown + self.cancelled
     }
 }
 
@@ -537,9 +541,19 @@ impl Runtime {
             terminal_id: terminal_id.to_string(),
             text: text.into(),
         };
+        let operation = match (
+            WorkspaceId::new(host_id),
+            ConnectionGeneration::new(generation),
+        ) {
+            (Ok(workspace), Ok(generation)) => {
+                Some(self.task_registry.start(workspace, generation))
+            }
+            _ => None,
+        };
         self.pending.push(PendingEvent {
             due,
             event: event.clone(),
+            operation,
         });
         Some(event)
     }
@@ -559,6 +573,28 @@ impl Runtime {
 
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// OperationId bound to one still-queued M1-04 task, for precise cancellation.
+    pub fn pending_operation_for_request(&self, request_id: u64) -> Option<&OperationId> {
+        self.pending
+            .iter()
+            .find(|pending| pending.event.request_id == request_id)
+            .and_then(|pending| pending.operation.as_ref())
+    }
+
+    /// Cancels exactly the queued task that issued `request_id`. Other queued
+    /// tasks and other workspaces are untouched.
+    pub fn cancel_pending_request(&mut self, request_id: u64) -> TaskCancelOutcome {
+        let Some(operation) = self
+            .pending
+            .iter()
+            .find(|pending| pending.event.request_id == request_id)
+            .and_then(|pending| pending.operation.clone())
+        else {
+            return TaskCancelOutcome::NotFound;
+        };
+        self.task_registry.request_cancel(&operation)
     }
 
     /// Applies an event only to the workspace, generation and terminal that
@@ -614,15 +650,29 @@ impl Runtime {
         let mut remaining = Vec::new();
         for pending in self.pending.drain(..) {
             if pending.due <= now {
-                due_events.push(pending.event);
+                due_events.push(pending);
             } else {
                 remaining.push(pending);
             }
         }
         self.pending = remaining;
         let mut report = DeliveryReport::default();
-        for event in due_events {
-            match self.apply_event(event) {
+        for pending in due_events {
+            let event = pending.event;
+            if pending
+                .operation
+                .as_ref()
+                .is_some_and(|id| self.task_registry.state(id) == Some(TaskState::Cancelled))
+            {
+                report.cancelled += 1;
+                continue;
+            }
+            let outcome = self.apply_event(event);
+            let success = matches!(outcome, EventOutcome::Applied);
+            if let Some(operation) = pending.operation.as_ref() {
+                self.task_registry.finish(operation, success);
+            }
+            match outcome {
                 EventOutcome::Applied => report.applied += 1,
                 EventOutcome::StaleGeneration { .. } | EventOutcome::UnknownTerminal => {
                     report.stale += 1
