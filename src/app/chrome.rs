@@ -1,7 +1,7 @@
 //! Top bar and status bar rendering.
 
 use super::widgets::*;
-use super::TermPierApp;
+use super::{TermPierApp, DATABASE_ENTRY_ENABLED};
 use crate::config::display_host_address;
 use crate::layout::Side;
 use crate::model::*;
@@ -89,7 +89,12 @@ impl TermPierApp {
             ui.add_space(2.0);
 
             // SSH / Database mode switch.
+            // M1-01：数据库入口已退出 1.0 产品界面，一级导航只保留 SSH。
+            // 旧数据库配置数据与内部 Mode::Database 实现继续只读保留。
             for (mode, label) in [(Mode::Ssh, "SSH 终端"), (Mode::Database, "数据库")] {
+                if mode == Mode::Database && !DATABASE_ENTRY_ENABLED {
+                    continue;
+                }
                 let selected = self.mode == mode;
                 let response = ui.add(
                     egui::Button::new(
@@ -204,7 +209,7 @@ impl TermPierApp {
                         }
                     }
                 }
-            } else {
+            } else if DATABASE_ENTRY_ENABLED {
                 let selected_db = self
                     .selected_db
                     .as_deref()
@@ -376,7 +381,7 @@ impl TermPierApp {
                         ));
                     }
                 }
-                Mode::Database => {
+                Mode::Database if DATABASE_ENTRY_ENABLED => {
                     let count = self.config.db_configs.len();
                     if count == 0 {
                         ui.label(small("数据库 · 暂无连接".to_string()));
@@ -385,6 +390,8 @@ impl TermPierApp {
                     }
                     ui.label(small("· 本地配置，不启动驱动".to_string()));
                 }
+                // M1-01：数据库入口退出后不再显示数据库状态栏。
+                Mode::Database => {}
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);

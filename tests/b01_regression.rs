@@ -264,7 +264,7 @@ fn r01_multi_instance_merges_unrelated_and_keeps_draft_on_same_row_conflict() {
     let mut b = Ui::new(false);
     b.run = a.run.clone();
     b.restart();
-    b.left("数据库");
+    // M1-01：数据库入口已退出 1.0 产品界面；多实例合并继续用保留的 SSH 分组入口验证。
     b.create_group("QA-B");
     let names = |u: &Ui| {
         u.db()
@@ -665,7 +665,7 @@ fn r01c_delete_retry_after_conflict_and_busy_preserves_peer_host() {
 }
 
 #[test]
-fn r01c_cancel_after_busy_then_save_on_another_page_preserves_peer_host() {
+fn r01c_cancel_after_busy_then_save_an_ssh_group_preserves_peer_host() {
     let mut a = Ui::new(false);
     a.create_group("QA-old");
     let mut b = second_instance(&a);
@@ -677,12 +677,12 @@ fn r01c_cancel_after_busy_then_save_on_another_page_preserves_peer_host() {
     expect_busy_write_and_release_reader(&mut a, "保存名称", reader);
     a.left("取消");
     // The cancelled dialog must not leave the app on an old snapshot/revision pair.
-    a.left("数据库");
+    // M1-01：数据库页面已撤下，这里改用保留的 SSH 分组对话框继续验证。
     a.create_group("QA-other");
     a.restart();
     let c = a.db().load_config().unwrap();
     println!(
-        "after cancel + DB page save: groups={:?} host_count={}",
+        "after cancel + SSH group save: groups={:?} host_count={}",
         c.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
         c.ssh_hosts.len()
     );
@@ -695,59 +695,61 @@ fn r01c_cancel_after_busy_then_save_on_another_page_preserves_peer_host() {
     );
 }
 
+// M1-01：数据库表单已退出 1.0 产品界面；本用例改覆盖仍然保留的 SSH 主机表单：
+// 含口令的连接串仍被拒绝、旧库中的异常地址仍被遮蔽且不自动删除、重新编辑后修复。
 #[test]
 fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
     let mut u = Ui::new(false);
-    u.left("数据库");
-    u.left("＋ 添加数据库连接");
+    u.left("＋ 添加 SSH 主机");
     u.text("legacy");
-    let hint = "例如：db.internal 或 192.0.2.30";
+    let hint = "例如：192.0.2.10 或 api.internal";
     u.left(hint);
     let marker = "FAKE_MARKER_ONLY";
-    let uri = "postgresql://qa:FAKE_MARKER_ONLY@db.invalid/qa";
+    let uri = "ssh://qa:FAKE_MARKER_ONLY@host.invalid/qa";
     u.text(uri);
-    u.left("保存连接");
-    assert!(u.has("保存连接"), "invalid URI must not close the dialog");
+    u.left("保存主机");
+    assert!(u.has("保存主机"), "invalid URI must not close the dialog");
     assert!(u.has("主机地址格式无效"));
     assert!(u
         .labels
         .iter()
         .filter(|(s, _)| s.contains("主机地址格式无效"))
         .all(|(s, _)| !s.contains(marker)));
-    assert!(u.db().load_config().unwrap().db_configs.is_empty());
+    assert!(u.db().load_config().unwrap().ssh_hosts.is_empty());
     u.left("取消");
-    // Add a valid connection first, then simulate an invalid value written by an older build.
-    u.left("＋ 添加数据库连接");
+    // Add a valid SSH host first, then simulate an invalid value written by an older build.
+    u.left("＋ 添加 SSH 主机");
     u.text("legacy");
     u.left(hint);
-    u.text("db.internal");
-    u.left("保存连接");
+    u.text("host.internal");
+    u.left("例如：dev");
+    u.text("dev");
+    u.left("保存主机");
     let config = u.db().load_config().unwrap();
-    assert_eq!(config.db_configs.len(), 1);
-    let id = config.db_configs[0].id.clone();
+    assert_eq!(config.ssh_hosts.len(), 1);
+    let id = config.ssh_hosts[0].id.clone();
     let raw = rusqlite::Connection::open(&u.run.db_path).unwrap();
     raw.execute(
-        "UPDATE db_configs SET host = ?1 WHERE id = ?2",
+        "UPDATE ssh_hosts SET address = ?1 WHERE id = ?2",
         rusqlite::params![uri, id],
     )
     .unwrap();
     u.restart();
-    u.left("数据库");
     assert!(
         u.has("地址格式异常"),
         "legacy value must be masked and flagged"
     );
     assert!(
         !u.has(marker),
-        "legacy secret leaked into the database detail view"
+        "legacy secret leaked into the SSH host detail view"
     );
     let kept = u.db().load_config().unwrap();
     assert_eq!(
-        kept.db_configs.len(),
+        kept.ssh_hosts.len(),
         1,
-        "legacy config must not be auto-deleted"
+        "legacy host must not be auto-deleted"
     );
-    assert!(kept.db_configs[0].host.contains(marker));
+    assert!(kept.ssh_hosts[0].address.contains(marker));
     u.left("编辑配置");
     assert!(u.has("已保存的主机地址格式异常"));
     assert!(!u.has(marker), "legacy secret leaked into the edit form");
@@ -755,8 +757,8 @@ fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
     u.text("fixed.internal");
     u.left("保存修改");
     let fixed = u.db().load_config().unwrap();
-    assert_eq!(fixed.db_configs.len(), 1);
-    assert_eq!(fixed.db_configs[0].host, "fixed.internal");
+    assert_eq!(fixed.ssh_hosts.len(), 1);
+    assert_eq!(fixed.ssh_hosts[0].address, "fixed.internal");
     assert!(!u.has("地址格式异常"));
 }
 

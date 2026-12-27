@@ -346,6 +346,17 @@ pub fn target_exists(target: &MenuTarget, ctx: &MenuContext<'_>) -> bool {
         ctx.demo && ctx.active_host == Some(host_id) && ctx.runtime.workspace(host_id).is_some()
     };
     match target {
+        // M1-01：数据库已退出 1.0 产品界面。旧数据库分组/连接仍保留在配置里，
+        // 但数据库分组、数据库空白区与数据库连接行不再产生任何可打开的菜单
+        // 或可执行操作（即使上下文仍是旧的 Database 模式）。
+        MenuTarget::Group {
+            kind: GroupKind::Database,
+            ..
+        }
+        | MenuTarget::TreeBlank {
+            kind: GroupKind::Database,
+        }
+        | MenuTarget::DbConfigRow { .. } => false,
         MenuTarget::Group { kind, id } => ctx
             .config
             .group(id)
@@ -353,7 +364,6 @@ pub fn target_exists(target: &MenuTarget, ctx: &MenuContext<'_>) -> bool {
             .unwrap_or(false),
         MenuTarget::TreeBlank { kind } => kind.mode() == ctx.active_mode,
         MenuTarget::SshHostRow { id } => ctx.config.host(id).is_some(),
-        MenuTarget::DbConfigRow { id } => ctx.config.db_config(id).is_some(),
         MenuTarget::TerminalTab {
             host_id,
             terminal_id,
@@ -1082,16 +1092,39 @@ mod tests {
             "SSH group menu must not offer database add"
         );
 
+        // M1-01：数据库入口已退出 1.0 产品界面。数据库分组、数据库空白区与
+        // 数据库连接行不再有菜单；旧 Database 模式上下文下同样为空。
         let c_db = ctx(&config, &runtime, &settings, Mode::Database, None);
-        let blank_menu = build_menu(
-            &MenuTarget::TreeBlank {
+        let db_group = config.groups_of(GroupKind::Database)[0].clone();
+        let db_config_id = config.db_configs[0].id.clone();
+        let db_targets = [
+            MenuTarget::Group {
+                kind: GroupKind::Database,
+                id: db_group.id,
+            },
+            MenuTarget::TreeBlank {
                 kind: GroupKind::Database,
             },
-            &c_db,
+            MenuTarget::DbConfigRow { id: db_config_id },
+        ];
+        for target in &db_targets {
+            assert!(
+                !target_exists(target, &c_db),
+                "database target must be withdrawn: {target:?}"
+            );
+            assert!(build_menu(target, &c_db).is_empty());
+            assert!(build_menu(target, &c).is_empty());
+        }
+        let ssh_blank_menu = build_menu(
+            &MenuTarget::TreeBlank {
+                kind: GroupKind::Ssh,
+            },
+            &c,
         );
-        let bl = labels(&blank_menu);
-        assert!(bl.contains(&"添加数据库连接…"));
-        assert!(bl.iter().all(|l| !l.contains("SSH")));
+        let ssh_blank = labels(&ssh_blank_menu);
+        assert!(ssh_blank.contains(&"新建分组…"));
+        assert!(ssh_blank.contains(&"添加 SSH 主机…"));
+        assert!(ssh_blank.iter().all(|l| !l.contains("数据库")));
 
         let file_menu = build_menu(
             &MenuTarget::FileRow {
@@ -1176,6 +1209,80 @@ mod tests {
             .find(|e| e.label.starts_with("粘贴"))
             .unwrap();
         assert!(!paste.enabled && paste.action.is_none());
+    }
+
+    #[test]
+    fn database_menus_are_withdrawn_but_old_db_config_data_stays_in_memory() {
+        let (config, runtime, settings) = fixture();
+        let before = config.clone();
+        let db_group = config.groups_of(GroupKind::Database)[0].clone();
+        let db = config.db_configs[0].clone();
+        let ssh = ctx(
+            &config,
+            &runtime,
+            &settings,
+            Mode::Ssh,
+            Some(DEMO_HOST_A_ID),
+        );
+        let c_db = ctx(&config, &runtime, &settings, Mode::Database, None);
+        let targets = [
+            MenuTarget::Group {
+                kind: GroupKind::Database,
+                id: db_group.id.clone(),
+            },
+            MenuTarget::TreeBlank {
+                kind: GroupKind::Database,
+            },
+            MenuTarget::DbConfigRow { id: db.id.clone() },
+        ];
+        for target in &targets {
+            for c in [&ssh, &c_db] {
+                assert!(
+                    !target_exists(target, c),
+                    "database target must not resolve: {target:?}"
+                );
+                assert!(build_menu(target, c).is_empty());
+                let captured = OpenMenu::capture(target.clone(), [12.0, 34.0], c);
+                assert!(!captured.is_valid(c));
+            }
+        }
+        // The retained SSH menu surface is intact and never mixes database actions.
+        let ssh_home_menu = build_menu(
+            &MenuTarget::TreeBlank {
+                kind: GroupKind::Ssh,
+            },
+            &ssh,
+        );
+        let ssh_home = labels(&ssh_home_menu);
+        assert!(ssh_home.contains(&"新建分组…"));
+        assert!(ssh_home.contains(&"添加 SSH 主机…"));
+        assert!(ssh_home.iter().all(|l| !l.contains("数据库")));
+        let ssh_group = config.groups_of(GroupKind::Ssh)[0].clone();
+        let ssh_group_menu = build_menu(
+            &MenuTarget::Group {
+                kind: GroupKind::Ssh,
+                id: ssh_group.id.clone(),
+            },
+            &ssh,
+        );
+        let database_actions = actions(&ssh_group_menu)
+            .into_iter()
+            .filter(|a| {
+                matches!(
+                    **a,
+                    MenuAction::AddDbConfig { .. }
+                        | MenuAction::EditDbConfig { .. }
+                        | MenuAction::MoveDbConfig { .. }
+                )
+            })
+            .count();
+        assert_eq!(database_actions, 0);
+        // Building/filtering menus is read-only: the old database config remains
+        // in memory, including its group and connection fields.
+        assert_eq!(config, before);
+        assert_eq!(config.db_configs.len(), 1);
+        assert_eq!(config.db_configs[0], db);
+        assert_eq!(config.group(&db_group.id), Some(&db_group));
     }
 
     #[test]

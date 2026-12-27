@@ -46,6 +46,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+/// M1-01：数据库产品入口已退出 1.0 界面。旧数据库配置数据与 `Mode::Database`
+/// 内部实现继续只读保留；任何一级导航、模式切换、树、菜单或快捷键都不得
+/// 再进入数据库界面或修改数据库配置。
+pub(super) const DATABASE_ENTRY_ENABLED: bool = false;
+
 // The viewport and the toolbar share the same embedded, straight-alpha PNG.
 static APP_ICON: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| {
     Arc::new(
@@ -481,6 +486,11 @@ impl TermPierApp {
         if self.mode == mode {
             return;
         }
+        // M1-01：数据库入口已退出 1.0 产品界面；内部 Mode::Database 代码保留，
+        // 但不再允许经由任何 UI 或快捷键切换进入。
+        if mode == Mode::Database && !DATABASE_ENTRY_ENABLED {
+            return;
+        }
         self.mode = mode;
         self.close_transient_overlays();
         if mode == Mode::Ssh {
@@ -801,10 +811,12 @@ impl TermPierApp {
                                 kind: GroupKind::Ssh,
                             }),
                         }
-                    } else {
+                    } else if DATABASE_ENTRY_ENABLED {
                         Some(MenuTarget::TreeBlank {
                             kind: GroupKind::Database,
                         })
+                    } else {
+                        None
                     };
                     if let Some(target) = target {
                         self.open_menu(target, pos);
@@ -874,6 +886,34 @@ impl TermPierApp {
 
     pub(super) fn perform_action(&mut self, action: MenuAction, ctx: &Context) {
         self.close_menu();
+        // M1-01：数据库菜单已从产品界面撤下；即使旧菜单动作在内存中残留，
+        // 也不执行任何数据库配置变更。
+        if !DATABASE_ENTRY_ENABLED
+            && matches!(
+                &action,
+                MenuAction::AddDbConfig { .. }
+                    | MenuAction::EditDbConfig { .. }
+                    | MenuAction::MoveDbConfig { .. }
+                    | MenuAction::NewGroup {
+                        kind: GroupKind::Database,
+                        ..
+                    }
+                    | MenuAction::RenameGroup {
+                        kind: GroupKind::Database,
+                        ..
+                    }
+                    | MenuAction::MoveGroup {
+                        kind: GroupKind::Database,
+                        ..
+                    }
+                    | MenuAction::DeleteGroup {
+                        kind: GroupKind::Database,
+                        ..
+                    }
+            )
+        {
+            return;
+        }
         match action {
             MenuAction::NewGroup { kind, parent_id } => {
                 self.open_group_dialog(kind, None, parent_id);
@@ -1416,7 +1456,10 @@ impl TermPierApp {
         self.last_content_width = ui.max_rect().width();
         match self.mode {
             Mode::Ssh => self.ssh_main(ui, p),
-            Mode::Database => self.database_main(ui, p),
+            // M1-01：数据库入口已退出 1.0 产品界面；即使内部残留 Database 模式，
+            // 也回退到 SSH 主界面，绝不渲染数据库工作区。
+            Mode::Database if DATABASE_ENTRY_ENABLED => self.database_main(ui, p),
+            Mode::Database => self.ssh_main(ui, p),
         }
     }
 }
@@ -1520,5 +1563,129 @@ impl eframe::App for TermPierApp {
         } else {
             FocusRegion::Other
         };
+    }
+}
+
+#[cfg(test)]
+mod m1_db_exit_tests {
+    use super::*;
+    use crate::cli::{CliOptions, RunConfig};
+    use crate::model::{DbConfigDraft, DbEngine};
+
+    #[test]
+    fn database_mode_actions_and_dialogs_are_inert_and_old_config_stays_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunConfig::from_options(&CliOptions {
+            demo: false,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let mut store = Store::open(&run.db_path, run.profile).unwrap();
+        let mut config = store.load_config().unwrap();
+        let group = config
+            .add_group(GroupKind::Database, "旧数据库分组", None)
+            .unwrap();
+        let db = config
+            .add_db_config(DbConfigDraft {
+                name: "旧订单库".into(),
+                engine: DbEngine::PostgreSql,
+                host: "db.internal".into(),
+                port: Some(5432),
+                username: "app".into(),
+                database: "orders".into(),
+                group_id: Some(group.id.clone()),
+            })
+            .unwrap();
+        let saved = store.save_config(&config).unwrap();
+        drop(store);
+
+        let ctx = egui::Context::default();
+        let mut app = TermPierApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            run.clone(),
+        )
+        .unwrap();
+        let before = app.config.clone();
+
+        // 内存中的旧数据库配置加载后仍完整保留（只读保留，不清理）。
+        assert_eq!(app.mode, Mode::Ssh);
+        assert_eq!(app.config, saved);
+        assert_eq!(app.config.db_configs, vec![db.clone()]);
+        assert!(app.config.group(&group.id).is_some());
+
+        // 模式切换入口拒绝 Mode::Database。
+        app.switch_mode(Mode::Database);
+        assert_eq!(app.mode, Mode::Ssh);
+
+        // 即使旧的数据库菜单动作在内存中残留，也不能执行或打开对话框。
+        app.perform_action(MenuAction::AddDbConfig { group_id: None }, &ctx);
+        assert!(app.dialog.is_none());
+        app.perform_action(MenuAction::EditDbConfig { id: db.id.clone() }, &ctx);
+        assert!(app.dialog.is_none());
+        app.perform_action(MenuAction::MoveDbConfig { id: db.id.clone() }, &ctx);
+        assert!(app.dialog.is_none());
+        app.perform_action(
+            MenuAction::NewGroup {
+                kind: GroupKind::Database,
+                parent_id: None,
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+        app.perform_action(
+            MenuAction::RenameGroup {
+                kind: GroupKind::Database,
+                id: group.id.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+        app.perform_action(
+            MenuAction::MoveGroup {
+                kind: GroupKind::Database,
+                id: group.id.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+        app.perform_action(
+            MenuAction::DeleteGroup {
+                kind: GroupKind::Database,
+                id: group.id.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+
+        // 旧的数据库对话框打开函数也不能被直接触发。
+        app.open_db_dialog(None, None);
+        assert!(app.dialog.is_none());
+        app.open_db_dialog(Some(db.id.clone()), None);
+        assert!(app.dialog.is_none());
+        app.open_move_db_config_dialog(db.id.clone());
+        assert!(app.dialog.is_none());
+        app.open_group_dialog(GroupKind::Database, None, None);
+        assert!(app.dialog.is_none());
+        app.open_move_group_dialog(GroupKind::Database, group.id.clone());
+        assert!(app.dialog.is_none());
+        app.open_delete_group_confirm(GroupKind::Database, group.id.clone());
+        assert!(app.dialog.is_none());
+
+        // 真实 SSH 入口仍然正常：SSH 分组对话框可以打开。
+        app.open_group_dialog(GroupKind::Ssh, None, None);
+        assert!(app.dialog.is_some());
+        app.close_dialog();
+        assert!(app.dialog.is_none());
+
+        assert_eq!(app.config, before);
+        assert_eq!(app.config.db_configs.len(), 1);
+        assert!(app.config.db_configs.iter().any(|c| c.id == db.id));
+        // 磁盘上的旧配置同样没有被清空。
+        let reloaded = Store::open(&run.db_path, run.profile)
+            .unwrap()
+            .load_config()
+            .unwrap();
+        assert_eq!(reloaded, before);
+        assert_eq!(reloaded.db_configs, vec![db]);
     }
 }

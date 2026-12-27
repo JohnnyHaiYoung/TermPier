@@ -161,6 +161,11 @@ impl TermPierApp {
     }
 
     pub(super) fn open_db_dialog(&mut self, editing: Option<String>, group_id: Option<String>) {
+        // M1-01：数据库入口已退出 1.0 产品界面；即使旧菜单动作在内存中残留，
+        // 也不能打开数据库表单、编辑或新增数据库配置。
+        if !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         let dialog = match editing.as_deref().and_then(|id| self.config.db_config(id)) {
             Some(cfg) => {
                 let hidden = !cfg.engine.is_file_based() && !is_valid_host_address(&cfg.host);
@@ -205,6 +210,10 @@ impl TermPierApp {
         editing: Option<String>,
         parent_id: Option<String>,
     ) {
+        // M1-01：数据库入口退出 1.0 产品界面后，数据库类型的对话框一律不再打开。
+        if kind == GroupKind::Database && !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         let dialog = match editing.as_deref().and_then(|id| self.config.group(id)) {
             Some(group) => GroupDialog {
                 kind: group.kind,
@@ -227,6 +236,10 @@ impl TermPierApp {
     }
 
     pub(super) fn open_move_group_dialog(&mut self, kind: GroupKind, id: String) {
+        // M1-01：数据库入口退出 1.0 产品界面后，数据库类型的对话框一律不再打开。
+        if kind == GroupKind::Database && !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         let Some(group) = self.config.group(&id).cloned() else {
             return;
         };
@@ -256,6 +269,10 @@ impl TermPierApp {
     }
 
     pub(super) fn open_move_db_config_dialog(&mut self, id: String) {
+        // M1-01：数据库连接不再提供移动/管理入口。
+        if !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         let Some(cfg) = self.config.db_config(&id).cloned() else {
             return;
         };
@@ -268,6 +285,10 @@ impl TermPierApp {
     }
 
     pub(super) fn open_delete_group_confirm(&mut self, kind: GroupKind, id: String) {
+        // M1-01：数据库入口退出 1.0 产品界面后，数据库类型的对话框一律不再打开。
+        if kind == GroupKind::Database && !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         if let Some(dialog) = self.delete_group_confirm_dialog(kind, &id, None) {
             self.start_dialog(Dialog::Confirm(dialog));
         }

@@ -345,6 +345,11 @@ impl TermPierApp {
     // ----------------------------------------------------------------- database
 
     pub(super) fn ui_db_tree(&mut self, ui: &mut Ui, p: &Palette) {
+        // M1-01：数据库已退出 1.0 产品界面。旧数据库配置与分组只读保留，
+        // 数据库分组树不再渲染任何行，也不提供右键/⋯ 菜单入口。
+        if !super::DATABASE_ENTRY_ENABLED {
+            return;
+        }
         self.ui_db_level(ui, p, None, 0);
     }
 
