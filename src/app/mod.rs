@@ -41,6 +41,7 @@ use crate::m1::data_protection::DataProtectionError;
 use crate::m1::errors::{
     AppError, ConfirmationGate, ErrorCategory, ErrorPresentation, SubmissionGate,
 };
+use crate::m1::secret_audit::{sanitize_error_text, sanitize_log_text};
 use crate::m1::settings::{
     RestoreDefaultsPrompt, SettingsDismissReason, SettingsDraft, SettingsSaveFailure,
     SettingsSavedEvent, SettingsSnapshot, ShortcutsSettings,
@@ -305,23 +306,34 @@ pub struct TermPierApp {
 
 type InitResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Build the real startup banner through the shared log redactor. The data
+/// directory is user-supplied and could contain a password-like path segment.
+pub fn startup_banner(profile_label: &str, data_dir: &std::path::Path) -> String {
+    sanitize_log_text(&format!(
+        "TermPier | profile={profile_label} | data_dir={}",
+        data_dir.display()
+    ))
+}
+
 /// Entry point called from main. Parses CLI, opens the native window and runs
 /// the desktop application. Startup does not touch the network.
 pub fn run() -> eframe::Result<()> {
     let options: CliOptions = match cli::parse_env_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}");
+            // The error may echo an unknown CLI argument; never write its raw
+            // text (which could be password=..., a URI or an Authorization value).
+            eprintln!("{}", sanitize_error_text(&e.to_string()));
             std::process::exit(2);
         }
     };
     match options.action {
         CliAction::Help => {
-            print!("{}", cli::usage());
+            print!("{}", sanitize_log_text(&cli::usage()));
             return Ok(());
         }
         CliAction::Version => {
-            println!("{}", cli::version_text());
+            println!("{}", sanitize_log_text(&cli::version_text()));
             return Ok(());
         }
         CliAction::Run => {}
@@ -329,9 +341,8 @@ pub fn run() -> eframe::Result<()> {
     let run_config = RunConfig::from_options(&options);
     let (initial_width, initial_height) = initial_window_size();
     eprintln!(
-        "TermPier | profile={} | data_dir={}",
-        run_config.profile.label(),
-        run_config.profile_dir.display()
+        "{}",
+        startup_banner(run_config.profile.label(), &run_config.profile_dir)
     );
     let viewport = egui::ViewportBuilder::default()
         .with_icon(Arc::clone(&APP_ICON))

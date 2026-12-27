@@ -15,6 +15,7 @@ use crate::m1::data_protection::{
     prepare_migration_backup, verify_migration_precondition, DataProtectionError,
     MigrationPreparation,
 };
+use crate::m1::secret_audit::sanitize_config_text;
 use crate::m1::settings::ShortcutsSettings;
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -326,6 +327,44 @@ pub struct KnownHostKey {
     pub fingerprint: String,
 }
 
+/// Apply the shared Text/Config redaction to all user-controlled configuration
+/// strings before they are written to SQLite. The caller's ConfigState is not
+/// mutated; save_config returns the sanitized snapshot that was persisted.
+fn sanitized_config_for_storage(config: &ConfigState) -> ConfigState {
+    let mut sanitized = config.clone();
+    for group in &mut sanitized.groups {
+        group.name = sanitize_config_text(&group.name);
+    }
+    for tag in &mut sanitized.tags {
+        tag.name = sanitize_config_text(&tag.name);
+    }
+    for host in &mut sanitized.ssh_hosts {
+        host.name = sanitize_config_text(&host.name);
+        host.address = sanitize_config_text(&host.address);
+        host.username = sanitize_config_text(&host.username);
+        if let Some(value) = &mut host.identity_file {
+            *value = sanitize_config_text(value);
+        }
+        if let Some(value) = &mut host.credential_ref {
+            *value = sanitize_config_text(value);
+        }
+        host.notes = sanitize_config_text(&host.notes);
+        if let Some(value) = &mut host.proxy_jump {
+            *value = sanitize_config_text(value);
+        }
+        if let Some(value) = &mut host.initial_directory {
+            *value = sanitize_config_text(value);
+        }
+    }
+    for db in &mut sanitized.db_configs {
+        db.name = sanitize_config_text(&db.name);
+        db.host = sanitize_config_text(&db.host);
+        db.username = sanitize_config_text(&db.username);
+        db.database = sanitize_config_text(&db.database);
+    }
+    sanitized
+}
+
 pub struct Store {
     conn: Connection,
     profile: Profile,
@@ -626,9 +665,13 @@ impl Store {
     }
 
     pub fn save_config(&mut self, config: &ConfigState) -> StoreResult<ConfigState> {
+        // Shared T17 redaction: every user-controlled text field (notes,
+        // ProxyJump, names, paths, credentials refs, DB metadata) is sanitized
+        // before it can reach SQLite. The caller snapshot is left untouched.
+        let mut sanitized = sanitized_config_for_storage(config);
         // Reject dangling/duplicate tag references before touching the database
         // (the v5 foreign keys and composite primary key are the final guard).
-        config
+        sanitized
             .validate_tags()
             .map_err(|error| StoreError::Data(format!("标签配置无效：{error}")))?;
         let expected = config.revision();
@@ -646,13 +689,13 @@ impl Store {
         tx.execute("DELETE FROM db_configs", [])?;
         tx.execute("DELETE FROM groups", [])?;
         tx.execute("DELETE FROM tags", [])?;
-        for g in &config.groups {
+        for g in &sanitized.groups {
             tx.execute(
                 "INSERT INTO groups (id, kind, parent_id, name) VALUES (?1, ?2, NULL, ?3)",
                 params![g.id, g.kind.as_db_str(), g.name],
             )?;
         }
-        for g in &config.groups {
+        for g in &sanitized.groups {
             if let Some(parent) = &g.parent_id {
                 tx.execute(
                     "UPDATE groups SET parent_id = ?1 WHERE id = ?2",
@@ -660,13 +703,13 @@ impl Store {
                 )?;
             }
         }
-        for tag in &config.tags {
+        for tag in &sanitized.tags {
             tx.execute(
                 "INSERT INTO tags (id, name) VALUES (?1, ?2)",
                 params![tag.id.as_str(), tag.name],
             )?;
         }
-        for h in &config.ssh_hosts {
+        for h in &sanitized.ssh_hosts {
             let overrides_json =
                 serde_json::to_string(&h.connection_overrides).unwrap_or_else(|_| "{}".to_string());
             tx.execute(
@@ -691,7 +734,7 @@ impl Store {
                 ],
             )?;
         }
-        for h in &config.ssh_hosts {
+        for h in &sanitized.ssh_hosts {
             for (position, tag_id) in h.tags.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO ssh_host_tags (host_id, tag_id, position) VALUES (?1, ?2, ?3)",
@@ -699,7 +742,7 @@ impl Store {
                 )?;
             }
         }
-        for c in &config.db_configs {
+        for c in &sanitized.db_configs {
             tx.execute(
                 "INSERT INTO db_configs (id, name, engine, host, port, username, database, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -716,9 +759,8 @@ impl Store {
         }
         write_config_revision(&tx, actual + 1)?;
         tx.commit()?;
-        let mut saved = config.clone();
-        saved.set_revision(actual + 1);
-        Ok(saved)
+        sanitized.set_revision(actual + 1);
+        Ok(sanitized)
     }
 
     /// Trusted host-key records for an endpoint (all algorithms). This table is

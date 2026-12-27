@@ -5,15 +5,19 @@
 //! every text/JSON transformation to the single redaction mapping in
 //! crate::m1::errors so there is no second secret pattern table.
 //!
-//! Wiring status (audited at M1 HEAD e2a2f77):
-//! * host_tools::export_safe_config already calls sanitize_json_text(Export);
-//! * AppError/ErrorPresentation already sanitize on construction/deserialization;
-//! * console eprintln! sites in app::run / app::recovery and the default Rust
-//!   panic hook do not call these helpers yet (outside this module's write
-//!   scope). The formatter and surface helpers here are ready for those exits.
-//! * Store::save_config persists notes/proxy_jump verbatim; sanitize_config_notes
-//!   or sanitize_config_serializable must be applied before persistence by the
-//!   config/store owner. This module does not claim that gap is already wired.
+//! Wiring status (M1 remediation after task-37):
+//! * host_tools::export_safe_config calls sanitize_json_text(Export);
+//! * AppError/ErrorPresentation sanitize on construction and deserialization;
+//! * Store::save_config sanitizes user-controlled text fields (notes, ProxyJump,
+//!   names, paths, credential refs, DB metadata) before SQLite persistence;
+//! * src/main.rs installs install_secret_safe_panic_hook, which prints through
+//!   format_crash_report instead of the raw default panic hook;
+//! * app::run sanitizes CLI error/help/version output and the startup banner via
+//!   sanitize_error_text / sanitize_log_text.
+//! * Still not wired here: app::recovery's single eprintln! is outside this
+//!   write scope (it prints a backup file name already checked by
+//!   validate_leaf_file_name). Other modules may still format dynamic strings
+//!   locally; this module does not claim to automatically scan every message.
 
 use crate::m1::errors::{
     sanitize_for, sanitize_json_text, sanitize_json_value, scan_for_secrets, RedactionTarget,
@@ -251,6 +255,40 @@ pub fn format_crash_report(
         sanitize_crash_text(&sanitized)
     }));
     result.unwrap_or_else(|_| CRASH_FORMATTER_FALLBACK.to_string())
+}
+
+/// Install the process-wide panic hook used by the desktop binary.
+///
+/// The hook replaces Rust's default panic printer (which would print the raw
+/// payload and backtrace) with format_crash_report, so recognized secrets in
+/// the payload/location/backtrace cannot reach stderr. It intentionally does
+/// not chain to the previous hook. Call once at process startup.
+pub fn install_secret_safe_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map(|location| {
+            format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            )
+        });
+        let want_backtrace = std::env::var("RUST_BACKTRACE")
+            .map(|value| value != "0")
+            .unwrap_or(false);
+        let backtrace = if want_backtrace {
+            Some(std::backtrace::Backtrace::force_capture().to_string())
+        } else {
+            None
+        };
+        let report = format_crash_report(
+            info.payload(),
+            location.as_deref(),
+            backtrace.as_deref(),
+            Some(env!("CARGO_PKG_VERSION")),
+        );
+        eprintln!("{report}");
+    }));
 }
 
 /// Convenience for callers that already hold a plain panic message rather than
