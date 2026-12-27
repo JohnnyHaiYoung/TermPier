@@ -13,6 +13,7 @@ pub mod demo;
 pub mod host_tools;
 pub mod layout;
 pub mod m0;
+pub mod m1;
 pub mod menu;
 pub mod model;
 pub mod monitor;

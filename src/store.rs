@@ -11,6 +11,10 @@ use crate::demo::{
     DEMO_GROUP_PROD_ID, DEMO_GROUP_TEST_ID, DEMO_HOST_A_ADDRESS, DEMO_HOST_A_ID, DEMO_HOST_A_NAME,
     DEMO_HOST_A_USER, DEMO_HOST_B_ADDRESS, DEMO_HOST_B_ID, DEMO_HOST_B_NAME, DEMO_HOST_B_USER,
 };
+use crate::m1::data_protection::{
+    prepare_migration_backup, verify_migration_precondition, DataProtectionError,
+    MigrationPreparation,
+};
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
@@ -21,6 +25,8 @@ use std::time::Duration;
 
 pub const SCHEMA_VERSION: i64 = 3;
 pub const DB_FILE_NAME: &str = "termpier.sqlite3";
+/// Migration backups live next to the profile database, never inside the source file.
+pub const MIGRATION_BACKUP_DIR_NAME: &str = "m1-migration-backups";
 const SETTINGS_KEY: &str = "app_settings";
 const DEMO_SEEDED_KEY: &str = "demo_seeded";
 const CONFIG_REVISION_KEY: &str = "config_revision";
@@ -280,6 +286,26 @@ impl Store {
         let mut conn = Connection::open(&path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(Duration::from_secs(3))?;
+        // M1-05A: never migrate an existing v1/v2 database without a verified
+        // closed-file backup first. Fresh databases (user_version 0) have no
+        // existing data to protect, and newer schemas are refused by migrate().
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current >= 1 && current < SCHEMA_VERSION {
+            drop(conn);
+            let backup_dir = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(MIGRATION_BACKUP_DIR_NAME);
+            let preparation = prepare_migration_backup(&path, &backup_dir)
+                .map_err(store_data_protection_error)?;
+            if let MigrationPreparation::BackupCreated { receipt, .. } = preparation {
+                verify_migration_precondition(&backup_dir, &receipt, &path)
+                    .map_err(store_data_protection_error)?;
+            }
+            conn = Connection::open(&path)?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.busy_timeout(Duration::from_secs(3))?;
+        }
         migrate(&mut conn)?;
         conn.execute_batch(SAVED_QUERIES_SCHEMA)?;
         if profile == Profile::Demo {
@@ -748,6 +774,13 @@ fn migrate(conn: &mut Connection) -> StoreResult<()> {
         }
     }
     Ok(())
+}
+
+fn store_data_protection_error(error: DataProtectionError) -> StoreError {
+    match error {
+        DataProtectionError::SchemaTooNew { found, .. } => StoreError::SchemaTooNew(found),
+        other => StoreError::Data(format!("迁移前数据保护校验失败：{other}")),
+    }
 }
 
 fn seed_demo_if_needed(conn: &mut Connection) -> StoreResult<()> {
