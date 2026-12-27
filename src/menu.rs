@@ -6,11 +6,43 @@
 
 use crate::config::ConfigState;
 use crate::demo;
-use crate::m1::actions::{ActionContext, ActionGate, ActionId, ActionRegistry, ActionTrigger};
+use crate::m1::actions::{
+    ActionCondition, ActionConditionId, ActionContext, ActionGate, ActionId, ActionRegistry,
+    ActionTrigger,
+};
 use crate::model::*;
 use crate::shortcuts::{action_ids, Platform};
 use crate::ssh::SftpEntryKind;
 use crate::workspace::Runtime;
+
+/// Stable target-condition ids attached by [`build_menu`] to individual
+/// entries and required by the matching application `ActionDefinition`s.
+/// The core compares ids only; the menu builder owns both sides so a
+/// target-dependent gate is never duplicated outside `build_menu` +
+/// [`ActionRegistry::evaluate`].
+pub mod menu_condition_ids {
+    pub const CLOSE_OTHER_TABS_AVAILABLE: &str = "menu.close_other_tabs_available";
+    pub const REMOTE_CLIPBOARD_PRESENT: &str = "menu.remote_clipboard_present";
+    pub const HOST_DELETE_AVAILABLE: &str = "menu.host_delete_available";
+    pub const SFTP_DOWNLOAD_SAFE: &str = "menu.sftp_download_safe";
+    pub const SFTP_UPLOAD_SAFE: &str = "menu.sftp_upload_safe";
+    pub const SFTP_COPY_SAFE: &str = "menu.sftp_copy_safe";
+    pub const SFTP_CUT_SAFE: &str = "menu.sftp_cut_safe";
+    pub const SFTP_RENAME_SAFE: &str = "menu.sftp_rename_safe";
+    pub const SFTP_PERMISSIONS_SAFE: &str = "menu.sftp_permissions_safe";
+}
+
+fn condition_id(raw: &str) -> ActionConditionId {
+    ActionConditionId::new(raw).expect("static menu condition id must be valid")
+}
+
+fn met_condition(raw: &str) -> ActionCondition {
+    ActionCondition::met(condition_id(raw))
+}
+
+fn unmet_condition(raw: &str, reason: &str) -> ActionCondition {
+    ActionCondition::unmet(condition_id(raw), reason)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MenuTarget {
@@ -327,6 +359,10 @@ pub struct MenuEntry {
     pub reason: Option<String>,
     /// Styled as a destructive action with a separated section.
     pub danger: bool,
+    /// Target/precondition facts for this entry (for example whether another
+    /// tab exists). The registry gate merges these into the shared
+    /// `ActionContext` before `evaluate`; empty for target-independent entries.
+    pub target_conditions: Vec<ActionCondition>,
 }
 
 impl MenuEntry {
@@ -338,6 +374,7 @@ impl MenuEntry {
             enabled: true,
             reason: None,
             danger: false,
+            target_conditions: Vec::new(),
         }
     }
 
@@ -363,6 +400,7 @@ impl MenuEntry {
             enabled: false,
             reason: Some(reason.to_string()),
             danger: false,
+            target_conditions: Vec::new(),
         }
     }
 }
@@ -578,12 +616,13 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 MenuEntry::item("编辑主机配置…", MenuAction::EditSshHost { id: id.clone() }),
                 MenuEntry::item("移至分组…", MenuAction::MoveSshHost { id: id.clone() }),
             ]);
-            if !is_demo_host {
-                sections.push(vec![MenuEntry::danger(
-                    "删除主机配置…",
-                    MenuAction::DeleteSshHost { id: id.clone() },
-                )]);
-            }
+            // Always present; the host-delete condition (demo host vs real host)
+            // is attached by attach_target_conditions and decided by
+            // ActionRegistry::evaluate, not by this local branch.
+            sections.push(vec![MenuEntry::danger(
+                "删除主机配置…",
+                MenuAction::DeleteSshHost { id: id.clone() },
+            )]);
         }
         MenuTarget::DbConfigRow { id } => {
             sections.push(vec![
@@ -745,21 +784,35 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                             "打开符号链接",
                             "符号链接不跟随：这里只显示链接本身，不读取链接目标，也不执行写操作",
                         ),
-                        MenuEntry::disabled(
+                        // Same MenuActions as directory/file rows: the symlink
+                        // condition is attached by attach_target_conditions and
+                        // disabled through ActionRegistry::evaluate, not here.
+                        MenuEntry::item(
                             "下载…",
-                            "符号链接不跟随：请直接打开目标文件下载，不读取链接目标",
+                            MenuAction::RealDownload {
+                                host_id: host_id.clone(),
+                                remote_path: path.clone(),
+                            },
                         ),
-                        MenuEntry::disabled(
+                        MenuEntry::item(
                             "上传 / 覆盖…",
-                            "符号链接不跟随：不能用上传覆盖链接目标",
+                            MenuAction::RealUploadHere {
+                                host_id: host_id.clone(),
+                            },
                         ),
-                        MenuEntry::disabled(
+                        MenuEntry::item(
                             "复制（远端）",
-                            "符号链接不跟随：不能复制或解引用链接目标",
+                            MenuAction::RealCopy {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
                         ),
-                        MenuEntry::disabled(
+                        MenuEntry::item(
                             "剪切（远端）",
-                            "符号链接不跟随：不能剪切或解引用链接目标",
+                            MenuAction::RealCut {
+                                host_id: host_id.clone(),
+                                paths: vec![path.clone()],
+                            },
                         ),
                         MenuEntry::item(
                             "复制路径",
@@ -768,13 +821,19 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                                 path: path.clone(),
                             },
                         ),
-                        MenuEntry::disabled(
+                        MenuEntry::item(
                             "重命名 / 移动…",
-                            "符号链接不跟随：不对链接本身重命名或移动",
+                            MenuAction::RealRenameOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
                         ),
-                        MenuEntry::disabled(
+                        MenuEntry::item(
                             "权限 / 删除…",
-                            "符号链接不跟随：不改链接目标权限；删除链接请在确认框操作",
+                            MenuAction::RealPermissionsOpen {
+                                host_id: host_id.clone(),
+                                path: path.clone(),
+                            },
                         ),
                     ]);
                 }
@@ -881,19 +940,14 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                         host_id: host_id.clone(),
                     },
                 ),
-                if ctx.has_remote_clipboard {
-                    MenuEntry::item(
-                        "粘贴到此处",
-                        MenuAction::RealPaste {
-                            host_id: host_id.clone(),
-                        },
-                    )
-                } else {
-                    MenuEntry::disabled(
-                        "粘贴到此处",
-                        "远端剪贴板为空：先在文件菜单中复制或剪切条目",
-                    )
-                },
+                // Clipboard emptiness is a target condition attached below;
+                // ActionRegistry::evaluate decides whether this entry is enabled.
+                MenuEntry::item(
+                    "粘贴到此处",
+                    MenuAction::RealPaste {
+                        host_id: host_id.clone(),
+                    },
+                ),
             ]);
             sections.push(vec![
                 MenuEntry::item(
@@ -914,8 +968,6 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
             host_id,
             terminal_id,
         } => {
-            let ws = ctx.runtime.workspace(host_id);
-            let term_count = ws.map(|w| w.terminals.len()).unwrap_or(0);
             sections.push(vec![
                 MenuEntry::item_with_shortcut(
                     "复制终端",
@@ -941,17 +993,15 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                     },
                     close_shortcut,
                 ),
-                if term_count > 1 {
-                    MenuEntry::item(
-                        "关闭其他页签",
-                        MenuAction::CloseOtherTerminals {
-                            host_id: host_id.clone(),
-                            keep_id: terminal_id.clone(),
-                        },
-                    )
-                } else {
-                    MenuEntry::disabled("关闭其他页签", "没有其他页签")
-                },
+                // "no other tabs" is a target condition attached below; the
+                // registry gate decides whether this entry is enabled.
+                MenuEntry::item(
+                    "关闭其他页签",
+                    MenuAction::CloseOtherTerminals {
+                        host_id: host_id.clone(),
+                        keep_id: terminal_id.clone(),
+                    },
+                ),
             ];
             sections.push(close_section);
         }
@@ -1016,6 +1066,7 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
         }
     }
 
+    attach_target_conditions(&mut sections, target, ctx);
     apply_registered_action_gates(&mut sections, ctx);
     sections
 }
@@ -1024,11 +1075,143 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
 /// to a registered application action (`MenuAction::action_id`). Permission,
 /// confirmation, IME, trigger-support and unknown-action decisions come only
 /// from [`ActionRegistry::evaluate`]. Target-dependent availability (for
-/// example "no other tabs" or "remote clipboard empty") is still produced by
-/// the menu builder above, because the registry's `ActionContext` carries no
-/// menu target facts; disabled entries there carry no action at all.
+/// example "no other tabs", "remote clipboard empty" or a symlink-only
+/// restriction) is supplied as `MenuEntry::target_conditions` and required by
+/// the matching `ActionDefinition`; the same evaluate call decides that gate.
+/// Only menu-level target existence (an invalid target yields no menu at all)
+/// and genuinely unimplemented placeholders stay outside the registry.
 /// An entry stopped by the registry gate is made inert (no action) and carries
 /// the user-facing reason, matching the existing menu contract.
+/// Attach the target facts required by the registered menu actions. The menu
+/// target and runtime state (directory/file/symlink, demo vs real host, other
+/// tabs, remote clipboard) are read here once as condition facts; this function
+/// never sets `enabled`. The following registry gate merges them into
+/// `ActionContext` and lets `ActionRegistry::evaluate` decide availability.
+fn attach_target_conditions(
+    sections: &mut [MenuSection],
+    target: &MenuTarget,
+    ctx: &MenuContext<'_>,
+) {
+    for entry in sections.iter_mut().flatten() {
+        let Some(action) = entry.action.as_ref() else {
+            continue;
+        };
+        if let Some(condition) = action_target_condition(action, target, ctx) {
+            entry.target_conditions.push(condition);
+        }
+    }
+}
+
+/// Returns the target condition fact (if any) required by this action for this
+/// captured target. Shared by `build_menu` and the click-time dispatch context
+/// rebuild so the enabled evaluation and the executed dispatch see the same
+/// fact.
+fn action_target_condition(
+    action: &MenuAction,
+    target: &MenuTarget,
+    ctx: &MenuContext<'_>,
+) -> Option<ActionCondition> {
+    let condition = match action {
+        MenuAction::CloseOtherTerminals { host_id, .. } => {
+            let term_count = ctx
+                .runtime
+                .workspace(host_id)
+                .map(|ws| ws.terminals.len())
+                .unwrap_or(0);
+            if term_count > 1 {
+                met_condition(menu_condition_ids::CLOSE_OTHER_TABS_AVAILABLE)
+            } else {
+                unmet_condition(
+                    menu_condition_ids::CLOSE_OTHER_TABS_AVAILABLE,
+                    "没有其他页签",
+                )
+            }
+        }
+        MenuAction::RealPaste { .. } => {
+            if ctx.has_remote_clipboard {
+                met_condition(menu_condition_ids::REMOTE_CLIPBOARD_PRESENT)
+            } else {
+                unmet_condition(
+                    menu_condition_ids::REMOTE_CLIPBOARD_PRESENT,
+                    "远端剪贴板为空：先在文件菜单中复制或剪切条目",
+                )
+            }
+        }
+        MenuAction::DeleteSshHost { id } => {
+            let is_demo_host = ctx.demo && demo::host_info(id).is_some();
+            if is_demo_host {
+                unmet_condition(
+                    menu_condition_ids::HOST_DELETE_AVAILABLE,
+                    "演示主机配置不可删除",
+                )
+            } else {
+                met_condition(menu_condition_ids::HOST_DELETE_AVAILABLE)
+            }
+        }
+        MenuAction::RealDownload { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_DOWNLOAD_SAFE,
+            "符号链接不跟随：请直接打开目标文件下载，不读取链接目标",
+        ),
+        MenuAction::RealUploadHere { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_UPLOAD_SAFE,
+            "符号链接不跟随：不能用上传覆盖链接目标",
+        ),
+        MenuAction::RealCopy { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_COPY_SAFE,
+            "符号链接不跟随：不能复制或解引用链接目标",
+        ),
+        MenuAction::RealCut { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_CUT_SAFE,
+            "符号链接不跟随：不能剪切或解引用链接目标",
+        ),
+        MenuAction::RealRenameOpen { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_RENAME_SAFE,
+            "符号链接不跟随：不对链接本身重命名或移动",
+        ),
+        MenuAction::RealPermissionsOpen { .. } => sftp_condition(
+            target,
+            menu_condition_ids::SFTP_PERMISSIONS_SAFE,
+            "符号链接不跟随：不改链接目标权限；删除链接请在确认框操作",
+        ),
+        _ => return None,
+    };
+    Some(condition)
+}
+
+/// Rebuild the target facts for one menu action at click time, using the same
+/// rule as `build_menu`'s entries. The menu adapter calls this with the target
+/// captured in `OpenMenu` so dispatch uses the identical `ActionContext`.
+pub fn target_conditions_for_action(
+    action: &MenuAction,
+    target: &MenuTarget,
+    ctx: &MenuContext<'_>,
+) -> Vec<ActionCondition> {
+    action_target_condition(action, target, ctx)
+        .into_iter()
+        .collect()
+}
+
+/// SFTP operations are available for real directory/file targets; a symlink
+/// row only carries the condition-failed facts (never followed or written).
+fn sftp_condition(target: &MenuTarget, condition: &str, reason: &str) -> ActionCondition {
+    if matches!(
+        target,
+        MenuTarget::RealFileRow {
+            kind: SftpEntryKind::Symlink,
+            ..
+        }
+    ) {
+        unmet_condition(condition, reason)
+    } else {
+        met_condition(condition)
+    }
+}
+
 fn apply_registered_action_gates(sections: &mut [MenuSection], ctx: &MenuContext<'_>) {
     for entry in sections.iter_mut().flatten() {
         let Some(action) = entry.action.as_ref() else {
@@ -1044,7 +1227,11 @@ fn apply_registered_action_gates(sections: &mut [MenuSection], ctx: &MenuContext
             );
             continue;
         };
-        let evaluation = registry.evaluate(&action_id, ActionTrigger::Menu, &ctx.action_context);
+        let mut entry_context = ctx.action_context.clone();
+        for condition in &entry.target_conditions {
+            entry_context = entry_context.with_condition(condition.clone());
+        }
+        let evaluation = registry.evaluate(&action_id, ActionTrigger::Menu, &entry_context);
         match evaluation.gate {
             ActionGate::Ready => {}
             ActionGate::ConfirmationRequired => disable_registered_entry(

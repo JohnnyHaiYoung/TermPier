@@ -34,8 +34,9 @@ use crate::config::{
 use crate::demo;
 use crate::layout::{self, Side};
 use crate::m1::actions::{
-    ActionContext, ActionDefinition, ActionId, ActionInvocation, ActionOutcome, ActionOutput,
-    ActionRegistry, ActionResult, ActionResultKind, ActionTrigger, ActionTriggers, ShortcutChord,
+    ActionCondition, ActionConditionId, ActionContext, ActionDefinition, ActionId,
+    ActionInvocation, ActionOutcome, ActionOutput, ActionRegistry, ActionResult, ActionResultKind,
+    ActionTrigger, ActionTriggers, ShortcutChord,
 };
 use crate::m1::data_protection::DataProtectionError;
 use crate::m1::errors::{
@@ -46,7 +47,7 @@ use crate::m1::settings::{
     RestoreDefaultsPrompt, SettingsDismissReason, SettingsDraft, SettingsSaveFailure,
     SettingsSavedEvent, SettingsSnapshot, ShortcutsSettings,
 };
-use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
+use crate::menu::{target_conditions_for_action, MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
 use crate::shortcuts::{
     self, action_ids, default_shortcut_settings, ClipboardEventKind, FocusRegion, Key, KeyInput,
@@ -699,6 +700,27 @@ fn menu_action_specs() -> [AppActionSpec; 34] {
     ]
 }
 
+/// Target conditions required by registered menu actions. `build_menu` attaches
+/// the matching facts for the captured target and the shared gate calls
+/// `ActionRegistry::evaluate`; shortcuts/buttons do not attach menu target
+/// facts, but these actions only support the Menu trigger so their
+/// target-independent keyboard paths are unaffected.
+fn menu_target_conditions(id: &str) -> &'static [&'static str] {
+    use crate::menu::menu_condition_ids as c;
+    match id {
+        action_ids::TERMINAL_CLOSE_OTHERS => &[c::CLOSE_OTHER_TABS_AVAILABLE],
+        action_ids::SFTP_PASTE => &[c::REMOTE_CLIPBOARD_PRESENT],
+        action_ids::HOST_DELETE => &[c::HOST_DELETE_AVAILABLE],
+        action_ids::SFTP_DOWNLOAD => &[c::SFTP_DOWNLOAD_SAFE],
+        action_ids::SFTP_UPLOAD_HERE => &[c::SFTP_UPLOAD_SAFE],
+        action_ids::SFTP_COPY => &[c::SFTP_COPY_SAFE],
+        action_ids::SFTP_CUT => &[c::SFTP_CUT_SAFE],
+        action_ids::SFTP_RENAME_OPEN => &[c::SFTP_RENAME_SAFE],
+        action_ids::SFTP_PERMISSIONS_OPEN => &[c::SFTP_PERMISSIONS_SAFE],
+        _ => &[],
+    }
+}
+
 /// Shared executor plumbing for the application-level registry.
 ///
 /// [`crate::m1::actions::ActionExecutor`] is `Fn(&ActionContext)` and cannot
@@ -721,6 +743,7 @@ impl AppActionRuntime {
             Arc::new(Mutex::new(HashMap::new()));
         let mut registry = ActionRegistry::new();
         for spec in app_action_specs().into_iter().chain(menu_action_specs()) {
+            let conditions = menu_target_conditions(spec.id);
             let id = ActionId::new(spec.id).expect("application action id must be valid");
             let queued_id = id.clone();
             let counted_id = id.clone();
@@ -741,6 +764,11 @@ impl AppActionRuntime {
                         .push(queued_id.clone());
                     Ok(ActionOutput::new("dispatched to application executor"))
                 });
+            for raw in conditions {
+                builder = builder.require_condition(
+                    ActionConditionId::new(*raw).expect("static menu condition id is valid"),
+                );
+            }
             for text in spec.windows_linux {
                 let chord = ShortcutChord::parse(text).expect("default shortcut must parse");
                 builder = builder.default_shortcut(Platform::WindowsLinux, chord);
@@ -1551,13 +1579,17 @@ impl TermPierApp {
         action: &ActionId,
         trigger: ActionTrigger,
         entry: Option<&ActionEntryTarget>,
+        target_conditions: &[ActionCondition],
         ctx: &Context,
     ) -> ActionOutcome {
         // A registry executor enqueues the command. Drop anything a direct
         // diagnostic dispatch may have left queued so stale commands never run
         // on a later keyboard or menu entry.
         self.actions.clear_queued();
-        let context = self.action_context();
+        let mut context = self.action_context();
+        for condition in target_conditions {
+            context = context.with_condition(condition.clone());
+        }
         let invocation = ActionInvocation::new(action.clone(), trigger);
         let outcome = self.actions.registry.dispatch(&invocation, &context);
         let queued = self.actions.drain_queued();
@@ -1587,8 +1619,13 @@ impl TermPierApp {
         target: Option<ActionEntryTarget>,
         ctx: &Context,
     ) -> ActionOutcome {
-        let outcome =
-            self.dispatch_registered_action(action, ActionTrigger::Button, target.as_ref(), ctx);
+        let outcome = self.dispatch_registered_action(
+            action,
+            ActionTrigger::Button,
+            target.as_ref(),
+            &[],
+            ctx,
+        );
         self.report_action_outcome(&outcome);
         outcome
     }
@@ -1908,7 +1945,7 @@ impl TermPierApp {
             return;
         };
         let outcome =
-            self.dispatch_registered_action(&action_id, ActionTrigger::Shortcut, None, ctx);
+            self.dispatch_registered_action(&action_id, ActionTrigger::Shortcut, None, &[], ctx);
         self.report_action_outcome(&outcome);
     }
 
@@ -1973,6 +2010,18 @@ impl TermPierApp {
     // ------------------------------------------------------------ menu actions
 
     pub(super) fn perform_action(&mut self, action: MenuAction, ctx: &Context) {
+        // The clicked entry was evaluated with target facts derived from the
+        // open menu's captured target. Rebuild the same facts with the shared
+        // helper before closing the menu and pass them into the registry
+        // dispatch, so the gate and the executed action see one context.
+        let menu_target = self.open_menu.as_ref().map(|menu| menu.target.clone());
+        let target_conditions = menu_target
+            .as_ref()
+            .map(|target| {
+                let menu_ctx = self.menu_context();
+                target_conditions_for_action(&action, target, &menu_ctx)
+            })
+            .unwrap_or_default();
         self.close_menu();
         // Withdrawn database menu variants (M1-01) have no registered id and
         // stay inert even when an old in-memory MenuAction is dispatched.
@@ -1983,8 +2032,13 @@ impl TermPierApp {
         // with shortcuts/buttons. The captured MenuAction travels as entry
         // payload, so the legacy task functions never read an active-tab guess.
         let entry = ActionEntryTarget::Menu(action);
-        let outcome =
-            self.dispatch_registered_action(&action_id, ActionTrigger::Menu, Some(&entry), ctx);
+        let outcome = self.dispatch_registered_action(
+            &action_id,
+            ActionTrigger::Menu,
+            Some(&entry),
+            &target_conditions,
+            ctx,
+        );
         self.report_action_outcome(&outcome);
     }
 

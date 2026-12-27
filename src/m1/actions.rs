@@ -267,12 +267,86 @@ impl FromIterator<PermissionId> for PermissionSet {
     }
 }
 
+/// Stable id for one target/precondition fact used by action availability.
+/// The core only compares ids; entry builders (for example the context menu
+/// builder) attach whether the fact holds for the captured target through
+/// [`ActionContext::with_condition`]. Definitions declare the ids they
+/// require with [`ActionDefinitionBuilder::require_condition`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ActionConditionId(String);
+
+impl ActionConditionId {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
+        let value = value.into();
+        validate_identifier(&value)?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ActionConditionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for ActionConditionId {
+    type Err = IdentifierError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+/// One target fact for one evaluation. A met condition satisfies a matching
+/// requirement; an unmet condition carries the user-facing reason the action
+/// is unavailable (for example "没有其他页签").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionCondition {
+    id: ActionConditionId,
+    failure_reason: Option<String>,
+}
+
+impl ActionCondition {
+    pub fn met(id: ActionConditionId) -> Self {
+        Self {
+            id,
+            failure_reason: None,
+        }
+    }
+
+    pub fn unmet(id: ActionConditionId, reason: impl Into<String>) -> Self {
+        Self {
+            id,
+            failure_reason: Some(reason.into()),
+        }
+    }
+
+    pub fn id(&self) -> &ActionConditionId {
+        &self.id
+    }
+
+    pub fn is_met(&self) -> bool {
+        self.failure_reason.is_none()
+    }
+
+    /// User-facing reason when this condition does not hold.
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.failure_reason.as_deref()
+    }
+}
+
 /// Input facts for one evaluation or dispatch. UI state, focus widgets and
-/// network connections stay outside the core; callers supply a fresh snapshot.
+/// network connections stay outside the core; callers supply a fresh snapshot,
+/// including the target facts attached with [`Self::with_condition`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActionContext {
     ime_composing: bool,
     permissions: PermissionSet,
+    target_conditions: BTreeMap<ActionConditionId, ActionCondition>,
 }
 
 impl ActionContext {
@@ -284,6 +358,7 @@ impl ActionContext {
         Self {
             ime_composing: false,
             permissions,
+            target_conditions: BTreeMap::new(),
         }
     }
 
@@ -296,6 +371,21 @@ impl ActionContext {
 
     pub fn permissions(&self) -> &PermissionSet {
         &self.permissions
+    }
+
+    /// Attach one target/precondition fact for this evaluation. A later fact
+    /// with the same id replaces an earlier one. Target-independent entries
+    /// (for example keyboard shortcuts) simply attach nothing and remain
+    /// unaffected unless their definition explicitly requires a condition.
+    pub fn with_condition(mut self, condition: ActionCondition) -> Self {
+        self.target_conditions
+            .insert(condition.id().clone(), condition);
+        self
+    }
+
+    /// The condition fact with this id, if the entry supplied one.
+    pub fn condition(&self, id: &ActionConditionId) -> Option<&ActionCondition> {
+        self.target_conditions.get(id)
     }
 
     pub fn with_ime_composing(mut self, composing: bool) -> Self {
@@ -927,6 +1017,7 @@ pub struct ActionDefinition {
     executor: Option<ActionExecutor>,
     availability: Option<ActionAvailabilityCheck>,
     required_permissions: Vec<PermissionId>,
+    required_conditions: Vec<ActionConditionId>,
     confirmation: ConfirmationRequirement,
     dangerous: bool,
     triggers: ActionTriggers,
@@ -943,6 +1034,7 @@ impl fmt::Debug for ActionDefinition {
             .field("has_executor", &self.executor.is_some())
             .field("has_availability_check", &self.availability.is_some())
             .field("required_permissions", &self.required_permissions)
+            .field("required_conditions", &self.required_conditions)
             .field("confirmation", &self.confirmation)
             .field("dangerous", &self.dangerous)
             .field("triggers", &self.triggers)
@@ -968,6 +1060,7 @@ impl ActionDefinition {
                 executor: None,
                 availability: None,
                 required_permissions: Vec::new(),
+                required_conditions: Vec::new(),
                 confirmation: ConfirmationRequirement::Never,
                 dangerous: false,
                 triggers: ActionTriggers::ALL,
@@ -999,6 +1092,10 @@ impl ActionDefinition {
 
     pub fn required_permissions(&self) -> &[PermissionId] {
         &self.required_permissions
+    }
+
+    pub fn required_conditions(&self) -> &[ActionConditionId] {
+        &self.required_conditions
     }
 
     pub fn confirmation(&self) -> ConfirmationRequirement {
@@ -1065,6 +1162,17 @@ impl ActionDefinitionBuilder {
     pub fn require_permission(mut self, permission: PermissionId) -> Self {
         if !self.definition.required_permissions.contains(&permission) {
             self.definition.required_permissions.push(permission);
+        }
+        self
+    }
+
+    /// Require a target/precondition fact from [`ActionContext::condition`].
+    /// The entry supplies the fact with [`ActionContext::with_condition`];
+    /// definitions whose entries do not supply it are unavailable rather than
+    /// silently bypassing the requirement. Repeated calls stay unique.
+    pub fn require_condition(mut self, condition: ActionConditionId) -> Self {
+        if !self.definition.required_conditions.contains(&condition) {
+            self.definition.required_conditions.push(condition);
         }
         self
     }
@@ -1653,7 +1761,8 @@ impl ActionRegistry {
     /// returned state is the same one dispatch uses.
     ///
     /// Gate order: unknown action, unsupported entry, IME composition,
-    /// permission, availability, confirmation requirement.
+    /// permission, required target conditions, availability closure,
+    /// confirmation requirement.
     pub fn evaluate(
         &self,
         action: &ActionId,
@@ -1681,6 +1790,25 @@ impl ActionRegistry {
                 .missing(definition.required_permissions());
             if !missing.is_empty() {
                 ActionGate::PermissionDenied { missing }
+            } else if let Some(reason) =
+                definition
+                    .required_conditions()
+                    .iter()
+                    .find_map(|condition| match context.condition(condition) {
+                        Some(condition) if condition.is_met() => None,
+                        Some(condition) => Some(
+                            condition
+                                .failure_reason()
+                                .unwrap_or("当前对象不满足该动作的目标条件")
+                                .to_string(),
+                        ),
+                        None => Some(format!(
+                            "当前入口未提供目标条件上下文：{}",
+                            condition.as_str()
+                        )),
+                    })
+            {
+                ActionGate::Unavailable { reason }
             } else if let Some(check) = &definition.availability {
                 match check(context) {
                     Ok(()) => gate_for_confirmation(definition),

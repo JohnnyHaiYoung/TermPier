@@ -20,16 +20,19 @@ use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
 use termpier::demo::DEMO_HOST_A_ID;
 use termpier::m1::actions::{
-    ActionContext, ActionDefinition, ActionGate, ActionId, ActionInvocation, ActionOutput,
-    ActionRegistrationError, ActionRegistry, ActionResult, ActionResultKind, ActionTrigger,
-    ActionTriggers, PermissionId, ShortcutChord, ShortcutDraftError, ShortcutKey,
-    ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
+    ActionCondition, ActionConditionId, ActionContext, ActionDefinition, ActionGate, ActionId,
+    ActionInvocation, ActionOutput, ActionRegistrationError, ActionRegistry, ActionResult,
+    ActionResultKind, ActionTrigger, ActionTriggers, PermissionId, ShortcutChord,
+    ShortcutDraftError, ShortcutKey, ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
 };
-use termpier::menu::{build_menu, MenuAction, MenuContext, MenuEntry, MenuSection, MenuTarget};
-use termpier::model::{GroupKind, Mode, Settings};
+use termpier::menu::{
+    build_menu, menu_condition_ids, MenuAction, MenuContext, MenuEntry, MenuSection, MenuTarget,
+};
+use termpier::model::{EnvTag, GroupKind, Mode, Settings, SshHostDraft};
 use termpier::shortcuts::{
     action_ids, route_key, FocusRegion, Key as RoutedKey, KeyInput, Platform, ShortcutAction,
 };
+use termpier::ssh::SftpEntryKind;
 use termpier::workspace::Runtime;
 
 struct Ui {
@@ -991,6 +994,27 @@ impl MenuFixture {
         MenuTarget::TerminalTab {
             host_id: DEMO_HOST_A_ID.into(),
             terminal_id: self.terminal_id.clone(),
+        }
+    }
+
+    /// Non-demo (real) menu context sharing the same runtime workspace, for
+    /// RealFileRow/RealFileBlank target-condition tests.
+    fn real_file_context<'a>(
+        &'a self,
+        registry: Option<&'a ActionRegistry>,
+        has_remote_clipboard: bool,
+    ) -> MenuContext<'a> {
+        MenuContext {
+            active_mode: Mode::Ssh,
+            active_host: Some(DEMO_HOST_A_ID),
+            demo: false,
+            config: &self.config,
+            runtime: &self.runtime,
+            settings: &self.settings,
+            platform: Platform::WindowsLinux,
+            has_remote_clipboard,
+            action_registry: registry,
+            action_context: ActionContext::new(),
         }
     }
 }
@@ -2024,4 +2048,394 @@ fn menu_only_action_availability_permission_and_ime_gate_come_from_registry_eval
         entry.action.as_ref().and_then(MenuAction::action_id),
         Some(rename.clone())
     );
+}
+
+#[test]
+fn registry_required_target_conditions_gate_evaluate_and_dispatch_without_affecting_shortcut_actions(
+) {
+    let target_action = id("test.target_condition");
+    let condition = ActionConditionId::new("test.target.available").unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&runs);
+    let mut registry = ActionRegistry::new();
+    registry
+        .register(
+            ActionDefinition::builder(target_action.clone(), "目标动作")
+                .triggers(ActionTriggers::MENU)
+                .require_condition(condition.clone())
+                .executor(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(ActionOutput::new("ok"))
+                })
+                .build(),
+        )
+        .unwrap();
+
+    // Required target condition missing: unavailable with an explicit reason,
+    // and dispatch never runs the executor.
+    let missing = registry.evaluate(&target_action, ActionTrigger::Menu, &ActionContext::new());
+    match &missing.gate {
+        ActionGate::Unavailable { reason } => {
+            assert!(reason.contains("目标条件上下文"), "{reason}");
+            assert!(reason.contains("test.target.available"), "{reason}");
+        }
+        other => panic!("expected Unavailable for missing target condition, got {other:?}"),
+    }
+    let blocked = registry.dispatch(
+        &ActionInvocation::new(target_action.clone(), ActionTrigger::Menu),
+        &ActionContext::new(),
+    );
+    assert!(matches!(blocked.result, ActionResult::Unavailable { .. }));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    // The entry attaches the condition fact: unmet gives its supplied reason,
+    // met makes the same evaluate/dispatch path ready and executes exactly once.
+    let unmet = ActionContext::new()
+        .with_condition(ActionCondition::unmet(condition.clone(), "目标现在不可用"));
+    assert_eq!(
+        registry
+            .evaluate(&target_action, ActionTrigger::Menu, &unmet)
+            .gate,
+        ActionGate::Unavailable {
+            reason: "目标现在不可用".to_string()
+        }
+    );
+    let met = ActionContext::new()
+        .with_condition(ActionCondition::met(condition.clone()))
+        .with_condition(ActionCondition::unmet(
+            condition.clone(),
+            "later fact replaces earlier",
+        ));
+    assert!(matches!(
+        registry
+            .evaluate(&target_action, ActionTrigger::Menu, &met)
+            .gate,
+        ActionGate::Unavailable { .. }
+    ));
+    let met = ActionContext::new().with_condition(ActionCondition::met(condition.clone()));
+    assert_eq!(
+        registry
+            .evaluate(&target_action, ActionTrigger::Menu, &met)
+            .gate,
+        ActionGate::Ready
+    );
+    let ran = registry.dispatch(
+        &ActionInvocation::new(target_action.clone(), ActionTrigger::Menu),
+        &met,
+    );
+    assert!(matches!(ran.result, ActionResult::Executed { .. }));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // Target-independent keyboard/button actions declare no conditions and
+    // remain Ready with a plain ActionContext (no target facts attached).
+    let default_registry = default_application_action_registry();
+    assert_eq!(
+        default_registry
+            .evaluate(
+                &id(action_ids::SETTINGS_OPEN),
+                ActionTrigger::Shortcut,
+                &ActionContext::new(),
+            )
+            .gate,
+        ActionGate::Ready
+    );
+    assert_eq!(
+        default_registry
+            .evaluate(
+                &id(action_ids::TERMINAL_NEW),
+                ActionTrigger::Shortcut,
+                &ActionContext::new(),
+            )
+            .gate,
+        ActionGate::Ready
+    );
+    assert!(default_registry
+        .get(&id(action_ids::SETTINGS_OPEN))
+        .unwrap()
+        .required_conditions()
+        .is_empty());
+}
+
+#[test]
+fn target_dependent_menu_entries_are_disabled_or_enabled_through_registry_required_conditions() {
+    let registry = default_application_action_registry();
+    let mut fixture = MenuFixture::demo();
+    let host = DEMO_HOST_A_ID;
+
+    // -- no other tabs: CloseOtherTerminals is gated by the registry condition.
+    let tab_target = fixture.terminal_tab_target();
+    let one_tab = fixture.context(Some(&registry), ActionContext::new());
+    let sections = build_menu(&tab_target, &one_tab);
+    let close_others = find_menu_entry(&sections, "关闭其他页签");
+    assert!(!close_others.enabled && close_others.action.is_none());
+    assert_eq!(close_others.reason.as_deref(), Some("没有其他页签"));
+    let close_others_id = id(action_ids::TERMINAL_CLOSE_OTHERS);
+    let close_others_condition =
+        ActionConditionId::new(menu_condition_ids::CLOSE_OTHER_TABS_AVAILABLE).unwrap();
+    assert!(matches!(
+        registry
+            .evaluate(&close_others_id, ActionTrigger::Menu, &ActionContext::new())
+            .gate,
+        ActionGate::Unavailable { .. }
+    ));
+    let close_others_met =
+        ActionContext::new().with_condition(ActionCondition::met(close_others_condition.clone()));
+    assert_eq!(
+        registry
+            .evaluate(&close_others_id, ActionTrigger::Menu, &close_others_met)
+            .gate,
+        ActionGate::Ready
+    );
+    // Add the second terminal: the same entry becomes enabled with its target
+    // payload and the same registry id.
+    assert!(fixture.runtime.copy_terminal(host).is_some());
+    let two_tabs = fixture.context(Some(&registry), ActionContext::new());
+    let sections = build_menu(&tab_target, &two_tabs);
+    let close_others = find_menu_entry(&sections, "关闭其他页签");
+    assert!(close_others.enabled && close_others.reason.is_none());
+    assert_eq!(
+        close_others.action,
+        Some(MenuAction::CloseOtherTerminals {
+            host_id: host.into(),
+            keep_id: fixture.terminal_id.clone(),
+        })
+    );
+    assert_eq!(
+        close_others.action.as_ref().and_then(MenuAction::action_id),
+        Some(close_others_id)
+    );
+
+    // -- empty remote clipboard: RealPaste is disabled through evaluate, not a
+    // local disabled placeholder; clipboard content makes the same entry ready.
+    let blank_target = MenuTarget::RealFileBlank {
+        host_id: host.into(),
+    };
+    let no_clipboard = fixture.real_file_context(Some(&registry), false);
+    let sections = build_menu(&blank_target, &no_clipboard);
+    let paste = find_menu_entry(&sections, "粘贴到此处");
+    assert!(!paste.enabled && paste.action.is_none());
+    assert!(paste
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("远端剪贴板为空"));
+    // Uploads in the same blank context must stay enabled (met condition).
+    for label in ["上传文件…", "上传目录…"] {
+        let entry = find_menu_entry(&sections, label);
+        assert!(
+            entry.enabled,
+            "{label} must stay enabled for a real directory"
+        );
+    }
+    let paste_id = id(action_ids::SFTP_PASTE);
+    let paste_condition =
+        ActionConditionId::new(menu_condition_ids::REMOTE_CLIPBOARD_PRESENT).unwrap();
+    assert!(matches!(
+        registry
+            .evaluate(&paste_id, ActionTrigger::Menu, &ActionContext::new())
+            .gate,
+        ActionGate::Unavailable { .. }
+    ));
+    let clipboard_met =
+        ActionContext::new().with_condition(ActionCondition::met(paste_condition.clone()));
+    assert_eq!(
+        registry
+            .evaluate(&paste_id, ActionTrigger::Menu, &clipboard_met)
+            .gate,
+        ActionGate::Ready
+    );
+    let clipboard = fixture.real_file_context(Some(&registry), true);
+    let sections = build_menu(&blank_target, &clipboard);
+    let paste = find_menu_entry(&sections, "粘贴到此处");
+    assert!(paste.enabled && paste.reason.is_none());
+    assert_eq!(
+        paste.action,
+        Some(MenuAction::RealPaste {
+            host_id: host.into(),
+        })
+    );
+
+    // -- symlink target: SFTP write/follow operations are disabled by their
+    // registry conditions (same action ids); a real file target keeps them ready.
+    let symlink_target = MenuTarget::RealFileRow {
+        host_id: host.into(),
+        name: "link-to-src".into(),
+        path: "/home/dev/link-to-src".into(),
+        kind: SftpEntryKind::Symlink,
+    };
+    let symlink_ctx = fixture.real_file_context(Some(&registry), false);
+    let sections = build_menu(&symlink_target, &symlink_ctx);
+    for label in [
+        "下载…",
+        "上传 / 覆盖…",
+        "复制（远端）",
+        "剪切（远端）",
+        "重命名 / 移动…",
+        "权限 / 删除…",
+    ] {
+        let entry = find_menu_entry(&sections, label);
+        assert!(
+            !entry.enabled && entry.action.is_none(),
+            "{label} must be disabled for a symlink through evaluate"
+        );
+        assert!(
+            entry
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("符号链接不跟随"),
+            "{label}: {:?}",
+            entry.reason
+        );
+    }
+    let file_target = MenuTarget::RealFileRow {
+        host_id: host.into(),
+        name: "readme.txt".into(),
+        path: "/home/dev/readme.txt".into(),
+        kind: SftpEntryKind::File,
+    };
+    let file_ctx = fixture.real_file_context(Some(&registry), false);
+    let sections = build_menu(&file_target, &file_ctx);
+    let download = find_menu_entry(&sections, "下载…");
+    assert!(download.enabled && download.reason.is_none());
+    assert_eq!(
+        download.action,
+        Some(MenuAction::RealDownload {
+            host_id: host.into(),
+            remote_path: "/home/dev/readme.txt".into(),
+        })
+    );
+    let download_id = id(action_ids::SFTP_DOWNLOAD);
+    let download_condition =
+        ActionConditionId::new(menu_condition_ids::SFTP_DOWNLOAD_SAFE).unwrap();
+    assert!(matches!(
+        registry
+            .evaluate(&download_id, ActionTrigger::Menu, &ActionContext::new())
+            .gate,
+        ActionGate::Unavailable { .. }
+    ));
+    let download_met =
+        ActionContext::new().with_condition(ActionCondition::met(download_condition.clone()));
+    assert_eq!(
+        registry
+            .evaluate(&download_id, ActionTrigger::Menu, &download_met)
+            .gate,
+        ActionGate::Ready
+    );
+    for label in [
+        "上传 / 覆盖…",
+        "复制（远端）",
+        "剪切（远端）",
+        "重命名 / 移动…",
+        "权限 / 删除…",
+    ] {
+        let entry = find_menu_entry(&sections, label);
+        assert!(entry.enabled, "{label} must stay enabled for a real file");
+    }
+
+    // -- demo host: delete entry stays visible but is disabled through the
+    // registry condition; a real host keeps the same entry enabled.
+    let mut host_draft = SshHostDraft {
+        name: "演示 A".into(),
+        address: "demo.example".into(),
+        port: 22,
+        username: "dev".into(),
+        env: EnvTag::Test,
+        group_id: None,
+    };
+    let _ = &mut host_draft;
+    let mut configured = fixture.config.add_ssh_host(host_draft).unwrap();
+    configured.id = host.to_string();
+    fixture.config.ssh_hosts.clear();
+    fixture.config.ssh_hosts.push(configured);
+    let host_target = MenuTarget::SshHostRow { id: host.into() };
+    let demo_ctx = fixture.context(Some(&registry), ActionContext::new());
+    let sections = build_menu(&host_target, &demo_ctx);
+    let delete = find_menu_entry(&sections, "删除主机配置…");
+    assert!(!delete.enabled && delete.action.is_none());
+    assert_eq!(delete.reason.as_deref(), Some("演示主机配置不可删除"));
+    let host_delete_id = id(action_ids::HOST_DELETE);
+    let host_delete_condition =
+        ActionConditionId::new(menu_condition_ids::HOST_DELETE_AVAILABLE).unwrap();
+    assert!(matches!(
+        registry
+            .evaluate(&host_delete_id, ActionTrigger::Menu, &ActionContext::new())
+            .gate,
+        ActionGate::Unavailable { .. }
+    ));
+    let host_delete_met =
+        ActionContext::new().with_condition(ActionCondition::met(host_delete_condition.clone()));
+    assert_eq!(
+        registry
+            .evaluate(&host_delete_id, ActionTrigger::Menu, &host_delete_met)
+            .gate,
+        ActionGate::Ready
+    );
+    let real_ctx = MenuContext {
+        demo: false,
+        ..fixture.context(Some(&registry), ActionContext::new())
+    };
+    let sections = build_menu(&host_target, &real_ctx);
+    let delete = find_menu_entry(&sections, "删除主机配置…");
+    assert!(delete.enabled && delete.reason.is_none());
+    assert_eq!(
+        delete.action,
+        Some(MenuAction::DeleteSshHost { id: host.into() })
+    );
+}
+
+#[test]
+fn real_menu_click_executes_conditioned_close_other_terminals_with_the_evaluated_target_facts() {
+    let mut ui = Ui::new(true);
+    let close_others = id(action_ids::TERMINAL_CLOSE_OTHERS);
+
+    // One tab: the same menu entry is disabled with the registry-provided reason.
+    let tab_button = find_tab_menu_button(&ui);
+    ui.click(tab_button, Btn::Primary);
+    assert!(ui.visible("关闭其他页签"));
+    assert!(
+        ui.has("没有其他页签"),
+        "the disabled reason must come from the unmet target condition; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert_eq!(ui.app.action_executor_runs(&close_others), 0);
+    ui.key(Key::Escape, Mods::default());
+    assert!(!ui.visible("关闭其他页签"));
+
+    // A second tab makes the target condition hold; clicking the real menu item
+    // must carry the same facts into dispatch, otherwise the registry would
+    // reject the click for a missing target context.
+    ui.left_exact("＋");
+    ui.settle();
+    let tab_button = find_tab_menu_button(&ui);
+    ui.click(tab_button, Btn::Primary);
+    assert!(
+        ui.visible("关闭其他页签"),
+        "two-tab menu missing close-others; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(!ui.has("没有其他页签"));
+    ui.left_exact("关闭其他页签");
+    assert_eq!(
+        ui.app.action_executor_runs(&close_others),
+        1,
+        "the conditioned menu click must reach the registered executor; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, close_others);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    assert!(
+        ui.has("已关闭其他 1 个页签"),
+        "the legacy close-others notice must still appear; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    // After closing the other tab the entry is disabled again via evaluate.
+    let tab_button = find_tab_menu_button(&ui);
+    ui.click(tab_button, Btn::Primary);
+    assert!(ui.visible("关闭其他页签"));
+    assert!(ui.has("没有其他页签"));
 }
