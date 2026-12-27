@@ -39,12 +39,13 @@ use crate::m1::data_protection::DataProtectionError;
 use crate::m1::errors::{AppError, ConfirmationGate, ErrorCategory, ErrorPresentation};
 use crate::m1::settings::{
     RestoreDefaultsPrompt, SettingsDismissReason, SettingsDraft, SettingsSaveFailure,
-    SettingsSavedEvent,
+    SettingsSavedEvent, SettingsSnapshot, ShortcutsSettings,
 };
 use crate::menu::{MenuAction, MenuContext, MenuTarget, OpenMenu};
 use crate::model::*;
 use crate::shortcuts::{
-    self, action_ids, ClipboardEventKind, FocusRegion, Key, KeyInput, Platform, ShortcutAction,
+    self, action_ids, default_shortcut_settings, ClipboardEventKind, FocusRegion, Key, KeyInput,
+    Platform, ShortcutAction,
 };
 use crate::store::{Profile, Store, StoreError};
 use crate::theme::{self, FontInstall, Palette};
@@ -225,6 +226,9 @@ pub struct TermPierApp {
     pub(super) platform: Platform,
     /// M1-07 application-level action registry and dispatch observability.
     actions: AppActionRuntime,
+    /// Effective persisted shortcut bindings (M1-T16); loaded from the
+    /// `app_shortcuts` settings key or materialized from registry defaults.
+    shortcut_settings: ShortcutsSettings,
     pub(super) runtime: Runtime,
     pub(super) mode: Mode,
     pub(super) settings: Settings,
@@ -590,6 +594,30 @@ impl AppActionRuntime {
     }
 }
 
+/// Default shortcut bindings for one platform, built from the same
+/// application action registry the settings window edits. Fresh profiles
+/// persist these; tests compare snapshot baselines against the same source.
+pub fn default_application_shortcuts(platform: Platform) -> ShortcutsSettings {
+    default_shortcut_settings(&AppActionRuntime::new().registry, platform)
+}
+
+/// Focus class for user-added shortcut chords. Default chords keep the finer
+/// platform rules via `route_key`; a newly bound chord is limited to where
+/// its action makes sense: terminal copy/paste/interrupt require terminal
+/// focus, the rest are available from any focus region.
+fn shortcut_action_allowed_in_focus(action: ShortcutAction, focus: FocusRegion) -> bool {
+    match action {
+        ShortcutAction::CopyTerminalText
+        | ShortcutAction::PasteTerminalText
+        | ShortcutAction::Interrupt
+        | ShortcutAction::Find => focus == FocusRegion::Terminal,
+        ShortcutAction::NewTerminal
+        | ShortcutAction::CloseTab
+        | ShortcutAction::OpenSettings
+        | ShortcutAction::ContextMenu => true,
+    }
+}
+
 impl TermPierApp {
     pub fn new(cc: &CreationContext<'_>, run: RunConfig) -> InitResult<Self> {
         let fonts = theme::install_fonts(&cc.egui_ctx);
@@ -627,6 +655,14 @@ impl TermPierApp {
         let measured_char_width = 8.1_f32;
         let terminal_min_width = layout::terminal_min_width(measured_char_width, 44.0);
         let pending_focus_terminal = active_host.is_some();
+        let platform = Platform::current();
+        let actions = AppActionRuntime::new();
+        let shortcut_settings = match store.load_shortcut_settings() {
+            Ok(Some(shortcuts)) => shortcuts,
+            // No saved key -> fresh/legacy profile uses the registry defaults.
+            // A corrupt shortcuts row falls back to the same safe defaults.
+            Ok(None) | Err(_) => default_shortcut_settings(&actions.registry, platform),
+        };
         let app = Self {
             brand_mark: cc.egui_ctx.load_texture(
                 "TermPier",
@@ -642,8 +678,9 @@ impl TermPierApp {
             store,
             profile: run.profile,
             demo: run.demo,
-            platform: Platform::current(),
-            actions: AppActionRuntime::new(),
+            platform,
+            actions,
+            shortcut_settings,
             runtime,
             mode: Mode::Ssh,
             settings,
@@ -977,18 +1014,137 @@ impl TermPierApp {
 
     fn map_egui_key(key: egui::Key) -> Key {
         match key {
+            egui::Key::A => Key::Char('a'),
+            egui::Key::B => Key::Char('b'),
             egui::Key::C => Key::Char('c'),
-            egui::Key::V => Key::Char('v'),
-            egui::Key::T => Key::Char('t'),
-            egui::Key::W => Key::Char('w'),
+            egui::Key::D => Key::Char('d'),
+            egui::Key::E => Key::Char('e'),
             egui::Key::F => Key::Char('f'),
+            egui::Key::G => Key::Char('g'),
+            egui::Key::H => Key::Char('h'),
+            egui::Key::I => Key::Char('i'),
+            egui::Key::J => Key::Char('j'),
+            egui::Key::K => Key::Char('k'),
+            egui::Key::L => Key::Char('l'),
+            egui::Key::M => Key::Char('m'),
+            egui::Key::N => Key::Char('n'),
+            egui::Key::O => Key::Char('o'),
+            egui::Key::P => Key::Char('p'),
+            egui::Key::Q => Key::Char('q'),
+            egui::Key::R => Key::Char('r'),
+            egui::Key::S => Key::Char('s'),
+            egui::Key::T => Key::Char('t'),
+            egui::Key::U => Key::Char('u'),
+            egui::Key::V => Key::Char('v'),
+            egui::Key::W => Key::Char('w'),
+            egui::Key::X => Key::Char('x'),
+            egui::Key::Y => Key::Char('y'),
+            egui::Key::Z => Key::Char('z'),
+            egui::Key::Num0 => Key::Char('0'),
+            egui::Key::Num1 => Key::Char('1'),
+            egui::Key::Num2 => Key::Char('2'),
+            egui::Key::Num3 => Key::Char('3'),
+            egui::Key::Num4 => Key::Char('4'),
+            egui::Key::Num5 => Key::Char('5'),
+            egui::Key::Num6 => Key::Char('6'),
+            egui::Key::Num7 => Key::Char('7'),
+            egui::Key::Num8 => Key::Char('8'),
+            egui::Key::Num9 => Key::Char('9'),
             egui::Key::Comma => Key::Char(','),
+            egui::Key::Period => Key::Char('.'),
+            egui::Key::Slash => Key::Char('/'),
+            egui::Key::Backslash => Key::Char('\\'),
+            egui::Key::Semicolon => Key::Char(';'),
+            egui::Key::Quote => Key::Char('\''),
+            egui::Key::Minus => Key::Char('-'),
+            egui::Key::Equals => Key::Char('='),
+            egui::Key::Backtick => Key::Char('`'),
+            egui::Key::OpenBracket => Key::Char('['),
+            egui::Key::CloseBracket => Key::Char(']'),
+            egui::Key::F1 => Key::Function(1),
+            egui::Key::F2 => Key::Function(2),
+            egui::Key::F3 => Key::Function(3),
+            egui::Key::F4 => Key::Function(4),
+            egui::Key::F5 => Key::Function(5),
+            egui::Key::F6 => Key::Function(6),
+            egui::Key::F7 => Key::Function(7),
+            egui::Key::F8 => Key::Function(8),
+            egui::Key::F9 => Key::Function(9),
             egui::Key::F10 => Key::F10,
+            egui::Key::F11 => Key::Function(11),
+            egui::Key::F12 => Key::Function(12),
             egui::Key::Escape => Key::Escape,
             egui::Key::Enter => Key::Enter,
             egui::Key::Tab => Key::Tab,
+            egui::Key::Space => Key::Space,
+            egui::Key::Backspace => Key::Backspace,
+            egui::Key::Delete => Key::Delete,
+            egui::Key::Insert => Key::Insert,
+            egui::Key::Home => Key::Home,
+            egui::Key::End => Key::End,
+            egui::Key::PageUp => Key::PageUp,
+            egui::Key::PageDown => Key::PageDown,
+            egui::Key::ArrowUp => Key::ArrowUp,
+            egui::Key::ArrowDown => Key::ArrowDown,
+            egui::Key::ArrowLeft => Key::ArrowLeft,
+            egui::Key::ArrowRight => Key::ArrowRight,
             _ => Key::Other,
         }
+    }
+
+    /// Resolve one key gesture through the effective saved shortcut bindings.
+    ///
+    /// * an input is only routed when an **enabled** saved binding matches its
+    ///   chord and names a registered action (unbound/disabled actions never fire);
+    /// * when the saved chord is also that action's platform default, the
+    ///   legacy focus-aware `route_key` result decides (Ctrl+W still belongs to
+    ///   the terminal in terminal focus; Ctrl+C in a text field is not an interrupt);
+    /// * a user-added chord uses the action's focus class (see above).
+    fn resolve_saved_shortcut(&self, input: KeyInput) -> Option<ShortcutAction> {
+        if input.ime_composing {
+            return None;
+        }
+        let default_action = shortcuts::route_key(input);
+        let chord = input.chord()?;
+        let mut bound: Option<ActionId> = None;
+        for binding in &self.shortcut_settings.bindings {
+            if !binding.enabled {
+                continue;
+            }
+            let Ok(action_id) = ActionId::new(binding.action_id.trim()) else {
+                continue;
+            };
+            let Ok(parsed) = ShortcutChord::parse(&binding.keys) else {
+                continue;
+            };
+            if parsed != chord {
+                continue;
+            }
+            match &bound {
+                // Defensive: conflicting saved bindings must never guess an action.
+                Some(existing) if existing != &action_id => return None,
+                _ => bound = Some(action_id),
+            }
+        }
+        let action_id = bound?;
+        if !self.actions.registry.contains(&action_id) {
+            return None;
+        }
+        let action = ShortcutAction::from_action_id(&action_id)?;
+        if default_action == Some(action) {
+            return Some(action);
+        }
+        let is_default_chord = self
+            .actions
+            .registry
+            .default_shortcuts_for(&action_id, self.platform)
+            .is_some_and(|defaults| defaults.contains(&chord));
+        if is_default_chord {
+            // A default chord the focus-aware platform route intentionally does
+            // not map here (Ctrl+W in terminal, Ctrl+C in a text field, ...).
+            return None;
+        }
+        shortcut_action_allowed_in_focus(action, input.focus).then_some(action)
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -1008,6 +1164,7 @@ impl TermPierApp {
             let ime_composing = self.ime_composing;
             let real_terminal_focused = self.real_terminal_focused().is_some();
             let mut real_paste_text: Option<String> = None;
+            let mut unresolved_paste_notice = false;
             ctx.input_mut(|input| {
                 let mut kept = Vec::with_capacity(input.events.len());
                 for ev in input.events.drain(..) {
@@ -1028,7 +1185,13 @@ impl TermPierApp {
                     };
                     let key_input = KeyInput {
                         platform,
-                        key: Key::Other,
+                        // egui-winit removes the key event for native clipboard
+                        // gestures; synthesize the equivalent C/V chord so the
+                        // saved-bindings resolver stays the single route.
+                        key: match kind {
+                            ClipboardEventKind::Copy | ClipboardEventKind::Cut => Key::Char('c'),
+                            ClipboardEventKind::Paste => Key::Char('v'),
+                        },
                         ctrl: modifiers.ctrl,
                         shift: modifiers.shift,
                         alt: modifiers.alt,
@@ -1036,13 +1199,14 @@ impl TermPierApp {
                         focus,
                         ime_composing,
                     };
-                    match shortcuts::route_clipboard_event(key_input, kind) {
+                    match self.resolve_saved_shortcut(key_input) {
                         Some(action) => native_actions.push(action),
                         None if kind == ClipboardEventKind::Paste && !ime_composing => {
-                            // Plain Ctrl+V (Windows/Linux) or Ctrl+V (macOS) is not
-                            // the terminal paste chord. Never let it insert clipboard
-                            // content into the demo input; show the B01 notice instead.
-                            native_actions.push(ShortcutAction::PasteTerminalText);
+                            // Plain Ctrl+V is not bound to terminal.paste by default.
+                            // Never let it insert clipboard content into the demo
+                            // input; show the same B01 notice without running an
+                            // unbound action.
+                            unresolved_paste_notice = true;
                         }
                         None => {}
                     }
@@ -1051,6 +1215,12 @@ impl TermPierApp {
             });
             if let Some(text) = real_paste_text {
                 self.real_ssh_paste(&text);
+            }
+            if unresolved_paste_notice {
+                self.set_notice(
+                    NoticeKind::Info,
+                    "B01 不会自动粘贴终端内容；多行粘贴预览随真实终端在 B02 接入。",
+                );
             }
             for native in native_actions {
                 self.apply_shortcut(native, ctx);
@@ -1077,8 +1247,15 @@ impl TermPierApp {
                     focus,
                     ime_composing: self.ime_composing,
                 };
-                if let Some(a) = shortcuts::route_key(input) {
+                if let Some(a) = self.resolve_saved_shortcut(input) {
                     action = Some(a);
+                    break;
+                }
+                // Ctrl+Shift+F (terminal find) has no real implementation and
+                // is never saved in shortcuts; keep its honest notice and never
+                // route it through an executor.
+                if shortcuts::route_key(input) == Some(ShortcutAction::Find) {
+                    action = Some(ShortcutAction::Find);
                     break;
                 }
             }
@@ -1744,6 +1921,19 @@ impl TermPierApp {
 
     // -------------------------------------------------------------- dialog ops
 
+    /// Effective M1 settings snapshot: legacy Settings plus the saved
+    /// shortcut bindings that drive the real shortcut route.
+    pub fn effective_settings_snapshot(&self) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::from_settings(&self.settings);
+        snapshot.shortcuts = self.shortcut_settings.clone();
+        snapshot
+    }
+
+    /// Effective persisted shortcut bindings driving the real keyboard route.
+    pub fn effective_shortcut_settings(&self) -> &ShortcutsSettings {
+        &self.shortcut_settings
+    }
+
     pub(super) fn open_settings(&mut self) {
         self.revoke_pending_confirmation();
         self.dialog = None;
@@ -1756,7 +1946,7 @@ impl TermPierApp {
             self.settings_error = None;
             self.restore_defaults_prompt = None;
             self.restore_defaults_feedback = None;
-            self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
+            self.settings_draft = Some(SettingsDraft::new(self.effective_settings_snapshot()));
         }
         self.settings_open = true;
     }

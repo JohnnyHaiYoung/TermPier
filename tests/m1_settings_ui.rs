@@ -8,12 +8,13 @@
 use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
-use termpier::app::TermPierApp;
+use termpier::app::{default_application_shortcuts, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::settings::{
     SettingsSaveFailure, SettingsSection, SettingsSnapshot, SettingsValidationStage,
 };
 use termpier::model::{LayoutPrefs, Settings, ThemeSetting};
+use termpier::shortcuts::Platform;
 use termpier::store::Store;
 
 struct Ui {
@@ -175,7 +176,11 @@ fn baseline_settings() -> Settings {
 }
 
 fn snapshot(settings: &Settings) -> SettingsSnapshot {
-    SettingsSnapshot::from_settings(settings)
+    let mut snapshot = SettingsSnapshot::from_settings(settings);
+    // Effective settings now include the persisted shortcut bindings; a clean
+    // draft starts from the same registry defaults as a fresh profile.
+    snapshot.shortcuts = default_application_shortcuts(Platform::current());
+    snapshot
 }
 
 fn assert_open_draft_is_clean(app: &mut TermPierApp, effective: &Settings) {
@@ -660,7 +665,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     let base = baseline_settings();
     seed(&run, &base);
     let base_snapshot = snapshot(&base);
-    let default_snapshot = SettingsSnapshot::default();
+    let default_snapshot = snapshot(&Settings::default());
     let saved_layouts = {
         let mut store = Store::open(&run.db_path, run.profile).unwrap();
         let prefs = LayoutPrefs {
@@ -903,7 +908,7 @@ fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
     let base = baseline_settings();
     seed(&run, &base);
     let base_snapshot = snapshot(&base);
-    let default_snapshot = SettingsSnapshot::default();
+    let default_snapshot = snapshot(&Settings::default());
     let mut u = Ui::new(run.clone());
 
     u.left_exact("设置");

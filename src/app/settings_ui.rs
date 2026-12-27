@@ -6,13 +6,17 @@ use super::{
     app_error_from_settings_failure, app_error_from_store, NoticeKind, RestoreDefaultsFeedback,
     TermPierApp,
 };
+use crate::m1::actions::{ActionTrigger, MAX_SHORTCUTS_PER_ACTION};
 use crate::m1::errors::AppError;
 use crate::m1::settings::{
     RestoreDefaultsError, RestoreDefaultsScope, SettingsCallbacks, SettingsDismissReason,
-    SettingsDraft, SettingsSaveOutcome, SettingsSavedEvent, SettingsSnapshot,
+    SettingsDraft, SettingsSaveFailure, SettingsSaveOutcome, SettingsSavedEvent, SettingsSnapshot,
+    ShortcutBinding, ShortcutsSettings,
 };
 use crate::model::*;
-use crate::shortcuts::{shortcut_hints, Platform};
+use crate::shortcuts::{
+    default_shortcut_settings, validate_application_shortcut_settings, Platform,
+};
 use crate::store::Store;
 use crate::theme::*;
 use egui::{
@@ -26,6 +30,7 @@ use egui::{
 struct SettingsSaveAdapter<'a> {
     store: &'a mut Store,
     effective: &'a mut Settings,
+    shortcut_settings: &'a mut ShortcutsSettings,
     ctx: &'a Context,
     saved_event: &'a mut Option<SettingsSavedEvent>,
     classified_error: &'a mut Option<AppError>,
@@ -37,7 +42,12 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
         _previous: &SettingsSnapshot,
         next: &SettingsSnapshot,
     ) -> Result<(), String> {
-        match self.store.save_settings(&next.to_settings()) {
+        // Persist legacy settings and the complete shortcut bindings in one
+        // SQLite transaction so the snapshot is stored as a unit.
+        match self
+            .store
+            .save_settings_with_shortcuts(&next.to_settings(), &next.shortcuts)
+        {
             Ok(()) => Ok(()),
             Err(error) => {
                 // Keep the real StoreError classification while the pipeline's
@@ -55,12 +65,17 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
     ) -> Result<(), String> {
         let previous_settings = previous.to_settings();
         self.store
-            .save_settings(&previous_settings)
+            .save_settings_with_shortcuts(&previous_settings, &previous.shortcuts)
             .map_err(|error| format!("回滚设置失败：{error}"))?;
         match self.store.load_settings() {
             Ok(actual) if actual == previous_settings => Ok(()),
             Ok(_) => Err("回滚后读回的设置与有效配置不一致".to_string()),
             Err(error) => Err(format!("回滚后无法确认设置：{error}")),
+        }?;
+        match self.store.load_shortcut_settings() {
+            Ok(Some(actual)) if actual == previous.shortcuts => Ok(()),
+            Ok(_) => Err("回滚后读回的快捷键绑定与有效配置不一致".to_string()),
+            Err(error) => Err(format!("回滚后无法确认快捷键设置：{error}")),
         }
     }
 
@@ -75,10 +90,13 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
         // pipeline's rollback/restore hooks put both worlds back to the
         // previous effective configuration.
         *self.effective = candidate.clone();
+        *self.shortcut_settings = next.shortcuts.clone();
         crate::theme::apply(self.ctx, candidate.theme);
-        if SettingsSnapshot::from_settings(&candidate) != *next {
+        let mut replayed = SettingsSnapshot::from_settings(&candidate);
+        replayed.shortcuts = next.shortcuts.clone();
+        if replayed != *next {
             return Err(
-                "当前运行时只接入主题、终端字号、隐藏文件、最近优先和 SSH 保活间隔，无法完整应用草稿中的其他设置项。"
+                "当前运行时只接入主题、终端字号、隐藏文件、最近优先、SSH 保活间隔与快捷键绑定，无法完整应用草稿中的其他设置项。"
                     .to_string(),
             );
         }
@@ -92,6 +110,7 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
     ) -> Result<(), String> {
         let previous_settings = previous.to_settings();
         *self.effective = previous_settings.clone();
+        *self.shortcut_settings = previous.shortcuts.clone();
         crate::theme::apply(self.ctx, previous_settings.theme);
         Ok(())
     }
@@ -104,7 +123,7 @@ impl SettingsCallbacks for SettingsSaveAdapter<'_> {
 impl TermPierApp {
     fn ensure_settings_draft(&mut self) {
         if self.settings_draft.is_none() {
-            self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
+            self.settings_draft = Some(SettingsDraft::new(self.effective_settings_snapshot()));
         }
     }
 
@@ -143,18 +162,26 @@ impl TermPierApp {
         let Some(prompt) = self.restore_defaults_prompt.take() else {
             return;
         };
+        // "Restore defaults" means the registry's platform default shortcut
+        // bindings, not an unbound shortcut list. Materialize them into the
+        // draft only (saving is still required).
+        let default_shortcuts = default_shortcut_settings(self.action_registry(), self.platform);
         let Some(draft) = self.settings_draft.as_mut() else {
             self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::DifferentDraft);
             return;
         };
         match draft.confirm_restore_defaults(prompt) {
             Ok(outcome) => {
+                let mut requires_save = outcome.requires_save;
+                if draft.draft().shortcuts.bindings.is_empty() {
+                    draft.draft_mut().shortcuts = default_shortcuts;
+                    requires_save = draft.dirty();
+                }
                 // The draft changed as a unit; any old save error no longer
                 // describes the current editable configuration.
                 self.settings_error = None;
-                self.restore_defaults_feedback = Some(RestoreDefaultsFeedback::Restored {
-                    requires_save: outcome.requires_save,
-                });
+                self.restore_defaults_feedback =
+                    Some(RestoreDefaultsFeedback::Restored { requires_save });
             }
             Err(RestoreDefaultsError::StaleConfirmation {
                 requested_at,
@@ -193,11 +220,34 @@ impl TermPierApp {
         // 点击“保存”明确以当前草稿为准：先收起仍在等待的恢复默认确认
         // 与旧提示，成功/无改动后 leave_settings_modal 还会再次统一清理。
         self.clear_restore_defaults_ui();
+        // The generic SettingsSnapshot validation runs first so its located,
+        // redacted messages stay the single source of truth. Only when it
+        // passes do we add application-level checks: every shortcut must name
+        // a registered shortcut action and be platform-legal. No persistence
+        // happens before these checks pass.
+        if draft.validate() {
+            let registry_issues = validate_application_shortcut_settings(
+                self.action_registry(),
+                self.platform,
+                &draft.draft().shortcuts,
+            );
+            if !registry_issues.is_empty() {
+                let failure = SettingsSaveFailure::Validation {
+                    stage: registry_issues[0].stage,
+                    issues: registry_issues,
+                };
+                self.settings_error = Some(app_error_from_settings_failure(&failure));
+                self.notice = None;
+                self.settings_draft = Some(draft);
+                return;
+            }
+        }
         let mut classified_error: Option<AppError> = None;
         let outcome = {
             let mut adapter = SettingsSaveAdapter {
                 store: &mut self.store,
                 effective: &mut self.settings,
+                shortcut_settings: &mut self.shortcut_settings,
                 ctx,
                 saved_event: &mut self.settings_saved_event,
                 classified_error: &mut classified_error,
@@ -270,6 +320,14 @@ impl TermPierApp {
         let initial_font_size = draft.draft().terminal.font_size;
         let initial_show_hidden = draft.draft().ssh.show_hidden_files;
         let initial_keepalive = draft.draft().connection.keepalive_secs;
+        let initial_shortcut_bindings = draft.draft().shortcuts.bindings.clone();
+        let mut shortcut_bindings = initial_shortcut_bindings.clone();
+        let shortcut_actions: Vec<(String, String)> = self
+            .action_registry()
+            .actions()
+            .filter(|definition| definition.supports(ActionTrigger::Shortcut))
+            .map(|definition| (definition.id().to_string(), definition.label().to_string()))
+            .collect();
         // Clone the unified error so later mutable self access in this modal is
         // not blocked by a long-lived borrow. Display still goes through
         // AppError/ErrorPresentation; the raw string failure text is never shown.
@@ -302,7 +360,7 @@ impl TermPierApp {
             });
         });
         ui.label(
-            RichText::new("外观、终端字号、隐藏文件、布局恢复与平台快捷键提示。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。其余设置项由对应功能批次补齐。")
+            RichText::new("外观、终端字号、隐藏文件、布局恢复与可编辑快捷键。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。其余设置项由对应功能批次补齐。")
                 .font(font_ui(11.8))
                 .color(p.text_muted),
         );
@@ -576,28 +634,81 @@ impl TermPierApp {
                         Platform::MacOs => "当前平台：macOS（⌘ 与 ⌃ 分开）",
                     };
                     let _ = chip(ui, p, platform_label, p.accent_text, p.accent_soft);
+                    ui.label(RichText::new("示例").font(font_ui(10.8)).color(p.text_faint));
+                    kbd_chip(ui, p, "Ctrl+Shift+P");
                 });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("以下为已实现动作的快捷键绑定：修改只写入草稿，点击“保存”后统一校验、持久化并驱动真实快捷键；取消、Esc 或关闭会丢弃草稿。按键须符合当前平台规则（普通键需 Ctrl／Alt，macOS 可为 Command；F1–F12 可单独使用），冲突、空按键或未注册动作保存时会定位报错并保留草稿。")
+                            .font(font_ui(11.2))
+                            .color(p.text_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
                 ui.add_space(2.0);
-                for hint in shortcut_hints(self.platform) {
+                let mut remove_shortcut_binding: Option<usize> = None;
+                let mut add_shortcut_binding: Option<String> = None;
+                for (action_id, label) in &shortcut_actions {
+                    let indices: Vec<usize> = shortcut_bindings
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, binding)| binding.action_id == *action_id)
+                        .map(|(index, _)| index)
+                        .collect();
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(hint.label).font(font_ui(12.4)).color(p.text));
-                            ui.label(RichText::new(hint.scope).font(font_ui(10.6)).color(p.text_faint));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            kbd_chip(ui, p, hint.keys);
-                        });
+                        ui.add_sized(
+                            Vec2::new(150.0, 28.0),
+                            egui::Label::new(RichText::new(label).font(font_ui(12.4)).color(p.text)),
+                        );
+                        ui.label(RichText::new(action_id).font(font_mono(10.0)).color(p.text_faint));
+                        if indices.len() < MAX_SHORTCUTS_PER_ACTION && ui.small_button("添加绑定").clicked() {
+                            add_shortcut_binding = Some(action_id.clone());
+                        }
                     });
+                    if indices.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(150.0);
+                            ui.label(
+                                RichText::new("未绑定（该动作不会触发）")
+                                    .font(font_ui(11.5))
+                                    .color(p.text_faint),
+                            );
+                        });
+                    }
+                    for index in indices {
+                        ui.horizontal(|ui| {
+                            ui.add_space(150.0);
+                            let _ = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut shortcut_bindings[index].keys)
+                                        .id_salt(("tp_shortcut_keys", index))
+                                        .desired_width(150.0),
+                                )
+                                .on_hover_text("例如 Ctrl+Shift+P 或 F5；保存后立即用于真实快捷键路由");
+                            ui.checkbox(
+                                &mut shortcut_bindings[index].enabled,
+                                RichText::new("启用").font(font_ui(11.8)).color(p.text),
+                            );
+                            if ui.small_button("删除").clicked() {
+                                remove_shortcut_binding = Some(index);
+                            }
+                        });
+                    }
                     let y = ui.cursor().top() + 1.0;
                     ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
                     ui.add_space(1.0);
                 }
+                if let Some(action_id) = add_shortcut_binding {
+                    shortcut_bindings.push(ShortcutBinding::enabled(action_id, ""));
+                } else if let Some(index) = remove_shortcut_binding {
+                    shortcut_bindings.remove(index);
+                }
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("B01 已实现设置、新终端、中断 Ctrl+C、关闭页签与菜单键的路由；真实远端中断、终端查找与文本复制/粘贴随 B02 接入。macOS 键位由单元测试覆盖，真实 macOS 运行待验。")
-                            .font(font_ui(11.2))
-                            .color(p.text_muted),
+                        RichText::new("快捷键由统一动作注册表执行：菜单、按钮与快捷键共用同一可用性／权限／确认判断；终端查找等未实现动作不在可保存列表中。")
+                            .font(font_ui(11.0))
+                            .color(p.text_faint),
                     )
                     .wrap_mode(egui::TextWrapMode::Wrap),
                 );
@@ -682,10 +793,12 @@ impl TermPierApp {
         // This is the only place the window writes its controls back, and it
         // only writes the open draft. Persistence and runtime application are
         // reached exclusively by the explicit 保存 action below.
+        let shortcut_changed = shortcut_bindings != initial_shortcut_bindings;
         let changed = theme != initial_theme
             || font_size != initial_font_size
             || show_hidden != initial_show_hidden
-            || keepalive != initial_keepalive;
+            || keepalive != initial_keepalive
+            || shortcut_changed;
         if changed {
             if let Some(draft) = self.settings_draft.as_mut() {
                 let editable = draft.draft_mut();
@@ -700,6 +813,9 @@ impl TermPierApp {
                 }
                 if keepalive != initial_keepalive {
                     editable.connection.keepalive_secs = keepalive;
+                }
+                if shortcut_changed {
+                    editable.shortcuts.bindings = shortcut_bindings;
                 }
             }
             // A previous restore-defaults result no longer describes an

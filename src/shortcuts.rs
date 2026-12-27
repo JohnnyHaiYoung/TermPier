@@ -4,7 +4,10 @@
 //! It is shared by the egui event loop and unit tests so macOS mappings can be
 //! verified on Windows without pretending to be a real macOS run.
 
-use crate::m1::actions::ActionId;
+use crate::m1::actions::{ActionId, ActionRegistry, ActionTrigger, ShortcutChord, ShortcutKey};
+use crate::m1::settings::{
+    SettingsIssue, SettingsSection, SettingsValidationStage, ShortcutBinding, ShortcutsSettings,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
@@ -34,9 +37,23 @@ pub enum Key {
     /// ASCII letter lowercased, or punctuation such as ','.
     Char(char),
     F10,
+    /// Other function keys: F1–F9 or F11–F12 (F10 keeps its legacy variant).
+    Function(u8),
     Escape,
     Enter,
     Tab,
+    Space,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
     Other,
 }
 
@@ -102,6 +119,41 @@ impl KeyInput {
         self.ime_composing = true;
         self
     }
+
+    /// Canonical M1-07 chord for this key gesture, when the key is
+    /// representable. The saved-bindings router compares this against the
+    /// persisted shortcut keys; native clipboard events synthesize the
+    /// equivalent C/V key input before calling the same resolver.
+    pub fn chord(self) -> Option<ShortcutChord> {
+        let key = match self.key {
+            Key::Char(c) => ShortcutKey::Character(c.to_ascii_lowercase()),
+            Key::F10 => ShortcutKey::Function(10),
+            Key::Function(number) => ShortcutKey::Function(number),
+            Key::Escape => ShortcutKey::Escape,
+            Key::Enter => ShortcutKey::Enter,
+            Key::Tab => ShortcutKey::Tab,
+            Key::Space => ShortcutKey::Space,
+            Key::Backspace => ShortcutKey::Backspace,
+            Key::Delete => ShortcutKey::Delete,
+            Key::Insert => ShortcutKey::Insert,
+            Key::Home => ShortcutKey::Home,
+            Key::End => ShortcutKey::End,
+            Key::PageUp => ShortcutKey::PageUp,
+            Key::PageDown => ShortcutKey::PageDown,
+            Key::ArrowUp => ShortcutKey::ArrowUp,
+            Key::ArrowDown => ShortcutKey::ArrowDown,
+            Key::ArrowLeft => ShortcutKey::ArrowLeft,
+            Key::ArrowRight => ShortcutKey::ArrowRight,
+            Key::Other => return None,
+        };
+        Some(ShortcutChord {
+            key,
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            meta: self.meta,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,6 +213,100 @@ impl ShortcutAction {
         };
         Some(ActionId::new(id).expect("static action id is valid"))
     }
+
+    /// Resolve a stable action id back to its routed keyboard action.
+    /// Returns `None` for unregistered/unimplemented ids.
+    pub fn from_action_id(action: &ActionId) -> Option<ShortcutAction> {
+        ShortcutAction::ALL
+            .into_iter()
+            .find(|candidate| candidate.action_id().as_ref() == Some(action))
+    }
+}
+
+/// Materialize the registry's platform defaults into the flat
+/// [`ShortcutsSettings`] shape edited by SettingsDraft and persisted by the
+/// Store. Registration order and default-chord order are preserved.
+pub fn default_shortcut_settings(
+    registry: &ActionRegistry,
+    platform: Platform,
+) -> ShortcutsSettings {
+    let mut bindings = Vec::new();
+    for definition in registry.actions() {
+        if !definition.supports(ActionTrigger::Shortcut) {
+            continue;
+        }
+        for chord in definition.default_shortcuts(platform) {
+            bindings.push(ShortcutBinding::enabled(
+                definition.id().as_str(),
+                chord.to_string(),
+            ));
+        }
+    }
+    ShortcutsSettings { bindings }
+}
+
+/// Application-level checks the generic SettingsSnapshot cannot know: every
+/// persisted shortcut must name a registered, shortcut-capable action and
+/// its chord must parse and be legal on the current platform (ordinary keys
+/// need Ctrl/Alt or macOS Command; F1–F12 may stand alone). Structural, count
+/// and global-conflict validation remain owned by SettingsDraft.
+pub fn validate_application_shortcut_settings(
+    registry: &ActionRegistry,
+    platform: Platform,
+    shortcuts: &ShortcutsSettings,
+) -> Vec<SettingsIssue> {
+    let stage = SettingsValidationStage::Structure;
+    let mut issues = Vec::new();
+    for (index, binding) in shortcuts.bindings.iter().enumerate() {
+        let action_text = binding.action_id.trim();
+        let registered = ActionId::new(action_text)
+            .ok()
+            .and_then(|action| registry.get(&action))
+            .is_some_and(|definition| definition.supports(ActionTrigger::Shortcut));
+        if !registered {
+            issues.push(SettingsIssue::new(
+                stage,
+                SettingsSection::Shortcuts,
+                format!("shortcuts.bindings[{index}].action_id"),
+                "shortcuts.action_id.unregistered",
+                format!(
+                    "第 {} 条快捷键绑定的动作 ID「{action_text}」未注册或不是可按快捷键触发的已实现动作；请选择已实现动作。",
+                    index + 1
+                ),
+            ));
+        }
+        match ShortcutChord::parse(&binding.keys) {
+            Ok(chord) => {
+                if let Err(violation) = chord.validate_for(platform) {
+                    issues.push(SettingsIssue::new(
+                        stage,
+                        SettingsSection::Shortcuts,
+                        format!("shortcuts.bindings[{index}].keys"),
+                        "shortcuts.keys.platform",
+                        format!(
+                            "第 {} 条快捷键绑定「{}」不符合当前平台规则：{violation}；普通键须含 Ctrl／Alt（macOS 可含 Command），F1–F12 可单独使用。",
+                            index + 1,
+                            binding.keys
+                        ),
+                    ));
+                }
+            }
+            Err(error) => {
+                issues.push(SettingsIssue::new(
+                    stage,
+                    SettingsSection::Shortcuts,
+                    format!("shortcuts.bindings[{index}].keys"),
+                    "shortcuts.keys.unparseable",
+                    format!(
+                        "第 {} 条快捷键绑定「{}」无法解析（{error}）；请使用类似 Ctrl+Shift+P 的单个按键加修饰键写法。",
+                        index + 1,
+                        binding.keys
+                    ),
+                ));
+            }
+        }
+    }
+    issues
 }
 
 /// Route one key press. None means the event belongs to the focused control,

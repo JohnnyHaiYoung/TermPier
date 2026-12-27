@@ -15,6 +15,7 @@ use crate::m1::data_protection::{
     prepare_migration_backup, verify_migration_precondition, DataProtectionError,
     MigrationPreparation,
 };
+use crate::m1::settings::ShortcutsSettings;
 use crate::model::*;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
@@ -28,6 +29,9 @@ pub const DB_FILE_NAME: &str = "termpier.sqlite3";
 /// Migration backups live next to the profile database, never inside the source file.
 pub const MIGRATION_BACKUP_DIR_NAME: &str = "m1-migration-backups";
 const SETTINGS_KEY: &str = "app_settings";
+/// Complete shortcut bindings live under their own settings key; the legacy
+/// `app_settings` JSON keeps its exact meaning for old profiles.
+const SHORTCUT_SETTINGS_KEY: &str = "app_shortcuts";
 const DEMO_SEEDED_KEY: &str = "demo_seeded";
 const CONFIG_REVISION_KEY: &str = "config_revision";
 
@@ -746,6 +750,56 @@ impl Store {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![SETTINGS_KEY, text],
         )?;
+        Ok(())
+    }
+
+    /// Loads the persisted M1 shortcut bindings. `Ok(None)` means no shortcut
+    /// record has been written yet (fresh or legacy profiles use registry
+    /// defaults); an explicitly saved empty binding list is `Ok(Some(empty))`.
+    pub fn load_shortcut_settings(&self) -> StoreResult<Option<ShortcutsSettings>> {
+        let raw = setting_text(&self.conn, SHORTCUT_SETTINGS_KEY)?;
+        match raw {
+            None => Ok(None),
+            Some(text) => {
+                let shortcuts: ShortcutsSettings = serde_json::from_str(&text)?;
+                Ok(Some(shortcuts))
+            }
+        }
+    }
+
+    /// Persists only the shortcut bindings under their own key.
+    pub fn save_shortcut_settings(&mut self, shortcuts: &ShortcutsSettings) -> StoreResult<()> {
+        let text = serde_json::to_string(shortcuts)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SHORTCUT_SETTINGS_KEY, text],
+        )?;
+        Ok(())
+    }
+
+    /// Saves legacy settings and shortcut bindings in one SQLite transaction so
+    /// the settings save pipeline never persists only one of the two.
+    pub fn save_settings_with_shortcuts(
+        &mut self,
+        settings: &Settings,
+        shortcuts: &ShortcutsSettings,
+    ) -> StoreResult<()> {
+        let sanitized = settings.clone().sanitized();
+        let settings_text = serde_json::to_string(&sanitized)?;
+        let shortcuts_text = serde_json::to_string(shortcuts)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SETTINGS_KEY, settings_text],
+        )?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SHORTCUT_SETTINGS_KEY, shortcuts_text],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
