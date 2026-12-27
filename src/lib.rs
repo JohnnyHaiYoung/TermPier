@@ -12,6 +12,7 @@ pub mod database;
 pub mod demo;
 pub mod host_tools;
 pub mod layout;
+pub mod m0;
 pub mod menu;
 pub mod model;
 pub mod monitor;

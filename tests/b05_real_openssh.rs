@@ -5,6 +5,8 @@
 //! through the interactive test terminal. A remote python3 with pidfd support
 //! is required for the TERM step; otherwise the strict no-fallback path is
 //! expected to report Unsupported and send no signal.
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use termpier::model::AuthMethod;
 use termpier::monitor::{
@@ -14,17 +16,38 @@ use termpier::monitor::{
 use termpier::ssh::{SshCommand, SshEvent, SshWorker};
 use zeroize::Zeroizing;
 
+thread_local! {
+    // Several monitor event kinds share one FIFO. A wait predicate must not
+    // discard a valid event that a later wait still needs: keep unmatched
+    // events and put them back when the wanted event arrives.
+    static B05_PENDING: RefCell<VecDeque<SshEvent>> = RefCell::new(VecDeque::new());
+}
+
+fn take_event(worker: &SshWorker) -> Option<SshEvent> {
+    B05_PENDING
+        .with(|pending| pending.borrow_mut().pop_front())
+        .or_else(|| worker.try_recv())
+}
+
 fn wait_event(
     worker: &SshWorker,
     seconds: u64,
     mut predicate: impl FnMut(&SshEvent) -> bool,
 ) -> SshEvent {
     let started = Instant::now();
+    let mut deferred = VecDeque::new();
     loop {
-        while let Some(event) = worker.try_recv() {
+        while let Some(event) = take_event(worker) {
             if predicate(&event) {
+                B05_PENDING.with(|pending| {
+                    let mut pending = pending.borrow_mut();
+                    for old in deferred.drain(..).rev() {
+                        pending.push_front(old);
+                    }
+                });
                 return event;
             }
+            deferred.push_back(event);
         }
         if started.elapsed() > Duration::from_secs(seconds) {
             panic!("timed out waiting for real OpenSSH B05 event");
@@ -203,11 +226,13 @@ fn real_linux_exec_monitor_and_supervised_term_exit() {
         containers.availability
     );
 
-    let processes_event = wait_event(
-        &worker,
-        14,
-        |e| matches!(e, SshEvent::MonitorProcesses { state, data, .. } if state.ok && data.is_some()),
-    );
+    let processes_event = wait_event(&worker, 14, |e| {
+        matches!(
+            e,
+            SshEvent::MonitorProcesses { state, data, .. }
+                if state.ok && data.as_ref().is_some_and(|d| d.boot_id.is_some())
+        )
+    });
     let SshEvent::MonitorProcesses {
         data: Some(processes),
         ..
@@ -247,11 +272,20 @@ fn real_linux_exec_monitor_and_supervised_term_exit() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The interactive shell echoes the typed command (`echo TPSTEST:$!`)
+    // before printing the expansion. Skip that non-numeric echo and use the
+    // first occurrence whose following text is an actual decimal PID.
     let pid = terminal_text
         .split("TPSTEST:")
-        .nth(1)
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|digits| digits.parse::<u32>().ok())
+        .skip(1)
+        .find_map(|rest| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u32>().ok()
+            }
+        })
         .unwrap_or_else(|| panic!("could not parse TPSTEST pid from terminal: {terminal_text:?}"));
     let process_event = wait_event(
         &worker,
