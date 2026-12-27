@@ -259,7 +259,6 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
         action_ids::TERMINAL_COPY,
         action_ids::TERMINAL_PASTE,
         action_ids::TERMINAL_INTERRUPT,
-        action_ids::CONTEXT_MENU_OPEN,
     ] {
         let definition = registry.get(&id(action)).unwrap();
         assert!(
@@ -268,6 +267,13 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
         );
         assert!(!definition.supports(ActionTrigger::Menu));
     }
+    let context_menu = registry.get(&id(action_ids::CONTEXT_MENU_OPEN)).unwrap();
+    assert!(
+        context_menu.supports(ActionTrigger::Button),
+        "right-click / ⋯ context-menu openers now dispatch the registered action"
+    );
+    assert!(context_menu.supports(ActionTrigger::Shortcut));
+    assert!(!context_menu.supports(ActionTrigger::Menu));
     // Defaults are real current chords on both platforms.
     let win_default = |action: ActionId| -> Vec<ShortcutChord> {
         registry
@@ -1039,12 +1045,10 @@ fn terminal_tab_buttons_dispatch_the_registered_new_and_close_executors() {
 fn menu_shared_entries_follow_the_registry_ime_gate_and_disabled_click_is_inert() {
     let mut ui = Ui::new(true);
     let new_terminal = id(action_ids::TERMINAL_NEW);
-    ui.tick(vec![
-        Event::Ime(egui::ImeEvent::Enabled),
-        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
-    ]);
-    ui.settle();
+    let context_menu = id(action_ids::CONTEXT_MENU_OPEN);
 
+    // Open the real terminal tab menu first. Pointer openers are dispatched
+    // through the registered context_menu.open action with the Button trigger.
     let tab_button = find_tab_menu_button(&ui);
     ui.click(tab_button, Btn::Primary);
     assert!(
@@ -1052,6 +1056,23 @@ fn menu_shared_entries_follow_the_registry_ime_gate_and_disabled_click_is_inert(
         "terminal tab menu did not open; tail: {:?}",
         ui.labels.iter().rev().take(30).collect::<Vec<_>>()
     );
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, context_menu);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    let log_before_compose = ui.app.action_dispatch_log().len();
+
+    // Start composing while the menu is open: build_menu re-evaluates the
+    // shared entries through the registry and disables them with a reason.
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+    assert!(ui.visible("复制终端"));
     assert!(
         ui.has("输入法组词中"),
         "registry IME gate must disable the shared menu entry; tail: {:?}",
@@ -1067,8 +1088,9 @@ fn menu_shared_entries_follow_the_registry_ime_gate_and_disabled_click_is_inert(
         .1;
     ui.click(copy_pos, Btn::Primary);
     assert_eq!(ui.app.action_executor_runs(&new_terminal), 0);
-    assert!(
-        ui.app.action_dispatch_log().is_empty(),
+    assert_eq!(
+        ui.app.action_dispatch_log().len(),
+        log_before_compose,
         "a disabled menu entry must not dispatch: {:?}",
         ui.app.action_dispatch_log()
     );
@@ -1254,5 +1276,136 @@ fn shared_menu_action_triggers_are_declared_for_every_migrated_entry() {
     assert!(settings.supports(ActionTrigger::Shortcut));
     assert!(settings.supports(ActionTrigger::Button));
     assert!(!settings.supports(ActionTrigger::Menu));
+    let context_menu = registry.get(&id(action_ids::CONTEXT_MENU_OPEN)).unwrap();
+    assert!(context_menu.supports(ActionTrigger::Shortcut));
+    assert!(context_menu.supports(ActionTrigger::Button));
+    assert!(!context_menu.supports(ActionTrigger::Menu));
     let _ = ActionTriggers::ALL;
+}
+
+#[test]
+fn pointer_context_menu_openers_dispatch_the_registered_action_and_follow_the_ime_gate() {
+    let mut ui = Ui::new(true);
+    let context_menu = id(action_ids::CONTEXT_MENU_OPEN);
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 0);
+
+    // The terminal ⋯ button (terminal.rs) used to call open_menu directly; it
+    // now dispatches context_menu.open with the captured TerminalBody target.
+    let more = ui
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal ⋯ button; tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1;
+    ui.click(more, Btn::Primary);
+    assert!(
+        ui.visible("清屏"),
+        "terminal ⋯ menu did not open; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, context_menu);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    ui.key(Key::Escape, Mods::default());
+    assert!(!ui.visible("清屏"));
+
+    // Right-click on a demo file row (files.rs, a module that was not edited)
+    // goes through the same central open_menu dispatch.
+    let row = ui.find_exact("README.md");
+    ui.click(row, Btn::Secondary);
+    assert!(
+        ui.visible("只读预览（演示）"),
+        "file row context menu did not open; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 2);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, context_menu);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    ui.key(Key::Escape, Mods::default());
+    assert!(!ui.visible("只读预览（演示）"));
+
+    // Shift+F10 still dispatches the same action as a Shortcut trigger.
+    ui.key(
+        Key::F10,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(
+        ui.visible("复制终端") || ui.visible("关闭当前页"),
+        "Shift+F10 did not open the active object menu; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 3);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, context_menu);
+        assert_eq!(last.trigger, ActionTrigger::Shortcut);
+        assert_eq!(last.result, ActionResultKind::Executed);
+    }
+    ui.key(Key::Escape, Mods::default());
+
+    // While an IME is composing, every pointer opener shares the same registry
+    // gate: no menu is captured and the dispatch is recorded as SuppressedByIme.
+    ui.tick(vec![
+        Event::Ime(egui::ImeEvent::Enabled),
+        Event::Ime(egui::ImeEvent::Preedit("ni".into())),
+    ]);
+    ui.settle();
+    let log_before = ui.app.action_dispatch_log().len();
+    let more = ui
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
+        .expect("terminal ⋯ button vanished")
+        .1;
+    ui.click(more, Btn::Primary);
+    assert!(
+        !ui.visible("清屏"),
+        "IME composition must suppress the ⋯ pointer menu opener"
+    );
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 3);
+    assert_eq!(ui.app.action_dispatch_log().len(), log_before + 1);
+    {
+        let last = ui.app.action_dispatch_log().last().unwrap();
+        assert_eq!(last.action, context_menu);
+        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.result, ActionResultKind::SuppressedByIme);
+    }
+    let tab_button = find_tab_menu_button(&ui);
+    ui.click(tab_button, Btn::Primary);
+    assert!(
+        !ui.visible("复制终端"),
+        "IME composition must suppress the 页签 pointer menu opener"
+    );
+    assert_eq!(ui.app.action_dispatch_log().len(), log_before + 2);
+    assert_eq!(
+        ui.app.action_dispatch_log().last().unwrap().result,
+        ActionResultKind::SuppressedByIme
+    );
+
+    // Ending composition makes the same pointer entry work again.
+    ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
+    ui.settle();
+    ui.click(find_tab_menu_button(&ui), Btn::Primary);
+    assert!(ui.visible("复制终端"));
+    assert_eq!(ui.app.action_executor_runs(&context_menu), 4);
+    let last = ui.app.action_dispatch_log().last().unwrap();
+    assert_eq!(last.action, context_menu);
+    assert_eq!(last.trigger, ActionTrigger::Button);
+    assert_eq!(last.result, ActionResultKind::Executed);
 }

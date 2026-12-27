@@ -217,6 +217,9 @@ pub(super) enum SystemTab {
 
 pub struct TermPierApp {
     brand_mark: egui::TextureHandle,
+    /// Retained egui context so entries that do not receive a `Ui` (the
+    /// central context-menu opener) dispatch through the same registry gate.
+    egui_ctx: Context,
     pub(super) config: ConfigState,
     real_ssh: RealSshUi,
     /// True when a conflict was detected but reading the fresh committed snapshot failed.
@@ -425,6 +428,12 @@ pub(super) enum ActionEntryTarget {
         host_id: String,
         terminal_id: String,
     },
+    /// Pointer entry (right-click or a ⋯ button) that opens the context menu
+    /// for the explicitly captured object and position.
+    ContextMenu {
+        target: MenuTarget,
+        pos: [f32; 2],
+    },
 }
 
 /// Build an [`ActionId`] from one of the static application action ids.
@@ -507,7 +516,7 @@ fn app_action_specs() -> [AppActionSpec; 7] {
             id: action_ids::CONTEXT_MENU_OPEN,
             label: "打开当前对象菜单",
             description: "打开当前焦点对象（终端、分组或空白区）的上下文菜单",
-            triggers: shortcut,
+            triggers: shortcut_and_button,
             windows_linux: &["Shift+F10"],
             macos: &["Shift+F10"],
         },
@@ -680,6 +689,7 @@ impl TermPierApp {
                 ),
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
+            egui_ctx: cc.egui_ctx.clone(),
             config,
             real_ssh: RealSshUi::default(),
             config_requires_refresh: false,
@@ -831,7 +841,25 @@ impl TermPierApp {
         }
     }
 
+    /// Entry point for every pointer control that opens a context menu
+    /// (right-click, the tree/terminal/file `⋯` buttons, and the keyboard
+    /// shortcut kernel after its own registry dispatch). Dispatches the
+    /// registered `context_menu.open` action with the captured target so the
+    /// same availability/IME gate applies to all of them. The action executor
+    /// calls `open_menu_captured` only after the registry allows it.
     pub(super) fn open_menu(&mut self, target: MenuTarget, pos: [f32; 2]) {
+        if self.dialog.is_some() || self.settings_open {
+            return;
+        }
+        let action = static_action_id(action_ids::CONTEXT_MENU_OPEN);
+        let entry = ActionEntryTarget::ContextMenu { target, pos };
+        let ctx = self.egui_ctx.clone();
+        self.dispatch_button_action(&action, Some(entry), &ctx);
+    }
+
+    /// Raw menu capture, only reachable after the `context_menu.open` registry
+    /// gate approved a shortcut or pointer entry.
+    fn open_menu_captured(&mut self, target: MenuTarget, pos: [f32; 2]) {
         if self.dialog.is_some() || self.settings_open {
             return;
         }
@@ -1420,7 +1448,7 @@ impl TermPierApp {
             action_ids::TERMINAL_COPY => self.perform_copy_terminal_text(ctx),
             action_ids::TERMINAL_PASTE => self.perform_paste_terminal_text(),
             action_ids::TERMINAL_INTERRUPT => self.perform_interrupt(),
-            action_ids::CONTEXT_MENU_OPEN => self.perform_open_context_menu(ctx),
+            action_ids::CONTEXT_MENU_OPEN => self.perform_open_context_menu(entry, ctx),
             _ => {}
         }
     }
@@ -1579,7 +1607,13 @@ impl TermPierApp {
         );
     }
 
-    fn perform_open_context_menu(&mut self, ctx: &Context) {
+    fn perform_open_context_menu(&mut self, entry: Option<&ActionEntryTarget>, ctx: &Context) {
+        // Pointer entries (right-click / ⋯ buttons) already captured their
+        // exact object and anchor; make the menu appear for that capture.
+        if let Some(ActionEntryTarget::ContextMenu { target, pos }) = entry {
+            self.open_menu_captured(target.clone(), *pos);
+            return;
+        }
         if self.open_menu.is_none() {
             let pos = [ctx.screen_rect().center().x - 60.0, 140.0];
             let target = if self.mode == Mode::Ssh {
@@ -1618,7 +1652,7 @@ impl TermPierApp {
                 None
             };
             if let Some(target) = target {
-                self.open_menu(target, pos);
+                self.open_menu_captured(target, pos);
             }
         }
     }
