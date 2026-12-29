@@ -2684,8 +2684,28 @@ impl TermPierApp {
             ))
             .rect_filled(ctx.screen_rect(), 0.0, p.scrim);
         }
+        let old_credential_target_stale =
+            self.real_ssh
+                .old_credential_delete
+                .as_ref()
+                .is_some_and(|dialog| {
+                    self.active_host.as_deref() != Some(dialog.workspace_id.as_str())
+                });
+        if old_credential_target_stale {
+            if let Some(dialog) = self.real_ssh.old_credential_delete.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
+            self.set_notice(
+                NoticeKind::Warn,
+                "当前主机已切换：旧凭据删除确认已失效，未删除任何凭据。".to_string(),
+            );
+            self.pending_focus_terminal = true;
+        }
         if let Some(mut dialog) = self.real_ssh.old_credential_delete.take() {
             let mut cancel = false;
+            let mut close = false;
             let mut confirm = false;
             egui::Window::new("旧凭据仍保存在系统凭据库")
                 .id(Id::new("tp_ssh_old_credential_delete_modal"))
@@ -2709,10 +2729,11 @@ impl TermPierApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("保留旧凭据").clicked() { cancel = true; }
+                        if ui.button("关闭").clicked() { close = true; }
                         if ui.button("确认删除旧凭据").clicked() { confirm = true; }
                     });
                 });
-            if cancel {
+            if cancel || close {
                 if let Some(token) = &dialog.confirmation {
                     self.confirm_gate.cancel(token);
                 }
@@ -2722,7 +2743,8 @@ impl TermPierApp {
                     "已保留旧凭据；未删除任何系统凭据库条目。".to_string(),
                 );
             } else if confirm {
-                let current_ok = self.config.revision() as u64 == dialog.config_revision
+                let current_ok = self.active_host.as_deref() == Some(dialog.workspace_id.as_str())
+                    && self.config.revision() as u64 == dialog.config_revision
                     && self
                         .config
                         .host(&dialog.config_host_id)

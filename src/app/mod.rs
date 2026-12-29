@@ -1068,6 +1068,11 @@ impl TermPierApp {
         self.terminal_input_focused
     }
 
+    /// Currently active real-host workspace id (test/read-only accessor).
+    pub fn active_real_host_id(&self) -> Option<&str> {
+        self.active_host.as_deref()
+    }
+
     /// Re-read the committed configuration snapshot. Exposed so UI tests can
     /// verify that a refreshed target/version invalidates a pending confirmation.
     pub fn sync_config_from_store(&mut self) -> Result<(), AppError> {
@@ -2811,6 +2816,13 @@ impl eframe::App for TermPierApp {
             .exact_height(48.0)
             .frame(top_frame)
             .show(ctx, |ui| {
+                // Real-SSH modals (including the old-credential confirmation)
+                // must block the host switcher/top-bar controls as well as the
+                // disabled central area, so a pending confirmation cannot be
+                // redirected to a different host behind the modal.
+                if self.real_ssh.has_modal() || self.database_ui.has_modal() {
+                    ui.disable();
+                }
                 self.top_bar(ui, &palette);
             });
 
@@ -2819,6 +2831,9 @@ impl eframe::App for TermPierApp {
             .exact_height(28.0)
             .frame(status_frame)
             .show(ctx, |ui| {
+                if self.real_ssh.has_modal() || self.database_ui.has_modal() {
+                    ui.disable();
+                }
                 self.status_bar(ui, &palette);
             });
 

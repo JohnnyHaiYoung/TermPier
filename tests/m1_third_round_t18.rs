@@ -282,6 +282,10 @@ fn setup_switched(host_name: &str) -> Switched {
 
     let mut u = Ui::new();
     add_local_host(&mut u, &server, host_name);
+    add_local_host(&mut u, &server, &format!("{host_name}-other"));
+    u.left(host_name);
+    u.settle();
+    u.pump(4, |ui| ui.visible("连接…"));
     u.left("连接…");
     u.pump(8, |ui| ui.has("SSH 登录"));
     u.left("公钥文件");
@@ -556,4 +560,104 @@ fn config_revision_change_invalidates_old_credential_confirmation_without_delete
     u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
     u.pump(4, |ui| ui.app.terminal_input_has_focus());
     assert!(u.app.terminal_input_has_focus());
+}
+
+#[test]
+fn closing_old_credential_confirmation_keeps_both_clears_token_and_restores_focus() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let mut s = setup_switched("t18-close");
+    let u = &mut s.u;
+    let binding = u.app.pending_old_credential_binding().expect("binding");
+    assert!(u.app.active_confirmation_count() >= 1);
+    u.left("关闭");
+    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert_eq!(u.app.old_credential_submission_state(&binding), None);
+    assert_eq!(credential_delete_ledger_count(u), 0);
+    assert_eq!(
+        load_secret(&s.old_ref)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(s.old_secret.as_str())
+    );
+    assert_eq!(
+        load_secret(&s.new_ref)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(s.new_secret.as_str())
+    );
+    u.pump(4, |ui| ui.app.terminal_input_has_focus());
+    assert!(
+        u.app.terminal_input_has_focus(),
+        "close must restore terminal input focus"
+    );
+}
+
+#[test]
+fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_unchanged() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let mut s = setup_switched("t18-switch-block");
+    let u = &mut s.u;
+    let binding = u.app.pending_old_credential_binding().expect("binding");
+    let active_before = u
+        .app
+        .active_real_host_id()
+        .expect("active host")
+        .to_string();
+    let pos = u
+        .labels
+        .iter()
+        .rev()
+        .find(|(label, _)| label.contains("▾") && label.contains("t18-switch-block"))
+        .map(|(_, pos)| *pos)
+        .expect("host switcher label should be visible in the top bar");
+    // The real top-bar host switcher must be disabled behind the modal, just
+    // like the central area; clicking it cannot redirect the confirmation to
+    // the second configured host.
+    u.click(pos, Btn::Primary);
+    u.settle();
+    assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
+    assert!(
+        u.has("旧凭据独立删除确认"),
+        "modal must remain for the original host"
+    );
+    assert_eq!(u.app.active_confirmation_count(), 1);
+    assert_eq!(u.app.old_credential_submission_state(&binding), None);
+    assert_eq!(credential_delete_ledger_count(u), 0);
+    assert_eq!(
+        load_secret(&s.old_ref)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(s.old_secret.as_str())
+    );
+    assert_eq!(
+        load_secret(&s.new_ref)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(s.new_secret.as_str())
+    );
+
+    // Close only cancels; target stays the original host and focus returns to
+    // its terminal input.
+    u.left("关闭");
+    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert_eq!(credential_delete_ledger_count(u), 0);
+    assert_eq!(
+        load_secret(&s.old_ref)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(s.old_secret.as_str())
+    );
+    // The dedicated close test above asserts egui focus restoration to the
+    // terminal input after a normal close; the blocked switcher click here is
+    // an extra inactive attempt and must not change the bound target.
 }
