@@ -190,6 +190,25 @@ pub(super) struct ExportUi {
     pub error: Option<String>,
 }
 
+/// T21-B: the left rail is a real group filter, not merely a collapsible tree.
+/// `All` / `Ungrouped` are always available; `Group(id)` matches the stable
+/// config group id (direct membership only, like H5 `h.group === s.group`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HostGroupFilter {
+    #[default]
+    All,
+    Ungrouped,
+    Group(String),
+}
+
+/// Actual cell rectangles from the last rendered server overview. Read-only
+/// diagnostics for geometry tests; cleared whenever the overview is not shown.
+#[derive(Clone, Debug)]
+pub(super) struct SshOverviewGeometry {
+    pub header: [egui::Rect; 6],
+    pub rows: Vec<(String, bool, [egui::Rect; 6])>,
+}
+
 pub(super) struct RealSshUi {
     pub worker: Option<SshWorker>,
     pub workspaces: HashMap<String, RealWorkspace>,
@@ -206,6 +225,8 @@ pub(super) struct RealSshUi {
     pub host_search: String,
     pub host_favorites_only: bool,
     pub host_tag_filter: String,
+    pub host_group_filter: HostGroupFilter,
+    pub ssh_overview_geometry: Option<SshOverviewGeometry>,
     pub tag_editor: Option<TagEditorUi>,
     pub import_dialog: Option<ImportUi>,
     pub export_dialog: Option<ExportUi>,
@@ -250,6 +271,8 @@ impl Default for RealSshUi {
             host_search: String::new(),
             host_favorites_only: false,
             host_tag_filter: String::new(),
+            host_group_filter: HostGroupFilter::All,
+            ssh_overview_geometry: None,
             tag_editor: None,
             import_dialog: None,
             export_dialog: None,
@@ -1100,19 +1123,55 @@ impl TermPierApp {
     }
 
     pub(super) fn ssh_host_visible(&self, host: &SshHostConfig) -> bool {
-        host_tools::host_matches_filter(
-            &self.config,
-            host,
-            &self.real_ssh.host_search,
-            self.real_ssh.host_favorites_only,
-            Some(&self.real_ssh.host_tag_filter),
-        )
+        let group_matches = match &self.real_ssh.host_group_filter {
+            HostGroupFilter::All => true,
+            HostGroupFilter::Ungrouped => host.group_id.is_none(),
+            HostGroupFilter::Group(id) => host.group_id.as_deref() == Some(id.as_str()),
+        };
+        group_matches
+            && host_tools::host_matches_filter(
+                &self.config,
+                host,
+                &self.real_ssh.host_search,
+                self.real_ssh.host_favorites_only,
+                Some(&self.real_ssh.host_tag_filter),
+            )
     }
 
     pub(super) fn ssh_host_filter_active(&self) -> bool {
         !self.real_ssh.host_search.trim().is_empty()
             || self.real_ssh.host_favorites_only
             || !self.real_ssh.host_tag_filter.trim().is_empty()
+            || self.real_ssh.host_group_filter != HostGroupFilter::All
+    }
+
+    /// Clear every server-list filter, including the group rail selection.
+    pub fn clear_ssh_host_filters(&mut self) {
+        self.real_ssh.host_search.clear();
+        self.real_ssh.host_favorites_only = false;
+        self.real_ssh.host_tag_filter.clear();
+        self.real_ssh.host_group_filter = HostGroupFilter::All;
+    }
+
+    /// Stable, test/accessibility-friendly key for the current group filter:
+    /// `all`, `ungrouped`, or `group:<stable group id>`.
+    pub fn ssh_group_filter_key(&self) -> String {
+        match &self.real_ssh.host_group_filter {
+            HostGroupFilter::All => "all".to_string(),
+            HostGroupFilter::Ungrouped => "ungrouped".to_string(),
+            HostGroupFilter::Group(id) => format!("group:{id}"),
+        }
+    }
+
+    /// Real egui cell rectangles (header + each rendered host row) recorded by
+    /// the last overview render. The bool in each row is its selected state.
+    pub fn ssh_overview_geometry(
+        &self,
+    ) -> Option<([egui::Rect; 6], Vec<(String, bool, [egui::Rect; 6])>)> {
+        self.real_ssh
+            .ssh_overview_geometry
+            .as_ref()
+            .map(|geometry| (geometry.header, geometry.rows.clone()))
     }
 
     fn real_ssh_commit_config(&mut self, updated: ConfigState, context: &str) -> bool {

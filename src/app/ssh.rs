@@ -1,5 +1,6 @@
 //! SSH module UI: three-column demo workspace, dividers, drawers, configuration page.
 
+use super::real_ssh::HostGroupFilter;
 use super::widgets::*;
 use super::TermPierApp;
 use crate::config::display_host_address;
@@ -9,8 +10,8 @@ use crate::menu::MenuTarget;
 use crate::model::*;
 use crate::theme::*;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, Ui, UiBuilder, Vec2,
+    pos2, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 
 impl TermPierApp {
@@ -424,53 +425,40 @@ impl TermPierApp {
 
     fn ssh_config_page(&mut self, ui: &mut Ui, p: &Palette) {
         let area = ui.max_rect();
-        let show_groups =
-            !self.config.ssh_hosts.is_empty() || !self.config.groups_of(GroupKind::Ssh).is_empty();
-        if show_groups {
-            let sidebar_w = (area.width() * 0.16).clamp(208.0, 236.0);
-            let left_rect =
-                Rect::from_min_max(area.min, Pos2::new(area.left() + sidebar_w, area.bottom()));
-            let right_rect = Rect::from_min_max(Pos2::new(left_rect.right(), area.top()), area.max);
-            ui.painter().rect_filled(left_rect, 0.0, p.panel);
-            ui.painter().vline(
-                left_rect.right() - 0.5,
-                left_rect.y_range(),
-                Stroke::new(1.0, p.border),
-            );
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(left_rect)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(left_rect);
-                    self.ssh_config_group_nav(ui, p);
-                },
-            );
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(right_rect)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(right_rect);
-                    self.ssh_config_overview(ui, p);
-                },
-            );
-        } else {
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(area)
-                    .layout(Layout::top_down(Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(area);
-                    self.ssh_config_overview(ui, p);
-                },
-            );
-        }
+        let sidebar_w = (area.width() * 0.16).clamp(208.0, 236.0);
+        let left_rect =
+            Rect::from_min_max(area.min, Pos2::new(area.left() + sidebar_w, area.bottom()));
+        let right_rect = Rect::from_min_max(Pos2::new(left_rect.right(), area.top()), area.max);
+        ui.painter().rect_filled(left_rect, 0.0, p.panel);
+        ui.painter().vline(
+            left_rect.right() - 0.5,
+            left_rect.y_range(),
+            Stroke::new(1.0, p.border),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(left_rect);
+                self.ssh_config_group_nav(ui, p);
+            },
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(right_rect);
+                self.ssh_config_overview(ui, p);
+            },
+        );
     }
 
-    /// H5-style grouping rail: groups only (the server rows live in the
-    /// compact overview table). Right-click and the per-row manage button keep
-    /// the existing real group menus reachable.
+    /// H5-style grouping rail: fixed 全部服务器 / 未分组 choices plus every
+    /// real group. Clicking a choice filters by stable group id; the arrow is a
+    /// separate hit target that only toggles collapsed_groups. Right-click / ⋯
+    /// retain the existing Group menu (rename, create child, delete…).
     fn ssh_config_group_nav(&mut self, ui: &mut Ui, p: &Palette) {
         let rect = ui.max_rect();
         ui.add_space(14.0);
@@ -478,7 +466,25 @@ impl TermPierApp {
             ui.add_space(14.0);
             ui.label(RichText::new("分组").font(font_bold(13.5)).color(p.text));
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        let stale_group = match &self.real_ssh.host_group_filter {
+            HostGroupFilter::Group(id) => !self
+                .config
+                .groups_of(GroupKind::Ssh)
+                .iter()
+                .any(|group| &group.id == id),
+            _ => false,
+        };
+        if stale_group {
+            self.real_ssh.host_group_filter = HostGroupFilter::All;
+        }
+        let total = self.config.ssh_hosts.len();
+        let ungrouped = self
+            .config
+            .ssh_hosts
+            .iter()
+            .filter(|host| host.group_id.is_none())
+            .count();
         let remaining_h = (rect.bottom() - ui.cursor().top()).max(80.0);
         ScrollArea::vertical()
             .id_salt("tp_ssh_overview_group_scroll")
@@ -486,7 +492,26 @@ impl TermPierApp {
             .max_height(remaining_h)
             .show(ui, |ui| {
                 ui.add_space(2.0);
-                self.ssh_config_group_level(ui, p, None, 0);
+                self.ssh_group_filter_choice(
+                    ui,
+                    p,
+                    "全部服务器",
+                    total,
+                    HostGroupFilter::All,
+                    "all",
+                );
+                self.ssh_group_filter_choice(
+                    ui,
+                    p,
+                    "未分组",
+                    ungrouped,
+                    HostGroupFilter::Ungrouped,
+                    "ungrouped",
+                );
+                if !self.config.groups_of(GroupKind::Ssh).is_empty() {
+                    ui.add_space(4.0);
+                    self.ssh_config_group_level(ui, p, None, 0);
+                }
                 ui.add_space(8.0);
                 let blank =
                     ui.allocate_response(Vec2::new(ui.available_width(), 80.0), Sense::click());
@@ -507,6 +532,72 @@ impl TermPierApp {
             });
     }
 
+    fn ssh_group_filter_choice(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        label: &str,
+        count: usize,
+        filter: HostGroupFilter,
+        key: &str,
+    ) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+        let selected = self.real_ssh.host_group_filter == filter;
+        let resp = ui.interact(
+            rect,
+            Id::new(("tp_ssh_group_filter_choice", "sidebar", key)),
+            Sense::click(),
+        );
+        if selected {
+            ui.painter().rect_filled(
+                rect.shrink2(Vec2::new(4.0, 1.0)),
+                CornerRadius::same(6),
+                p.accent_soft,
+            );
+            let bar = Rect::from_min_size(
+                pos2(rect.left() + 4.0, rect.top() + 6.0),
+                Vec2::new(2.4, rect.height() - 12.0),
+            );
+            ui.painter().rect_filled(bar, 0.0, p.accent);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                rect.shrink2(Vec2::new(4.0, 1.0)),
+                CornerRadius::same(6),
+                p.button_hover,
+            );
+        }
+        ui.painter().text(
+            pos2(rect.left() + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            if selected {
+                font_bold(12.2)
+            } else {
+                font_ui(12.2)
+            },
+            if selected { p.accent_text } else { p.text },
+        );
+        ui.painter().text(
+            pos2(rect.right() - 14.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            font_ui(10.5),
+            if selected {
+                p.accent_text
+            } else {
+                p.text_muted
+            },
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+        });
+        if resp.clicked() {
+            self.real_ssh.host_group_filter = filter;
+            self.close_menu();
+        }
+    }
+
     fn ssh_config_group_level(
         &mut self,
         ui: &mut Ui,
@@ -520,32 +611,13 @@ impl TermPierApp {
             .into_iter()
             .cloned()
             .collect();
-        let filtering = self.ssh_host_filter_active();
         for group in groups {
-            let count = self.ssh_config_group_subtree_count(&group.id);
-            if filtering && count == 0 {
-                continue;
-            }
+            let count = self.config.hosts_in_group(Some(group.id.as_str())).len();
             self.ssh_config_group_row(ui, p, &group, depth, count);
             if !self.collapsed_groups.contains(&group.id) {
-                self.ssh_config_group_level(ui, p, Some(&group.id), depth + 1);
+                self.ssh_config_group_level(ui, p, Some(group.id.as_str()), depth + 1);
             }
         }
-    }
-
-    fn ssh_config_group_subtree_count(&self, group_id: &str) -> usize {
-        let direct = self
-            .config
-            .hosts_in_group(Some(group_id))
-            .into_iter()
-            .filter(|host| self.ssh_host_visible(host))
-            .count();
-        let children = self.config.child_groups(GroupKind::Ssh, Some(group_id));
-        direct
-            + children
-                .iter()
-                .map(|group| self.ssh_config_group_subtree_count(&group.id))
-                .sum::<usize>()
     }
 
     fn ssh_config_group_row(
@@ -557,28 +629,66 @@ impl TermPierApp {
         count: usize,
     ) {
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(
-                rect.shrink2(Vec2::new(3.0, 1.0)),
-                CornerRadius::same(5),
-                p.button_hover,
-            );
-        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+        let selected = self.real_ssh.host_group_filter == HostGroupFilter::Group(group.id.clone());
+        let collapsed = self.collapsed_groups.contains(&group.id);
+        let indent = 10.0 + depth as f32 * 14.0;
+        let arrow_rect = Rect::from_min_size(
+            pos2(rect.left() + indent, rect.top() + 4.0),
+            Vec2::new(22.0, 24.0),
+        );
+        let arrow_resp = ui.interact(
+            arrow_rect,
+            Id::new(("tp_ssh_group_toggle", "sidebar", group.id.as_str())),
+            Sense::click(),
+        );
+        let filter_rect = Rect::from_min_max(
+            pos2(rect.left() + indent + 22.0, rect.top()),
+            pos2(rect.right() - 56.0, rect.bottom()),
+        );
+        let filter_resp = ui.interact(
+            filter_rect,
+            Id::new(("tp_ssh_group_filter_entry", "sidebar", group.id.as_str())),
+            Sense::click(),
+        );
         let more_rect = Rect::from_center_size(
-            egui::pos2(rect.right() - 18.0, rect.center().y),
-            Vec2::new(26.0, 22.0),
+            pos2(rect.right() - 18.0, rect.center().y),
+            Vec2::new(26.0, 24.0),
         );
         let more_resp = ui.interact(
             more_rect,
             Id::new(("tp_ssh_group_more", "sidebar", group.id.as_str())),
             Sense::click(),
         );
-        let indent = 10.0 + depth as f32 * 14.0;
-        let collapsed = self.collapsed_groups.contains(&group.id);
+        if selected {
+            ui.painter().rect_filled(
+                rect.shrink2(Vec2::new(4.0, 1.0)),
+                CornerRadius::same(6),
+                p.accent_soft,
+            );
+            let bar = Rect::from_min_size(
+                pos2(rect.left() + 4.0, rect.top() + 6.0),
+                Vec2::new(2.4, rect.height() - 12.0),
+            );
+            ui.painter().rect_filled(bar, 0.0, p.accent);
+        } else if arrow_resp.hovered() || filter_resp.hovered() || more_resp.hovered() {
+            ui.painter().rect_filled(
+                rect.shrink2(Vec2::new(4.0, 1.0)),
+                CornerRadius::same(6),
+                p.button_hover,
+            );
+        }
+        if arrow_resp.hovered() {
+            ui.painter()
+                .rect_filled(arrow_rect, CornerRadius::same(4), p.button_hover);
+        }
+        if more_resp.hovered() {
+            ui.painter()
+                .rect_filled(more_rect, CornerRadius::same(4), p.button_hover);
+        }
         ui.painter().text(
-            egui::pos2(rect.left() + indent, rect.center().y),
-            Align2::LEFT_CENTER,
+            arrow_rect.center(),
+            Align2::CENTER_CENTER,
             if collapsed { "▸" } else { "▾" },
             font_ui(10.5),
             p.text_faint,
@@ -587,29 +697,27 @@ impl TermPierApp {
             ui,
             &group.name,
             font_bold(12.3),
-            (rect.width() - indent - 24.0 - 56.0).max(30.0),
+            (filter_rect.width() - 10.0).max(30.0),
         );
         ui.painter().text(
-            egui::pos2(rect.left() + indent + 16.0, rect.center().y),
+            pos2(filter_rect.left() + 2.0, rect.center().y),
             Align2::LEFT_CENTER,
             &shown,
             font_bold(12.3),
-            p.text,
+            if selected { p.accent_text } else { p.text },
         );
-        if count > 0 {
-            ui.painter().text(
-                egui::pos2(rect.right() - 36.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                count.to_string(),
-                font_ui(10.5),
-                p.text_faint,
-            );
-        }
-        if more_resp.hovered() || resp.hovered() {
-            if more_resp.hovered() {
-                ui.painter()
-                    .rect_filled(more_rect, CornerRadius::same(4), p.button_hover);
-            }
+        ui.painter().text(
+            pos2(rect.right() - 60.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            font_ui(10.5),
+            if selected {
+                p.accent_text
+            } else {
+                p.text_faint
+            },
+        );
+        if more_resp.hovered() || selected {
             ui.painter().text(
                 more_rect.center(),
                 Align2::CENTER_CENTER,
@@ -617,6 +725,39 @@ impl TermPierApp {
                 font_bold(14.0),
                 p.text_muted,
             );
+        }
+        arrow_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                if collapsed {
+                    format!("展开分组 {}", group.name)
+                } else {
+                    format!("折叠分组 {}", group.name)
+                },
+            )
+        });
+        filter_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                &group.name,
+            )
+        });
+        if arrow_resp.clicked() {
+            if collapsed {
+                self.collapsed_groups.remove(&group.id);
+            } else {
+                self.collapsed_groups.insert(group.id.clone());
+            }
+            self.close_menu();
+            return;
+        }
+        if filter_resp.clicked() {
+            self.real_ssh.host_group_filter = HostGroupFilter::Group(group.id.clone());
+            self.close_menu();
+            return;
         }
         if more_resp.clicked() {
             self.open_menu(
@@ -628,11 +769,11 @@ impl TermPierApp {
             );
             return;
         }
-        if resp.secondary_clicked() {
-            let pos = resp
+        if filter_resp.secondary_clicked() {
+            let pos = filter_resp
                 .interact_pointer_pos()
                 .map(|pos| [pos.x, pos.y])
-                .unwrap_or([rect.left(), rect.center().y]);
+                .unwrap_or([filter_rect.left(), rect.center().y]);
             self.open_menu(
                 MenuTarget::Group {
                     kind: GroupKind::Ssh,
@@ -640,28 +781,16 @@ impl TermPierApp {
                 },
                 pos,
             );
-            return;
         }
-        if resp.clicked() {
-            if collapsed {
-                self.collapsed_groups.remove(&group.id);
-            } else {
-                self.collapsed_groups.insert(group.id.clone());
-            }
-            self.close_menu();
-        }
-    }
-
-    /// Column widths shared by the toolbar heading and every server row.
-    fn ssh_overview_columns() -> (f32, f32, f32, f32, f32) {
-        (220.0, 190.0, 86.0, 132.0, 112.0)
     }
 
     /// H5-style server overview: toolbar + filters + compact rows. Every row
     /// keeps the real connect / edit / more operations; selecting a row reveals
     /// the remaining real actions (move, favorite, tags, forget credential).
     fn ssh_config_overview(&mut self, ui: &mut Ui, p: &Palette) {
+        self.real_ssh.ssh_overview_geometry = None;
         let area = ui.max_rect();
+        let columns = SshOverviewColumns::for_area(area);
         let total = self.config.ssh_hosts.len();
         let connected = self
             .config
@@ -737,6 +866,9 @@ impl TermPierApp {
                     .hint_text("标签筛选")
                     .desired_width(130.0),
             );
+            if self.ssh_host_filter_active() && secondary_button(ui, p, "清除筛选").clicked() {
+                self.clear_ssh_host_filters();
+            }
         });
         ui.add_space(8.0);
         let line_rect = Rect::from_min_max(
@@ -765,49 +897,67 @@ impl TermPierApp {
                         .font(font_bold(15.0))
                         .color(p.text),
                 );
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new("清空搜索或标签筛选后再查看。")
-                        .font(font_ui(11.8))
-                        .color(p.text_muted),
+                    RichText::new(
+                        "调整左侧分组或搜索/收藏/标签筛选，或使用上方「清除筛选」查看全部主机。",
+                    )
+                    .font(font_ui(11.8))
+                    .color(p.text_muted),
                 );
             });
             return;
         }
-        let (name_w, address_w, user_w, tag_w, status_w) = Self::ssh_overview_columns();
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            for (label, width) in [
-                ("名称", name_w),
-                ("地址", address_w),
-                ("用户", user_w),
-                ("标签", tag_w),
-                ("状态", status_w),
-                ("操作", 310.0),
-            ] {
-                let _ = ui.allocate_ui_with_layout(
-                    Vec2::new(width, 20.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(RichText::new(label).font(font_ui(10.8)).color(p.text_faint));
-                    },
-                );
-            }
-        });
+        // One shared column model supplies both header cells and data cells.
+        // Both use absolute cell rects (same lefts/widths/gaps); the selected
+        // row's second action line is outside these first-line cell rects.
+        let (header_slot, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        let header_cells = columns.cells(header_slot.top(), 24.0);
+        for (index, label) in ["名称", "地址", "用户", "标签", "状态", "操作"]
+            .iter()
+            .enumerate()
+        {
+            let _ = ssh_overview_cell_ui(
+                ui,
+                header_cells[index],
+                ("tp_ssh_overview_header_cell", index),
+                |ui| {
+                    ui.label(
+                        RichText::new(*label)
+                            .font(font_ui(10.8))
+                            .color(p.text_faint),
+                    );
+                },
+            );
+        }
         ui.add_space(2.0);
+        let mut rows_geometry: Vec<(String, bool, [Rect; 6])> = Vec::new();
         ScrollArea::vertical()
             .id_salt("tp_ssh_overview_host_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for host in &hosts {
-                    self.ssh_overview_host_row(ui, p, host);
+                    let selected = self.selected_ssh_host.as_deref() == Some(host.id.as_str());
+                    let cells = self.ssh_overview_host_row(ui, p, host, &columns);
+                    rows_geometry.push((host.name.clone(), selected, cells));
                     ui.add_space(6.0);
                 }
                 ui.add_space(16.0);
             });
+        self.real_ssh.ssh_overview_geometry = Some(super::real_ssh::SshOverviewGeometry {
+            header: header_cells,
+            rows: rows_geometry,
+        });
     }
 
-    fn ssh_overview_host_row(&mut self, ui: &mut Ui, p: &Palette, host: &SshHostConfig) {
-        let (name_w, address_w, user_w, tag_w, status_w) = Self::ssh_overview_columns();
+    fn ssh_overview_host_row(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        host: &SshHostConfig,
+        columns: &SshOverviewColumns,
+    ) -> [Rect; 6] {
         let selected = self.selected_ssh_host.as_deref() == Some(host.id.as_str());
         let is_demo_host = self.demo && demo::host_info(&host.id).is_some();
         let workspace_status = self
@@ -840,213 +990,248 @@ impl TermPierApp {
             p.text_muted
         };
         let tag_names = self.config.host_tag_names(host);
-        let row_width = ui.available_width();
-        egui::Frame::new()
-            .fill(if selected { p.accent_soft } else { p.panel })
-            .stroke(Stroke::new(
+        let has_credential_note = selected && host.credential_ref.is_some();
+        let row_height =
+            42.0 + if selected { 42.0 } else { 0.0 } + if has_credential_note { 18.0 } else { 0.0 };
+        let available_w = ui.available_width();
+        let (slot, _) = ui.allocate_exact_size(
+            Vec2::new(available_w.max(columns.total_width() + 16.0), row_height),
+            Sense::hover(),
+        );
+        let outer = Rect::from_min_max(
+            pos2(columns.left - 8.0, slot.top()),
+            pos2(
+                (columns.left + columns.total_width() + 8.0).min(slot.right()),
+                slot.top() + row_height,
+            ),
+        );
+        ui.painter().rect_filled(
+            outer,
+            CornerRadius::same(8),
+            if selected { p.accent_soft } else { p.panel },
+        );
+        ui.painter().rect_stroke(
+            outer,
+            CornerRadius::same(8),
+            Stroke::new(
                 1.0,
                 if selected {
                     p.accent_soft_strong
                 } else {
                     p.border
                 },
-            ))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.set_min_width((row_width - 24.0).max(360.0));
-                ui.horizontal(|ui| {
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(name_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            let name_resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(&host.name)
-                                        .font(font_bold(12.8))
-                                        .color(if selected { p.accent_text } else { p.text }),
-                                )
-                                .frame(false),
-                            );
-                            if name_resp.secondary_clicked() {
-                                let pos = name_resp
-                                    .interact_pointer_pos()
-                                    .map(|pos| [pos.x, pos.y])
-                                    .unwrap_or([name_resp.rect.left(), name_resp.rect.center().y]);
-                                self.open_menu(
-                                    MenuTarget::SshHostRow {
-                                        id: host.id.clone(),
-                                    },
-                                    pos,
-                                );
-                            } else if name_resp.clicked() {
-                                self.open_ssh_host(&host.id);
-                            }
-                            env_chip(ui, p, host.env);
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let cell_top = outer.top() + 7.0;
+        let cells = columns.cells(cell_top, 28.0);
+        let _ = ssh_overview_cell_ui(
+            ui,
+            cells[0],
+            ("tp_ssh_overview_row_cell", host.id.as_str(), 0usize),
+            |ui| {
+                let name_resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(&host.name)
+                            .font(font_bold(12.8))
+                            .color(if selected { p.accent_text } else { p.text }),
+                    )
+                    .frame(false),
+                );
+                if name_resp.secondary_clicked() {
+                    let pos = name_resp
+                        .interact_pointer_pos()
+                        .map(|pos| [pos.x, pos.y])
+                        .unwrap_or([name_resp.rect.left(), name_resp.rect.center().y]);
+                    self.open_menu(
+                        MenuTarget::SshHostRow {
+                            id: host.id.clone(),
                         },
+                        pos,
                     );
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(address_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}:{}",
-                                    display_host_address(&host.address),
-                                    host.port
-                                ))
-                                .font(font_mono(11.0))
-                                .color(p.text),
-                            );
+                } else if name_resp.clicked() {
+                    self.open_ssh_host(&host.id);
+                }
+                env_chip(ui, p, host.env);
+            },
+        );
+        let _ = ssh_overview_cell_ui(
+            ui,
+            cells[1],
+            ("tp_ssh_overview_row_cell", host.id.as_str(), 1usize),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "{}:{}",
+                            display_host_address(&host.address),
+                            host.port
+                        ))
+                        .font(font_mono(11.0))
+                        .color(p.text),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            },
+        );
+        let _ = ssh_overview_cell_ui(
+            ui,
+            cells[2],
+            ("tp_ssh_overview_row_cell", host.id.as_str(), 2usize),
+            |ui| {
+                ui.label(
+                    RichText::new(&host.username)
+                        .font(font_mono(11.0))
+                        .color(p.text_muted),
+                );
+            },
+        );
+        let tags_text = if tag_names.is_empty() {
+            "—".to_string()
+        } else {
+            tag_names.join(" · ")
+        };
+        let _ =
+            ssh_overview_cell_ui(
+                ui,
+                cells[3],
+                ("tp_ssh_overview_row_cell", host.id.as_str(), 3usize),
+                |ui| {
+                    let shown = truncate_to_width(
+                        ui,
+                        &tags_text,
+                        font_ui(11.0),
+                        (cells[3].width() - 2.0).max(20.0),
+                    );
+                    ui.label(RichText::new(shown).font(font_ui(11.0)).color(
+                        if tag_names.is_empty() {
+                            p.text_faint
+                        } else {
+                            p.text_muted
                         },
-                    );
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(user_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(&host.username)
-                                    .font(font_mono(11.0))
-                                    .color(p.text_muted),
-                            );
-                        },
-                    );
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(tag_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(if tag_names.is_empty() {
-                                    "—".to_string()
-                                } else {
-                                    tag_names.join(" · ")
-                                })
-                                .font(font_ui(11.0))
-                                .color(if tag_names.is_empty() {
-                                    p.text_faint
-                                } else {
-                                    p.text_muted
-                                }),
-                            );
-                        },
-                    );
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(status_w, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(&status)
-                                    .font(font_ui(11.4))
-                                    .color(status_color),
-                            );
-                        },
-                    );
-                    let _ = ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width().max(230.0), 30.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            // The legacy detail card only exposed one action set
-                            // for the selected host. Keep that selection-aware
-                            // wording while every row gets its own compact actions:
-                            // unselected rows say 连接/编辑, the selected row says
-                            // 连接…/编辑配置 (all old tests select first, then act).
-                            let connect_label = if is_demo_host {
-                                if selected { "演示配置" } else { "演示" }
-                            } else if selected {
-                                "连接…"
-                            } else {
-                                "连接"
-                            };
-                            if primary_button(ui, p, connect_label).clicked() {
-                                if is_demo_host {
-                                    self.set_notice(
-                                        super::NoticeKind::Info,
-                                        "这是演示用主机配置，不发起真实连接；使用 --demo 的演示工作区查看模拟终端。",
-                                    );
-                                } else {
-                                    self.real_ssh_begin_auth_for_config(host);
-                                }
-                            }
-                            let edit_label = if selected { "编辑配置" } else { "编辑" };
-                            if secondary_button(ui, p, edit_label).clicked() {
-                                self.open_ssh_host_dialog(
-                                    Some(host.id.clone()),
-                                    host.group_id.clone(),
-                                );
-                            }
-                            let (more_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(44.0, 26.0),
-                                Sense::hover(),
-                            );
-                            let more_resp = ui.interact(
-                                more_rect,
-                                Id::new(("tp_ssh_host_more", "sidebar", host.id.as_str())),
-                                Sense::click(),
-                            );
-                            if more_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    more_rect,
-                                    CornerRadius::same(5),
-                                    p.button_hover,
-                                );
-                            }
-                            ui.painter().text(
-                                more_rect.center(),
-                                Align2::CENTER_CENTER,
-                                "更多",
-                                font_ui(11.2),
-                                p.text_muted,
-                            );
-                            if more_resp.clicked() {
-                                self.open_menu(
-                                    MenuTarget::SshHostRow {
-                                        id: host.id.clone(),
-                                    },
-                                    [more_rect.left(), more_rect.bottom() + 2.0],
-                                );
-                            }
-                        },
-                    );
-                });
-                if selected {
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if secondary_button(ui, p, "移至分组…").clicked() {
-                            self.open_move_ssh_host_dialog(host.id.clone());
-                        }
-                        if secondary_button(
-                            ui,
-                            p,
-                            if host.favorite {
-                                "★ 已收藏"
-                            } else {
-                                "☆ 收藏"
-                            },
-                        )
-                        .clicked()
-                        {
-                            self.real_ssh_toggle_favorite(&host.id);
-                        }
-                        if secondary_button(ui, p, "编辑标签…").clicked() {
-                            self.real_ssh_open_tag_editor(&host.id);
-                        }
-                        if host.credential_ref.is_some()
-                            && secondary_button(ui, p, "忘记已保存凭据").clicked()
-                        {
-                            self.real_ssh_forget_credential(&host.id);
-                        }
-                    });
-                    if host.credential_ref.is_some() {
-                        ui.label(
-                            RichText::new(
-                                "系统凭据库中保存了该主机的凭据引用（配置不包含凭据内容）。",
-                            )
-                            .font(font_ui(11.0))
-                            .color(p.text_faint),
+                    ));
+                },
+            );
+        let _ = ssh_overview_cell_ui(
+            ui,
+            cells[4],
+            ("tp_ssh_overview_row_cell", host.id.as_str(), 4usize),
+            |ui| {
+                ui.label(
+                    RichText::new(&status)
+                        .font(font_ui(11.4))
+                        .color(status_color),
+                );
+            },
+        );
+        let _ = ssh_overview_cell_ui(
+            ui,
+            cells[5],
+            ("tp_ssh_overview_row_cell", host.id.as_str(), 5usize),
+            |ui| {
+                let connect_label = if is_demo_host {
+                    if selected {
+                        "演示配置"
+                    } else {
+                        "演示"
+                    }
+                } else if selected {
+                    "连接…"
+                } else {
+                    "连接"
+                };
+                if primary_button(ui, p, connect_label).clicked() {
+                    if is_demo_host {
+                        self.set_notice(
+                            super::NoticeKind::Info,
+                            "这是演示用主机配置，不发起真实连接；使用 --demo 的演示工作区查看模拟终端。",
                         );
+                    } else {
+                        self.real_ssh_begin_auth_for_config(host);
                     }
                 }
+                let edit_label = if selected { "编辑配置" } else { "编辑" };
+                if secondary_button(ui, p, edit_label).clicked() {
+                    self.open_ssh_host_dialog(Some(host.id.clone()), host.group_id.clone());
+                }
+                let (more_rect, _) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::hover());
+                let more_resp = ui.interact(
+                    more_rect,
+                    Id::new(("tp_ssh_host_more", "sidebar", host.id.as_str())),
+                    Sense::click(),
+                );
+                if more_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(more_rect, CornerRadius::same(5), p.button_hover);
+                }
+                ui.painter().text(
+                    more_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "更多",
+                    font_ui(11.2),
+                    p.text_muted,
+                );
+                if more_resp.clicked() {
+                    self.open_menu(
+                        MenuTarget::SshHostRow {
+                            id: host.id.clone(),
+                        },
+                        [more_rect.left(), more_rect.bottom() + 2.0],
+                    );
+                }
+            },
+        );
+        if selected {
+            let second_top = cell_top + 28.0 + 4.0;
+            let second_rect = Rect::from_min_max(
+                pos2(columns.left, second_top),
+                pos2(
+                    columns.left + columns.total_width(),
+                    outer.bottom().max(second_top + 34.0),
+                ),
+            );
+            let mut second = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("tp_ssh_overview_row_actions", host.id.as_str()))
+                    .max_rect(second_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            second.set_clip_rect(second_rect.intersect(ui.clip_rect()));
+            second.horizontal_wrapped(|ui| {
+                if secondary_button(ui, p, "移至分组…").clicked() {
+                    self.open_move_ssh_host_dialog(host.id.clone());
+                }
+                if secondary_button(
+                    ui,
+                    p,
+                    if host.favorite {
+                        "★ 已收藏"
+                    } else {
+                        "☆ 收藏"
+                    },
+                )
+                .clicked()
+                {
+                    self.real_ssh_toggle_favorite(&host.id);
+                }
+                if secondary_button(ui, p, "编辑标签…").clicked() {
+                    self.real_ssh_open_tag_editor(&host.id);
+                }
+                if host.credential_ref.is_some()
+                    && secondary_button(ui, p, "忘记已保存凭据").clicked()
+                {
+                    self.real_ssh_forget_credential(&host.id);
+                }
             });
+            if has_credential_note {
+                second.label(
+                    RichText::new("系统凭据库中保存了该主机的凭据引用（配置不包含凭据内容）。")
+                        .font(font_ui(11.0))
+                        .color(p.text_faint),
+                );
+            }
+        }
+        cells
     }
 
     /// Empty configuration: one clear add-host entry plus the necessary
@@ -1098,4 +1283,65 @@ impl TermPierApp {
             },
         );
     }
+}
+
+const SSH_OVERVIEW_COLUMN_COUNT: usize = 6;
+const SSH_OVERVIEW_OUTER_PAD: f32 = 16.0;
+const SSH_OVERVIEW_GAP: f32 = 8.0;
+
+/// T21-A: one shared geometry model for the server table header and every row.
+/// Both sides use the exact same left padding, column widths/order and gap;
+/// absolute cell rects are computed once and used for all content placement.
+#[derive(Clone, Copy, Debug)]
+struct SshOverviewColumns {
+    left: f32,
+    widths: [f32; SSH_OVERVIEW_COLUMN_COUNT],
+    gap: f32,
+}
+
+impl SshOverviewColumns {
+    fn for_area(area: Rect) -> Self {
+        let left = area.left() + SSH_OVERVIEW_OUTER_PAD;
+        let usable = (area.right() - SSH_OVERVIEW_OUTER_PAD - left).max(700.0);
+        let fixed = [220.0, 176.0, 84.0, 136.0, 104.0];
+        let used = fixed.iter().sum::<f32>() + SSH_OVERVIEW_GAP * 5.0;
+        let action_w = (usable - used).max(240.0);
+        Self {
+            left,
+            widths: [fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], action_w],
+            gap: SSH_OVERVIEW_GAP,
+        }
+    }
+
+    fn total_width(&self) -> f32 {
+        self.widths.iter().sum::<f32>() + self.gap * (SSH_OVERVIEW_COLUMN_COUNT as f32 - 1.0)
+    }
+
+    fn cells(&self, top: f32, height: f32) -> [Rect; SSH_OVERVIEW_COLUMN_COUNT] {
+        let mut cells = [Rect::from_min_size(Pos2::ZERO, Vec2::ZERO); SSH_OVERVIEW_COLUMN_COUNT];
+        let mut x = self.left;
+        for (index, width) in self.widths.iter().enumerate() {
+            cells[index] = Rect::from_min_size(pos2(x, top), Vec2::new(*width, height));
+            x += *width + self.gap;
+        }
+        cells
+    }
+}
+
+/// Render one cell in its shared absolute rect without advancing the parent
+/// cursor. `id_salt` keeps every cell's interactive children uniquely named.
+fn ssh_overview_cell_ui<R>(
+    ui: &mut Ui,
+    rect: Rect,
+    id_salt: impl std::hash::Hash,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut cell = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    cell.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut cell)
 }

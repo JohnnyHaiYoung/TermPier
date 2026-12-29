@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
+use termpier::config::ConfigState;
+use termpier::model::{EnvTag, GroupKind, SshHostDraft};
+use termpier::store::{Profile, Store};
 
 struct Ui {
     ctx: Context,
@@ -20,17 +23,28 @@ struct Ui {
     h: f32,
     t: f64,
     labels: Vec<(String, Pos2)>,
+    text_rects: Vec<(String, Rect)>,
     _dir: TempDir,
 }
 
 impl Ui {
     fn new() -> Self {
+        Self::with_config(|_| {})
+    }
+
+    fn with_config(seed: impl FnOnce(&mut ConfigState)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let run = RunConfig::from_options(&CliOptions {
             demo: false,
             data_dir: Some(dir.path().into()),
             ..Default::default()
         });
+        {
+            let mut store = Store::open(&run.db_path, Profile::Normal).unwrap();
+            let mut config = ConfigState::default();
+            seed(&mut config);
+            store.save_config(&config).unwrap();
+        }
         let ctx = Context::default();
         let app =
             TermPierApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), run).unwrap();
@@ -42,6 +56,7 @@ impl Ui {
             h: 900.0,
             t: 1.0,
             labels: vec![],
+            text_rects: vec![],
             _dir: dir,
         };
         s.settle();
@@ -60,13 +75,14 @@ impl Ui {
             .ctx
             .run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.labels.clear();
+        self.text_rects.clear();
         for cs in out.shapes {
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
-                    self.labels.push((
-                        t.galley.text().to_owned(),
-                        t.visual_bounding_rect().center(),
-                    ));
+                    let rect = t.visual_bounding_rect();
+                    self.labels
+                        .push((t.galley.text().to_owned(), rect.center()));
+                    self.text_rects.push((t.galley.text().to_owned(), rect));
                 }
             }
         }
@@ -399,4 +415,416 @@ fn connected_topbar_identity_is_user_address_port_and_light_theme_uses_dark_term
             "light-theme terminal {name} must stay high contrast"
         );
     }
+}
+
+fn rendered_hosts(u: &Ui) -> Vec<String> {
+    let mut names: Vec<String> = u
+        .app
+        .ssh_overview_geometry()
+        .map(|(_, rows)| rows.into_iter().map(|(name, _, _)| name).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The visible count painted at the right edge of a group-filter row
+/// (same label y-band, ascii digits only).
+fn rendered_filter_count(u: &Ui, label: &str) -> Option<usize> {
+    let y = u.labels.iter().rev().find(|(text, _)| text == label)?.1.y;
+    u.labels
+        .iter()
+        .filter(|(text, pos)| {
+            (pos.y - y).abs() < 8.0 && !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+        })
+        .filter_map(|(text, _)| text.parse::<usize>().ok())
+        .next()
+}
+
+fn assert_columns_aligned(header: &[Rect; 6], row: &[Rect; 6], context: &str) {
+    for column in 0..6 {
+        let delta = (header[column].left() - row[column].left()).abs();
+        assert!(
+            delta <= 2.0,
+            "{context}: column {column} header left {:.2} vs data left {:.2} (delta {delta:.2})",
+            header[column].left(),
+            row[column].left()
+        );
+        let width_delta = (header[column].width() - row[column].width()).abs();
+        assert!(
+            width_delta <= 2.0,
+            "{context}: column {column} width delta {width_delta:.2}"
+        );
+    }
+}
+
+fn row_for<'a>(rows: &'a [(String, bool, [Rect; 6])], name: &str) -> &'a (String, bool, [Rect; 6]) {
+    rows.iter()
+        .find(|(row_name, _, _)| row_name == name)
+        .unwrap_or_else(|| panic!("missing rendered row {name}; rows: {rows:?}"))
+}
+
+#[test]
+fn server_overview_shared_geometry_aligns_header_and_selected_or_unselected_rows() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut u = Ui::with_config(|config| {
+        let ga = config
+            .add_group(GroupKind::Ssh, "几何分组-A", None)
+            .unwrap();
+        let gb = config
+            .add_group(GroupKind::Ssh, "几何分组-B", None)
+            .unwrap();
+        let h1 = config
+            .add_ssh_host(SshHostDraft {
+                name: "geo-A".into(),
+                address: "192.0.2.5".into(),
+                port: 22,
+                username: "dev".into(),
+                env: EnvTag::Test,
+                group_id: Some(ga.id.clone()),
+            })
+            .unwrap();
+        let h2 = config
+            .add_ssh_host(SshHostDraft {
+                name: "geo-B-longer-name".into(),
+                address: "10.20.30.40".into(),
+                port: 2222,
+                username: "ops".into(),
+                env: EnvTag::Production,
+                group_id: Some(gb.id.clone()),
+            })
+            .unwrap();
+        let short = config.add_tag("短").unwrap();
+        let long = config.add_tag("长标签-数据库-华东").unwrap();
+        config
+            .set_ssh_host_tags(&h1.id, &[short.id.clone()])
+            .unwrap();
+        config
+            .set_ssh_host_tags(&h2.id, &[long.id.clone()])
+            .unwrap();
+    });
+    u.settle();
+    assert_eq!(
+        u.w, 1440.0,
+        "geometry contract is measured at 1440 logical width"
+    );
+    assert_eq!(u.h, 900.0);
+    assert_eq!(u.labels.iter().filter(|(t, _)| t == "名称").count(), 1);
+    let (header, rows) = u
+        .app
+        .ssh_overview_geometry()
+        .expect("server overview must record real header/data cell rects");
+    assert_eq!(rows.len(), 2);
+    let a = row_for(&rows, "geo-A");
+    let b = row_for(&rows, "geo-B-longer-name");
+    assert!(a.1, "the first configured host is selected at startup");
+    assert!(!b.1, "the other row is unselected");
+    assert_columns_aligned(&header, &a.2, "geo-A selected");
+    assert_columns_aligned(&header, &b.2, "geo-B unselected");
+    for column in 0..6 {
+        assert!(
+            (a.2[column].left() - b.2[column].left()).abs() <= 2.0,
+            "selected vs unselected x mismatch at column {column}"
+        );
+    }
+    // Different name/address/tag lengths must not move the first text start:
+    // compare actual egui text bounding rect lefts, not just that labels exist.
+    let header_left = u
+        .text_rects
+        .iter()
+        .find(|(text, _)| text == "名称")
+        .expect("header text shape")
+        .1
+        .left();
+    let a_left = u
+        .text_rects
+        .iter()
+        .find(|(text, _)| text == "geo-A")
+        .expect("geo-A text shape")
+        .1
+        .left();
+    let b_left = u
+        .text_rects
+        .iter()
+        .find(|(text, _)| text == "geo-B-longer-name")
+        .expect("geo-B text shape")
+        .1
+        .left();
+    assert!(
+        (header_left - a_left).abs() <= 2.0,
+        "first-column content start: header left {header_left:.2} vs geo-A left {a_left:.2}"
+    );
+    assert!(
+        (header_left - b_left).abs() <= 2.0,
+        "first-column content start: header left {header_left:.2} vs geo-B left {b_left:.2}"
+    );
+
+    // Select the other host: the expanded action line must not shift any
+    // first-line column x; selected -> unselected also keeps its cell rects.
+    let a_before = a.2;
+    let b_before = b.2;
+    let header_before = header;
+    u.left_exact("geo-B-longer-name");
+    u.settle();
+    let (header2, rows2) = u
+        .app
+        .ssh_overview_geometry()
+        .expect("geometry after selection change");
+    let a2 = row_for(&rows2, "geo-A");
+    let b2 = row_for(&rows2, "geo-B-longer-name");
+    assert!(!a2.1, "geo-A became unselected");
+    assert!(b2.1, "geo-B is now selected");
+    assert_columns_aligned(&header2, &b2.2, "geo-B selected after click");
+    assert_columns_aligned(&header2, &a2.2, "geo-A unselected after click");
+    for column in 0..6 {
+        assert!(
+            (b2.2[column].left() - b_before[column].left()).abs() <= 2.0,
+            "selected second line moved geo-B column {column}"
+        );
+        assert!(
+            (a2.2[column].left() - a_before[column].left()).abs() <= 2.0,
+            "unselected geo-A column {column} moved after selection change"
+        );
+        assert!(
+            (header2[column].left() - header_before[column].left()).abs() <= 2.0,
+            "header column {column} moved after selection change"
+        );
+    }
+    assert!(
+        u.visible("移至分组…"),
+        "selected row has the expanded action line"
+    );
+    assert!(u.visible("连接…") && u.visible("编辑配置"));
+    let header_left2 = u
+        .text_rects
+        .iter()
+        .find(|(text, _)| text == "名称")
+        .expect("header text shape after click")
+        .1
+        .left();
+    let b_left2 = u
+        .text_rects
+        .iter()
+        .find(|(text, _)| text == "geo-B-longer-name")
+        .expect("geo-B text shape after click")
+        .1
+        .left();
+    assert!(
+        (header_left2 - b_left2).abs() <= 2.0,
+        "selected-row first-column content start: header {header_left2:.2} vs geo-B {b_left2:.2}"
+    );
+}
+
+#[test]
+fn server_overview_group_filter_clicks_combine_and_keep_collapse_separate() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut group_a_id = String::new();
+    let mut group_b_id = String::new();
+    let mut u = Ui::with_config(|config| {
+        let ga = config.add_group(GroupKind::Ssh, "分组-A", None).unwrap();
+        let gb = config.add_group(GroupKind::Ssh, "分组-B", None).unwrap();
+        group_a_id = ga.id.clone();
+        group_b_id = gb.id.clone();
+        let a1 = config
+            .add_ssh_host(SshHostDraft {
+                name: "alpha-A".into(),
+                address: "192.0.2.10".into(),
+                port: 22,
+                username: "dev".into(),
+                env: EnvTag::Test,
+                group_id: Some(ga.id.clone()),
+            })
+            .unwrap();
+        let a2 = config
+            .add_ssh_host(SshHostDraft {
+                name: "alpha-A-two".into(),
+                address: "10.0.0.5".into(),
+                port: 2222,
+                username: "dev".into(),
+                env: EnvTag::Test,
+                group_id: Some(ga.id.clone()),
+            })
+            .unwrap();
+        let b1 = config
+            .add_ssh_host(SshHostDraft {
+                name: "beta-B".into(),
+                address: "172.16.1.20".into(),
+                port: 2200,
+                username: "deploy".into(),
+                env: EnvTag::Production,
+                group_id: Some(gb.id.clone()),
+            })
+            .unwrap();
+        let u1 = config
+            .add_ssh_host(SshHostDraft {
+                name: "loose-U".into(),
+                address: "203.0.113.9".into(),
+                port: 22,
+                username: "ops".into(),
+                env: EnvTag::Test,
+                group_id: None,
+            })
+            .unwrap();
+        let prod = config.add_tag("生产").unwrap();
+        let test = config.add_tag("测试").unwrap();
+        config
+            .set_ssh_host_tags(&a1.id, &[prod.id.clone()])
+            .unwrap();
+        config
+            .set_ssh_host_tags(&a2.id, &[test.id.clone()])
+            .unwrap();
+        config
+            .set_ssh_host_tags(&b1.id, &[prod.id.clone()])
+            .unwrap();
+        config
+            .set_ssh_host_tags(&u1.id, &[test.id.clone()])
+            .unwrap();
+        // Only alpha-A is a favorite.
+        config
+            .ssh_hosts
+            .iter_mut()
+            .find(|host| host.name == "alpha-A")
+            .unwrap()
+            .favorite = true;
+    });
+    u.settle();
+    let all_names = vec!["alpha-A", "alpha-A-two", "beta-B", "loose-U"];
+    let group_a_names = vec!["alpha-A", "alpha-A-two"];
+    assert_eq!(rendered_hosts(&u), {
+        let mut names = all_names.clone();
+        names.sort();
+        names
+    });
+    assert_eq!(u.app.ssh_group_filter_key(), "all");
+    // Fixed entries always exist and show real counts even without custom groups.
+    assert!(u.visible("全部服务器"));
+    assert!(u.visible("未分组"));
+    assert_eq!(rendered_filter_count(&u, "全部服务器"), Some(4));
+    assert_eq!(rendered_filter_count(&u, "未分组"), Some(1));
+    assert_eq!(rendered_filter_count(&u, "分组-A"), Some(2));
+    assert_eq!(rendered_filter_count(&u, "分组-B"), Some(1));
+
+    // Real egui clicks on the names: A -> B -> ungrouped -> all.
+    u.left_exact("分组-A");
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_a_id}"));
+    assert_eq!(rendered_hosts(&u), group_a_names);
+    assert_eq!(u.app.ssh_overview_geometry().unwrap().1.len(), 2);
+    u.left_exact("分组-B");
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_b_id}"));
+    assert_eq!(rendered_hosts(&u), vec!["beta-B"]);
+    assert_eq!(u.app.ssh_overview_geometry().unwrap().1.len(), 1);
+    u.left_exact("未分组");
+    assert_eq!(u.app.ssh_group_filter_key(), "ungrouped");
+    assert_eq!(rendered_hosts(&u), vec!["loose-U"]);
+    assert_eq!(u.app.ssh_overview_geometry().unwrap().1.len(), 1);
+    u.left_exact("全部服务器");
+    assert_eq!(u.app.ssh_group_filter_key(), "all");
+    assert_eq!(rendered_hosts(&u), {
+        let mut names = all_names.clone();
+        names.sort();
+        names
+    });
+    assert_eq!(u.app.ssh_overview_geometry().unwrap().1.len(), 4);
+
+    // Filter by group A; clicking the collapse arrow is a separate hit target:
+    // it only toggles collapsed_groups, never the filter or rendered host set.
+    u.left_exact("分组-A");
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_a_id}"));
+    let a_name_pos = u
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "分组-A")
+        .unwrap()
+        .1;
+    let arrow_pos = u
+        .labels
+        .iter()
+        .filter(|(text, pos)| {
+            text == "▾" && (pos.y - a_name_pos.y).abs() < 8.0 && pos.x < a_name_pos.x
+        })
+        .min_by(|(_, a), (_, b)| {
+            (a.x - a_name_pos.x)
+                .abs()
+                .total_cmp(&(b.x - a_name_pos.x).abs())
+        })
+        .expect("group-A expand arrow")
+        .1;
+    u.click(arrow_pos, Btn::Primary);
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_a_id}"));
+    assert_eq!(rendered_hosts(&u), group_a_names);
+    assert!(
+        u.labels
+            .iter()
+            .any(|(text, pos)| text == "▸" && (pos.y - a_name_pos.y).abs() < 8.0),
+        "arrow click must collapse the group (▾ -> ▸)"
+    );
+    let collapsed_arrow = u
+        .labels
+        .iter()
+        .find(|(text, pos)| text == "▸" && (pos.y - a_name_pos.y).abs() < 8.0)
+        .unwrap()
+        .1;
+    u.click(collapsed_arrow, Btn::Primary);
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_a_id}"));
+    assert_eq!(rendered_hosts(&u), group_a_names);
+    assert!(
+        u.labels
+            .iter()
+            .any(|(text, pos)| text == "▾" && (pos.y - a_name_pos.y).abs() < 8.0),
+        "second arrow click expands again"
+    );
+
+    // Group management stays available through right-click and ⋯ (more).
+    let name_pos = u
+        .labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "分组-A")
+        .unwrap()
+        .1;
+    u.click(name_pos, Btn::Secondary);
+    assert!(u.visible("删除分组…"), "right-click Group menu must remain");
+    u.key(Key::Escape, Mods::default());
+    u.left_exact("⋯");
+    assert!(u.visible("删除分组…"), "⋯ Group menu must remain");
+    u.key(Key::Escape, Mods::default());
+    assert_eq!(u.app.ssh_group_filter_key(), format!("group:{group_a_id}"));
+
+    // Group filter composes with 仅收藏 and search through ssh_host_visible;
+    // no match is a real empty result, never another group's rows.
+    u.left_exact("仅收藏");
+    assert_eq!(rendered_hosts(&u), vec!["alpha-A"]);
+    u.left_exact("搜索主机名/地址/用户/标签");
+    u.text("two");
+    assert!(u.visible("没有符合当前筛选条件的主机"));
+    assert!(u.app.ssh_overview_geometry().is_none());
+    assert!(!u.has("alpha-A-two"));
+    u.left_exact("清除筛选");
+    assert_eq!(u.app.ssh_group_filter_key(), "all");
+    assert_eq!(rendered_hosts(&u), {
+        let mut names = all_names.clone();
+        names.sort();
+        names
+    });
+
+    // Tag filter composes with the stable group-id filter, and clear restores
+    // the full server list (search/favorite/tag/group all reset).
+    u.left_exact("标签筛选");
+    u.text("生产");
+    assert_eq!(rendered_hosts(&u), {
+        let mut names = vec!["alpha-A", "beta-B"];
+        names.sort();
+        names
+    });
+    u.left_exact("分组-B");
+    assert_eq!(rendered_hosts(&u), vec!["beta-B"]);
+    u.left_exact("分组-A");
+    assert_eq!(rendered_hosts(&u), vec!["alpha-A"]);
+    u.left_exact("清除筛选");
+    assert_eq!(u.app.ssh_group_filter_key(), "all");
+    assert_eq!(rendered_hosts(&u), {
+        let mut names = all_names.clone();
+        names.sort();
+        names
+    });
 }
