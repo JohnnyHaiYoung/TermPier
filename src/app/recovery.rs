@@ -18,6 +18,7 @@ use crate::m1::data_protection::{
     load_receipt, restore_corrupt_database, verify_backup, BackupReceipt, SchemaVersion,
     VerifiedBackup, BACKUP_RECEIPT_SUFFIX,
 };
+use crate::m1::errors::sanitize_text;
 use crate::store::{StoreError, MIGRATION_BACKUP_DIR_NAME};
 use eframe::CreationContext;
 use egui::Context;
@@ -278,7 +279,10 @@ impl RecoveryApp {
                     Ok(app) => app,
                     Err(error) => {
                         self.state = RecoveryState::Failed(RecoveryFailure {
-                            message: format!("备份已恢复写入，但重新启动仍失败：{error}"),
+                            message: format!(
+                                "备份已恢复写入，但重新启动仍失败：{}",
+                                sanitize_text(&error.to_string())
+                            ),
                         });
                         return;
                     }
@@ -300,7 +304,7 @@ impl RecoveryApp {
             }
             Err(error) => {
                 self.state = RecoveryState::Failed(RecoveryFailure {
-                    message: format!("无法从备份恢复：{error}"),
+                    message: format!("无法从备份恢复：{}", sanitize_text(&error.to_string())),
                 });
                 ctx.request_repaint();
             }
@@ -359,7 +363,10 @@ fn show_recovery_prompt(ctx: &Context, prompt: &RecoveryPrompt) -> RecoveryUiAct
                 "备份 schema 版本：v{}",
                 prompt.candidate.verified.schema_version.number()
             ));
-            ui.label(format!("启动错误：{}", prompt.startup_error));
+            ui.label(format!(
+                "启动错误：{}",
+                sanitize_text(&prompt.startup_error.to_string())
+            ));
             ui.add_space(8.0);
             ui.label(
                 "确认恢复后，TermPier 会先把当前损坏的数据库按字节复制到备份目录并校验，再用上面的备份替换它，随后继续启动。",
@@ -390,7 +397,7 @@ fn show_recovery_failure(ctx: &Context, failure: &RecoveryFailure) -> bool {
             ui.heading("本地配置恢复未完成");
         });
         ui.add_space(16.0);
-        ui.label(failure.message.as_str());
+        ui.label(sanitize_text(failure.message.as_str()));
         ui.label("未完成的恢复不会自动重试。请关闭窗口，检查文件后重新启动。");
         ui.add_space(16.0);
         if ui.button("关闭").clicked() {
