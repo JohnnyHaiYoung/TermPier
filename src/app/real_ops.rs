@@ -1459,7 +1459,7 @@ impl TermPierApp {
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&conflict.reason)
+                            RichText::new(sanitize_text(&conflict.reason))
                                 .font(font_ui(11.2))
                                 .color(p.warn),
                         )

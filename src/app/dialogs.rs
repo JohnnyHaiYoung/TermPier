@@ -5,7 +5,7 @@ use super::{DeleteConfirmOutcome, NoticeKind, TermPierApp};
 use crate::config::{is_valid_host_address, ConfigTarget, GroupDeleteScope, HostDeleteScope};
 use crate::demo;
 use crate::m1::errors::{
-    ConfirmBinding, ConfirmToken, ConfirmationError, ErrorCategory, OperationState,
+    sanitize_text, ConfirmBinding, ConfirmToken, ConfirmationError, ErrorCategory, OperationState,
     SubmissionDecision,
 };
 use crate::m1::ids::{ConnectionGeneration, OperationId};
@@ -870,7 +870,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
@@ -1088,7 +1088,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
@@ -1218,7 +1218,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
@@ -1347,7 +1347,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
@@ -1414,7 +1414,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
@@ -1748,7 +1748,7 @@ impl TermPierApp {
         if let Some(err) = &d.error {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!("⚠ {err}"))
+                RichText::new(format!("⚠ {}", sanitize_text(err)))
                     .font(font_ui(12.0))
                     .color(p.danger),
             );
