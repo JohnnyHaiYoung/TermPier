@@ -26,6 +26,11 @@ use std::collections::BTreeMap;
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, RequestId, WorkspaceId};
 use crate::m1::lifecycle::TaskState;
 
+/// Synthetic owner scope for the app-global OS credential-store probe. The
+/// probe has no SSH workspace; this stable token keeps its ownership record
+/// explicit and separate from every host/workspace id.
+pub const CREDENTIAL_PROBE_SCOPE: &str = "termpier-credential-probe";
+
 /// The real background work represented by one ownership record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BackgroundOperationKind {
@@ -55,10 +60,19 @@ pub enum BackgroundOperationKind {
     MonitorSubscription,
     /// One Docker statistics sampling request.
     MonitorDockerStats,
+    /// One explicit monitor refresh request. The worker echoes its request id
+    /// on the first completed monitor sample caused by this refresh.
+    MonitorRefresh,
     /// One process signal request; irreversible once sent.
     MonitorSignal,
     /// One bounded monitor log-follow stream.
     MonitorLog,
+    /// Availability probe of the app-global OS credential store.
+    CredentialProbe,
+    /// Loading one saved credential for a captured login prompt target.
+    CredentialLoad,
+    /// Deleting one saved credential for an explicit host configuration.
+    CredentialDelete,
 }
 
 impl BackgroundOperationKind {
@@ -77,8 +91,12 @@ impl BackgroundOperationKind {
             Self::SftpDelete => "sftp delete",
             Self::MonitorSubscription => "monitor subscription",
             Self::MonitorDockerStats => "monitor docker stats",
+            Self::MonitorRefresh => "monitor refresh",
             Self::MonitorSignal => "monitor signal",
             Self::MonitorLog => "monitor log",
+            Self::CredentialProbe => "credential probe",
+            Self::CredentialLoad => "credential load",
+            Self::CredentialDelete => "credential delete",
         }
     }
 
@@ -88,6 +106,17 @@ impl BackgroundOperationKind {
         matches!(
             self,
             Self::SftpTransfer | Self::SftpDelete | Self::MonitorLog
+        )
+    }
+
+    /// Whether a running record can be abandoned locally without a worker
+    /// cancellation command. Credential-store syscalls cannot be interrupted,
+    /// but the caller can stop applying their result. The result must still be
+    /// checked against the still-active `OperationId`/request id.
+    pub fn is_local_cancellable(self) -> bool {
+        matches!(
+            self,
+            Self::CredentialProbe | Self::CredentialLoad | Self::CredentialDelete
         )
     }
 
@@ -130,6 +159,15 @@ impl OperationKey {
             workspace_id: WorkspaceId::new(host_id).ok()?,
             generation: ConnectionGeneration::new(generation).ok()?,
             request_id: None,
+        })
+    }
+
+    /// Key for the app-global credential-store availability probe.
+    pub fn credential_probe(request_id: u64) -> Option<Self> {
+        Some(Self {
+            workspace_id: WorkspaceId::new(CREDENTIAL_PROBE_SCOPE).ok()?,
+            generation: ConnectionGeneration::FIRST,
+            request_id: Some(RequestId::new(request_id).ok()?),
         })
     }
 }
@@ -221,6 +259,19 @@ impl OperationLedger {
     /// All records in deterministic `OperationId` order.
     pub fn iter(&self) -> impl Iterator<Item = &BackgroundOperation> {
         self.operations.values()
+    }
+
+    /// The record of one kind carrying an exact worker request id, if any.
+    /// Request ids are unique within the app's request counter, so this is the
+    /// pending-map lookup for credential worker results and similar callbacks.
+    pub fn operation_for_request(
+        &self,
+        kind: BackgroundOperationKind,
+        request_id: RequestId,
+    ) -> Option<&BackgroundOperation> {
+        self.operations
+            .values()
+            .find(|op| op.kind == kind && op.request_id == Some(request_id))
     }
 
     pub fn operations_for_workspace(
@@ -330,7 +381,7 @@ impl OperationLedger {
             return OperationCancelOutcome::NotFound;
         };
         match op.state {
-            TaskState::Running if op.kind.has_worker_cancel() => {
+            TaskState::Running if op.kind.has_worker_cancel() || op.kind.is_local_cancellable() => {
                 op.state = TaskState::Cancelled;
                 OperationCancelOutcome::Cancelled
             }

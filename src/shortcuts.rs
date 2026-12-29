@@ -193,6 +193,9 @@ pub mod action_ids {
     pub const HOST_MOVE: &str = "host.move";
     pub const HOST_OPEN: &str = "host.open";
     pub const HOST_DELETE: &str = "host.delete";
+    /// Close one captured real SSH workspace generation (cancels its owned
+    /// background work and disconnects only that workspace).
+    pub const WORKSPACE_CLOSE: &str = "workspace.close";
     pub const TERMINAL_CLOSE_OTHERS: &str = "terminal.close_others";
     pub const TERMINAL_RENAME: &str = "terminal.rename";
     pub const TERMINAL_SIMULATE_RECONNECT: &str = "terminal.simulate_reconnect";

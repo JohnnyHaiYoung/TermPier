@@ -21,7 +21,9 @@ use crate::m1::errors::{
     ConfirmBinding, ConfirmToken, ErrorCategory, OperationState, SubmissionDecision,
 };
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
-use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
+use crate::m1::task_ownership::{
+    BackgroundOperation, BackgroundOperationKind, OperationCancelOutcome, OperationKey,
+};
 use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{
@@ -78,6 +80,9 @@ pub(super) struct PendingCredentialDeleteUi {
     pub host_id: String,
     pub credential_ref: String,
     pub operation_id: OperationId,
+    /// Numeric request id of the CredentialCommand::Delete whose result may
+    /// settle this exact pending record.
+    pub request_id: u64,
 }
 
 pub(super) struct AuthPromptUi {
@@ -96,6 +101,9 @@ pub(super) struct AuthPromptUi {
     pub focus_first: bool,
     pub loading: bool,
     pub saved_reference: Option<String>,
+    /// Numeric request id of the in-flight CredentialCommand::Load, if any.
+    /// A result is applied only when this matches the captured identity.
+    pub credential_request: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +200,10 @@ pub(super) struct RealSshUi {
     pub monitor_signal_dialog: Option<ProcessSignalDialogUi>,
     pub credential_forget: Option<CredentialForgetUi>,
     pub pending_credential_deletes: Vec<PendingCredentialDeleteUi>,
+    /// Highest generation already used for a host workspace. Reopening the
+    /// same host after a close starts above this watermark, so delayed events
+    /// from the closed connection can never match the reopened workspace.
+    pub retired_generations: HashMap<String, u64>,
 }
 
 impl Default for RealSshUi {
@@ -231,6 +243,7 @@ impl Default for RealSshUi {
             monitor_signal_dialog: None,
             credential_forget: None,
             pending_credential_deletes: Vec::new(),
+            retired_generations: HashMap::new(),
         }
     }
 }
@@ -469,6 +482,16 @@ impl TermPierApp {
     }
 
     fn real_ssh_finish_prompt_setup(&mut self, mut prompt: AuthPromptUi) {
+        // A new prompt supersedes any previous one: abandon its pending
+        // credential load before replacing the target.
+        if let Some(old_prompt) = self.real_ssh.auth_prompt.take() {
+            if let Some(request_id) = old_prompt.credential_request {
+                self.abandon_credential_operation(
+                    BackgroundOperationKind::CredentialLoad,
+                    request_id,
+                );
+            }
+        }
         self.real_ssh_ensure_cred_worker();
         let config_id = prompt.config_host_id.clone();
         let expected_ref =
@@ -490,14 +513,36 @@ impl TermPierApp {
                         prompt.save_secret = false;
                     }
                     _ => {
-                        prompt.loading = true;
-                        prompt.saved_reference = Some(reference.clone());
-                        self.real_ssh.auth_prompt = Some(prompt);
-                        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+                        let target_generation = self.credential_target_generation(&prompt);
+                        let request_id = self.next_ssh_request_id();
+                        let sent = self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
                             worker.send(CredentialCommand::Load {
+                                request_id,
                                 host_id: config_id,
-                                reference,
-                            });
+                                reference: reference.clone(),
+                            })
+                        });
+                        if sent {
+                            if let Some(key) = OperationKey::request(
+                                &prompt.workspace_id,
+                                target_generation,
+                                request_id,
+                            ) {
+                                self.runtime.operation_ledger_mut().begin(
+                                    key,
+                                    BackgroundOperationKind::CredentialLoad,
+                                    None,
+                                );
+                            }
+                            prompt.loading = true;
+                            prompt.saved_reference = Some(reference);
+                            prompt.credential_request = Some(request_id);
+                            self.real_ssh.auth_prompt = Some(prompt);
+                        } else {
+                            prompt.error =
+                                Some("无法发送凭据加载请求：后台凭据工作线程不可用。".to_string());
+                            prompt.save_secret = false;
+                            self.real_ssh.auth_prompt = Some(prompt);
                         }
                         return;
                     }
@@ -524,6 +569,7 @@ impl TermPierApp {
             focus_first: true,
             loading: false,
             saved_reference: None,
+            credential_request: None,
         };
         self.real_ssh_apply_host_prefs(&host.id, &mut prompt);
         self.real_ssh_finish_prompt_setup(prompt);
@@ -549,6 +595,7 @@ impl TermPierApp {
             focus_first: true,
             loading: false,
             saved_reference: None,
+            credential_request: None,
         };
         self.real_ssh_apply_host_prefs(&ws.config_host_id, &mut prompt);
         self.real_ssh_finish_prompt_setup(prompt);
@@ -578,16 +625,83 @@ impl TermPierApp {
             focus_first: true,
             loading: false,
             saved_reference: None,
+            credential_request: None,
         };
         self.real_ssh_apply_host_prefs(&ws.config_host_id, &mut prompt);
         self.real_ssh_finish_prompt_setup(prompt);
     }
 
+    /// M1-T11: the generation a login prompt is targeting. A reconnect prompt
+    /// will increment the existing workspace generation when submitted, so its
+    /// credential load is recorded against that same next generation.
+    fn credential_target_generation(&self, prompt: &AuthPromptUi) -> u64 {
+        match self
+            .real_ssh
+            .workspaces
+            .get(&prompt.workspace_id)
+            .map(|ws| ws.generation)
+        {
+            Some(current) if prompt.reconnect => current.saturating_add(1).max(1),
+            Some(current) => current,
+            None => self
+                .real_ssh
+                .retired_generations
+                .get(&prompt.workspace_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .max(1),
+        }
+    }
+
+    /// The ledger record for one exact credential request (if it still exists).
+    fn credential_operation(
+        &self,
+        kind: BackgroundOperationKind,
+        request_id: u64,
+    ) -> Option<BackgroundOperation> {
+        let request_id = crate::m1::ids::RequestId::new(request_id).ok()?;
+        self.runtime
+            .operation_ledger()
+            .operation_for_request(kind, request_id)
+            .cloned()
+    }
+
+    /// Locally abandons one credential operation so a late worker result can
+    /// no longer settle it or update any prompt/config target.
+    fn abandon_credential_operation(&mut self, kind: BackgroundOperationKind, request_id: u64) {
+        if let Some(operation) = self.credential_operation(kind, request_id) {
+            if operation.is_active() {
+                let _ = self
+                    .runtime
+                    .operation_ledger_mut()
+                    .cancel(&operation.operation_id);
+            }
+        }
+    }
+
     fn handle_credential_result(&mut self, ctx: &egui::Context, result: CredentialResult) {
         match result {
-            CredentialResult::Probe(status) => {
-                self.real_ssh.cred_status = Some(status.clone());
-                if let Err(reason) = status {
+            CredentialResult::Probe { request_id, result } => {
+                // The probe result is accepted only for the live request record
+                // created when the probe command was sent.
+                let Some(operation) =
+                    self.credential_operation(BackgroundOperationKind::CredentialProbe, request_id)
+                else {
+                    return;
+                };
+                if !operation.is_active() {
+                    return;
+                }
+                if !self
+                    .runtime
+                    .operation_ledger_mut()
+                    .finish(&operation.operation_id, result.is_ok())
+                {
+                    return;
+                }
+                self.real_ssh.cred_status = Some(result.clone());
+                if let Err(reason) = result {
                     if let Some(prompt) = self.real_ssh.auth_prompt.as_mut() {
                         if prompt.error.is_none() && !prompt.loading {
                             prompt.error = Some(format!(
@@ -599,16 +713,51 @@ impl TermPierApp {
                 }
             }
             CredentialResult::Loaded {
+                request_id,
                 host_id,
                 reference,
                 result,
             } => {
+                // A Load result is accepted only while its exact ledger record
+                // exists and is active. A cancelled/superseded prompt or a
+                // different target can never consume it.
+                let Some(operation) =
+                    self.credential_operation(BackgroundOperationKind::CredentialLoad, request_id)
+                else {
+                    return;
+                };
+                if !operation.is_active() {
+                    if let Some(prompt) = self.real_ssh.auth_prompt.as_mut() {
+                        if prompt.credential_request == Some(request_id) {
+                            prompt.loading = false;
+                            prompt.saved_reference = None;
+                            prompt.credential_request = None;
+                            prompt.error = Some(
+                                "已保存凭据的加载已失效或被取消；请重试或取消后重新打开登录。"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    return;
+                }
                 let matches_prompt = self.real_ssh.auth_prompt.as_ref().is_some_and(|p| {
                     p.loading
+                        && p.credential_request == Some(request_id)
                         && p.saved_reference.as_deref() == Some(reference.as_str())
                         && p.config_host_id == host_id
                 });
                 if !matches_prompt {
+                    let _ = self
+                        .runtime
+                        .operation_ledger_mut()
+                        .finish(&operation.operation_id, false);
+                    return;
+                }
+                if !self
+                    .runtime
+                    .operation_ledger_mut()
+                    .finish(&operation.operation_id, result.is_ok())
+                {
                     return;
                 }
                 let Some(mut prompt) = self.real_ssh.auth_prompt.take() else {
@@ -616,6 +765,7 @@ impl TermPierApp {
                 };
                 prompt.loading = false;
                 prompt.saved_reference = None;
+                prompt.credential_request = None;
                 match result {
                     Ok(Some(secret)) => {
                         self.real_ssh_submit_auth(ctx, prompt, Some(secret));
@@ -636,15 +786,54 @@ impl TermPierApp {
                 }
             }
             CredentialResult::Deleted {
+                request_id,
                 host_id,
                 reference,
                 result,
             } => {
+                // Results are bound to the exact active CredentialDelete
+                // record/request id. A stale reply for an already-cancelled,
+                // closed or otherwise finished delete is ignored entirely.
+                let Some(operation) = self
+                    .credential_operation(BackgroundOperationKind::CredentialDelete, request_id)
+                else {
+                    return;
+                };
+                if !operation.is_active() {
+                    return;
+                }
+                let mismatched_pending =
+                    self.real_ssh
+                        .pending_credential_deletes
+                        .iter()
+                        .any(|pending| {
+                            pending.request_id == request_id
+                                && (pending.host_id != host_id
+                                    || pending.credential_ref != reference)
+                        });
+                if mismatched_pending {
+                    let _ = self
+                        .runtime
+                        .operation_ledger_mut()
+                        .finish(&operation.operation_id, false);
+                    return;
+                }
+                if !self
+                    .runtime
+                    .operation_ledger_mut()
+                    .finish(&operation.operation_id, result.is_ok())
+                {
+                    return;
+                }
                 let pending_delete = self
                     .real_ssh
                     .pending_credential_deletes
                     .iter()
-                    .position(|p| p.host_id == host_id && p.credential_ref == reference)
+                    .position(|p| {
+                        p.request_id == request_id
+                            && p.host_id == host_id
+                            && p.credential_ref == reference
+                    })
                     .map(|index| self.real_ssh.pending_credential_deletes.remove(index));
                 if let Some(pending) = pending_delete {
                     if result.is_ok() {
@@ -939,6 +1128,11 @@ impl TermPierApp {
         mut prompt: AuthPromptUi,
         saved_secret: Option<Zeroizing<String>>,
     ) {
+        // Submitting the prompt supersedes any still-pending credential load:
+        // a late result must never be applied to the connection attempt.
+        if let Some(request_id) = prompt.credential_request.take() {
+            self.abandon_credential_operation(BackgroundOperationKind::CredentialLoad, request_id);
+        }
         let mut password = match saved_secret {
             Some(secret) => secret,
             None => Zeroizing::new(std::mem::take(&mut prompt.password)),
@@ -978,14 +1172,30 @@ impl TermPierApp {
         let (cols, rows) = self.real_ssh_initial_grid(ctx, &prompt.workspace_id);
         let request_id = self.next_ssh_request_id();
         let terminal_id = new_id("ssh-term");
+        let reopened_generation = self
+            .real_ssh
+            .retired_generations
+            .get(&prompt.workspace_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
         let generation = if let Some(ws) = self.real_ssh.workspaces.get_mut(&prompt.workspace_id) {
             if prompt.reconnect {
                 ws.generation = ws.generation.saturating_add(1).max(1);
             }
             ws.generation
         } else {
-            1
+            reopened_generation
         };
+        // Never reuse a generation that was already retired for this host, even
+        // after closing and reopening the workspace in the same process.
+        let watermark = self
+            .real_ssh
+            .retired_generations
+            .entry(prompt.workspace_id.clone())
+            .or_insert(0);
+        *watermark = (*watermark).max(generation);
         let reconnect = prompt.reconnect;
         if let Some(ws) = self.real_ssh.workspaces.get_mut(&prompt.workspace_id) {
             ws.status = SshStatus::Connecting;
@@ -1006,7 +1216,7 @@ impl TermPierApp {
                 host: prompt.host.clone(),
                 port: prompt.port,
                 username: prompt.username.clone(),
-                generation: 1,
+                generation,
                 status: SshStatus::Connecting,
                 terminal_requests: HashMap::new(),
                 pending_opens: HashMap::new(),
@@ -1113,8 +1323,20 @@ impl TermPierApp {
             self.real_ssh.cred_worker = Some(CredentialWorker::spawn());
         }
         if !self.real_ssh.cred_probed {
-            if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
-                worker.send(CredentialCommand::Probe);
+            let request_id = self.next_ssh_request_id();
+            let sent = self
+                .real_ssh
+                .cred_worker
+                .as_ref()
+                .is_some_and(|worker| worker.send(CredentialCommand::Probe { request_id }));
+            if sent {
+                if let Some(key) = OperationKey::credential_probe(request_id) {
+                    self.runtime.operation_ledger_mut().begin(
+                        key,
+                        BackgroundOperationKind::CredentialProbe,
+                        None,
+                    );
+                }
             }
             self.real_ssh.cred_probed = true;
         }
@@ -1198,6 +1420,22 @@ impl TermPierApp {
         self.runtime.operation_ledger()
     }
 
+    /// M1-T11: deterministic event entry using the exact same handler as
+    /// `poll_real_ssh`. Owned/late-event tests use it to prove that a stale
+    /// generation or request id cannot update another or a reopened workspace.
+    /// In the product, events reach this handler only from the SSH worker.
+    pub fn apply_ssh_event(&mut self, ctx: &egui::Context, event: SshEvent) {
+        self.handle_real_ssh_event(ctx, event);
+    }
+
+    /// M1-T11: deterministic credential-result entry using the same handler
+    /// as `poll_real_ssh`. Ownership tests use it to prove that a stale or
+    /// foreign worker result cannot settle a newer operation or update a
+    /// different prompt/config target.
+    pub fn apply_credential_result(&mut self, ctx: &egui::Context, result: CredentialResult) {
+        self.handle_credential_result(ctx, result);
+    }
+
     /// M1-T11: complete close lifecycle for one captured real workspace
     /// generation.
     ///
@@ -1214,6 +1452,14 @@ impl TermPierApp {
         if ws.generation != generation {
             return false;
         }
+        // Retire this generation: a later reopen of the same host must never
+        // reuse it, so late events from this closed connection have no target.
+        let watermark = self
+            .real_ssh
+            .retired_generations
+            .entry(host_id.to_string())
+            .or_insert(0);
+        *watermark = (*watermark).max(generation);
         let (Ok(wid), Ok(target_generation)) = (
             WorkspaceId::new(host_id),
             ConnectionGeneration::new(generation),
@@ -1249,7 +1495,14 @@ impl TermPierApp {
             .as_ref()
             .is_some_and(|prompt| prompt.workspace_id == host_id)
         {
-            self.real_ssh.auth_prompt = None;
+            if let Some(prompt) = self.real_ssh.auth_prompt.take() {
+                if let Some(request_id) = prompt.credential_request {
+                    self.abandon_credential_operation(
+                        BackgroundOperationKind::CredentialLoad,
+                        request_id,
+                    );
+                }
+            }
         }
         if self
             .real_ssh
@@ -1358,6 +1611,32 @@ impl TermPierApp {
             }
         }
         self.real_ssh.deletes.retain(|task| task.host_id != host_id);
+        // Confirmed credential deletions are owned by this host target; closing
+        // the workspace abandons their waits (the OS delete may already have
+        // happened, so the gate records OutcomeUnknown, never success).
+        let mut index = 0;
+        while index < self.real_ssh.pending_credential_deletes.len() {
+            if self.real_ssh.pending_credential_deletes[index].host_id == host_id {
+                let pending = self.real_ssh.pending_credential_deletes.remove(index);
+                let _ = self
+                    .submission_gate
+                    .settle_failure(&pending.operation_id, ErrorCategory::OutcomeUnknown);
+            } else {
+                index += 1;
+            }
+        }
+        if self
+            .real_ssh
+            .credential_forget
+            .as_ref()
+            .is_some_and(|dialog| dialog.host_id == host_id)
+        {
+            if let Some(dialog) = self.real_ssh.credential_forget.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
+        }
         self.real_ssh.monitor_hosts.remove(host_id);
         self.real_ssh.monitor_configs.remove(host_id);
         if self
@@ -1770,11 +2049,24 @@ impl TermPierApp {
                     // background so it is not left orphaned.
                     if let Some(old) = old_reference.filter(|old| old != &credential_ref) {
                         self.real_ssh_ensure_cred_worker();
-                        if let Some(worker) = self.real_ssh.cred_worker.as_ref() {
+                        let request_id = self.next_ssh_request_id();
+                        let sent = self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
                             worker.send(CredentialCommand::Delete {
-                                host_id: config_id,
-                                reference: old,
-                            });
+                                request_id,
+                                host_id: config_id.clone(),
+                                reference: old.clone(),
+                            })
+                        });
+                        if sent {
+                            if let Some(key) =
+                                OperationKey::request(&host_id, generation, request_id)
+                            {
+                                self.runtime.operation_ledger_mut().begin(
+                                    key,
+                                    BackgroundOperationKind::CredentialDelete,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -1829,7 +2121,8 @@ impl TermPierApp {
             | SshEvent::MonitorDockerStats { .. }
             | SshEvent::MonitorSignalResult { .. }
             | SshEvent::MonitorLogData { .. }
-            | SshEvent::MonitorLogFinished { .. }) => {
+            | SshEvent::MonitorLogFinished { .. }
+            | SshEvent::MonitorRefreshFinished { .. }) => {
                 self.real_monitor_on_event(event);
             }
         }
@@ -2010,6 +2303,71 @@ impl TermPierApp {
         self.dispatch_button_action(&action, Some(target), ctx);
     }
 
+    /// "关闭工作区" header button: dispatch the registered Button-only action
+    /// with the host and generation captured while the button was rendered.
+    fn dispatch_real_close_workspace_button(
+        &mut self,
+        host_id: &str,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        let action = super::static_action_id(crate::shortcuts::action_ids::WORKSPACE_CLOSE);
+        let target = super::ActionEntryTarget::ButtonRealCloseWorkspace {
+            host_id: host_id.to_string(),
+            generation,
+        };
+        self.dispatch_button_action(&action, Some(target), ctx);
+    }
+
+    /// Action executor for the registered `workspace.close` button action.
+    /// The captured host/generation is authoritative; a stale generation is
+    /// rejected by `close_real_workspace_for_generation` without touching a
+    /// newer connection or another workspace.
+    pub(super) fn perform_close_real_workspace(
+        &mut self,
+        entry: Option<&super::ActionEntryTarget>,
+    ) {
+        match entry {
+            Some(super::ActionEntryTarget::ButtonRealCloseWorkspace {
+                host_id,
+                generation,
+            }) => {
+                if !self.close_real_workspace_for_generation(host_id, *generation) {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "该工作区连接代际已变化或已关闭，本次未关闭任何工作区。".to_string(),
+                    );
+                }
+            }
+            Some(super::ActionEntryTarget::Menu(crate::menu::MenuAction::CloseWorkspace {
+                host_id,
+            })) => {
+                // The host-row menu captured this host id explicitly. Use the
+                // host's currently open real workspace generation; no active
+                // tab/host is consulted.
+                let Some(generation) = self
+                    .real_ssh
+                    .workspaces
+                    .get(host_id)
+                    .map(|ws| ws.generation)
+                else {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "该主机当前没有打开的真实 SSH 工作区，无需关闭。".to_string(),
+                    );
+                    return;
+                };
+                if !self.close_real_workspace_for_generation(host_id, generation) {
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "该工作区已关闭或代际已变化，本次未关闭任何工作区。".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn real_terminal_focused(&self) -> Option<(String, String)> {
         if let Some(active) = self.active_workspace_host() {
             if let Some((host, term)) = &self.real_ssh.focus {
@@ -2131,7 +2489,13 @@ impl TermPierApp {
             }
             return true;
         }
-        if self.real_ssh.auth_prompt.take().is_some() {
+        if let Some(prompt) = self.real_ssh.auth_prompt.take() {
+            if let Some(request_id) = prompt.credential_request {
+                self.abandon_credential_operation(
+                    BackgroundOperationKind::CredentialLoad,
+                    request_id,
+                );
+            }
             return true;
         }
         if let Some(dialog) = self.real_ssh.credential_forget.take() {
@@ -2263,20 +2627,40 @@ impl TermPierApp {
                         Ok(()) => match self.submission_gate.begin(&binding) {
                             SubmissionDecision::Started(operation_id) => {
                                 self.real_ssh_ensure_cred_worker();
+                                let request_id = self.next_ssh_request_id();
                                 let sent =
                                     self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
                                         worker.send(CredentialCommand::Delete {
+                                            request_id,
                                             host_id: dialog.host_id.clone(),
                                             reference: dialog.credential_ref.clone(),
                                         })
                                     });
                                 if sent {
+                                    let target_generation = self
+                                        .real_ssh
+                                        .workspaces
+                                        .get(&dialog.host_id)
+                                        .map(|ws| ws.generation)
+                                        .unwrap_or(1);
+                                    if let Some(key) = OperationKey::request(
+                                        &dialog.host_id,
+                                        target_generation,
+                                        request_id,
+                                    ) {
+                                        self.runtime.operation_ledger_mut().begin(
+                                            key,
+                                            BackgroundOperationKind::CredentialDelete,
+                                            None,
+                                        );
+                                    }
                                     self.confirm_gate.cancel(&token);
                                     self.real_ssh.pending_credential_deletes.push(
                                         PendingCredentialDeleteUi {
                                             host_id: dialog.host_id.clone(),
                                             credential_ref: dialog.credential_ref.clone(),
                                             operation_id,
+                                            request_id,
                                         },
                                     );
                                     self.set_notice(
@@ -2547,6 +2931,12 @@ impl TermPierApp {
                         });
                 });
             if prompt.method != previous_method {
+                if let Some(request_id) = prompt.credential_request.take() {
+                    self.abandon_credential_operation(
+                        BackgroundOperationKind::CredentialLoad,
+                        request_id,
+                    );
+                }
                 prompt.password.zeroize();
                 prompt.error = None;
                 prompt.saved_reference = None;
@@ -2561,7 +2951,14 @@ impl TermPierApp {
                 } else {
                     self.real_ssh_submit_auth(ctx, prompt, None);
                 }
-            } else if !cancel {
+            } else if cancel {
+                if let Some(request_id) = prompt.credential_request.take() {
+                    self.abandon_credential_operation(
+                        BackgroundOperationKind::CredentialLoad,
+                        request_id,
+                    );
+                }
+            } else {
                 self.real_ssh.auth_prompt = Some(prompt);
             }
         }
@@ -3189,6 +3586,7 @@ impl TermPierApp {
         let mut reconnect = false;
         let mut retry_open: Option<u64> = None;
         let mut independent = false;
+        let mut close_workspace_button = false;
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(header_rect)
@@ -3246,6 +3644,15 @@ impl TermPierApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(10.0);
+                    if ui
+                        .button("关闭工作区")
+                        .on_hover_text(
+                            "关闭此 SSH 工作区并取消其所属后台任务；其他工作区不受影响。",
+                        )
+                        .clicked()
+                    {
+                        close_workspace_button = true;
+                    }
                     match meta.status {
                         SshStatus::Interrupted { .. }
                         | SshStatus::Failed { .. }
@@ -3265,6 +3672,10 @@ impl TermPierApp {
                 });
             },
         );
+        if close_workspace_button {
+            self.dispatch_real_close_workspace_button(host_id, meta.generation, ui.ctx());
+            return;
+        }
         if let Some(term_id) = switch_to {
             if let Some(ws) = self.runtime.workspace_mut(host_id) {
                 ws.active_terminal = Some(term_id.clone());

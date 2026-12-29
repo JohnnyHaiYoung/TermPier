@@ -406,7 +406,6 @@ impl TermPierApp {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("设置").font(font_bold(22.0)).color(p.text));
-            let _ = chip(ui, p, "设置草稿 · 保存后生效", p.accent_text, p.accent_soft);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if small_icon_button(ui, p, "关闭", "关闭设置（Esc，不保存草稿）").clicked()
                 {
@@ -414,12 +413,7 @@ impl TermPierApp {
                 }
             });
         });
-        ui.label(
-            RichText::new("外观、终端字号、隐藏文件、布局恢复与可编辑快捷键。上述设置字段的修改仅写入草稿，点击“保存”后统一校验、持久化并应用；“恢复默认设置…”只重置草稿并需再次保存，“恢复默认布局”是独立即时操作。")
-                .font(font_ui(11.8))
-                .color(p.text_muted),
-        );
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let divider_y = ui.cursor().top();
         ui.painter().hline(
             ui.max_rect().x_range(),
@@ -444,19 +438,14 @@ impl TermPierApp {
                 ui.horizontal_wrapped(|ui| {
                     let _ = ui.add_enabled_ui(restore_prompt.is_none(), |ui| {
                         if secondary_button(ui, p, "恢复默认设置…")
-                            .on_hover_text("先弹出确认；确认后仅把全部设置项恢复为当前草稿的默认值，不会立即持久化或生效")
+                            .on_hover_text("恢复默认值到草稿，保存后生效")
                             .clicked()
                         {
                             request_restore_defaults = true;
                         }
                     });
-                    ui.label(
-                        RichText::new("只重置当前设置草稿的全部设置项；确认后仍需点击“保存”才生效。不删除连接、分组或布局。")
-                            .font(font_ui(11.2))
-                            .color(p.text_faint),
-                    );
                 });
-                if let Some(prompt) = restore_prompt {
+                if restore_prompt.is_some() {
                     ui.add_space(2.0);
                     Frame::new()
                         .fill(p.accent_soft)
@@ -472,10 +461,7 @@ impl TermPierApp {
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "确认后将当前草稿的全部设置项恢复为默认值（请求修订 {}）。确认只修改草稿，不会持久化或应用到有效配置；仍需点击“保存”才会生效。",
-                                        prompt.requested_revision()
-                                    ))
+                                    RichText::new("确认后将当前全部设置恢复为默认值。只修改草稿，仍需点击“保存”才会生效。")
                                     .font(font_ui(11.5))
                                     .color(p.text_muted),
                                 )
@@ -506,19 +492,14 @@ impl TermPierApp {
                             p.accent,
                             p.accent_text,
                         ),
-                        RestoreDefaultsFeedback::Stale {
-                            requested_at,
-                            current_revision,
-                        } => (
-                            format!(
-                                "恢复默认确认已失效（确认时修订 {requested_at}，当前修订 {current_revision}）；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
-                            ),
+                        RestoreDefaultsFeedback::Stale { .. } => (
+                            "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。".to_string(),
                             p.warn_soft,
                             p.warn,
                             p.warn,
                         ),
                         RestoreDefaultsFeedback::DifferentDraft => (
-                            "恢复默认确认不属于当前草稿；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
+                            "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
                                 .to_string(),
                             p.warn_soft,
                             p.warn,
@@ -694,7 +675,7 @@ impl TermPierApp {
                 });
                 ui.add(
                     egui::Label::new(
-                        RichText::new("以下为已实现动作的快捷键绑定：修改只写入草稿，点击“保存”后统一校验、持久化并驱动真实快捷键；取消、Esc 或关闭会丢弃草稿。按键须符合当前平台规则（普通键需 Ctrl／Alt，macOS 可为 Command；F1–F12 可单独使用），冲突、空按键或未注册动作保存时会定位报错并保留草稿。")
+                        RichText::new("当前平台快捷键。普通键需 Ctrl／Alt（macOS 可为 Command），F1–F12 可单独使用；保存时校验冲突与空按键。")
                             .font(font_ui(11.2))
                             .color(p.text_muted),
                     )
@@ -759,14 +740,6 @@ impl TermPierApp {
                     shortcut_bindings.remove(index);
                 }
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("快捷键与菜单、按钮共用同一动作注册表和可用性判断；仅列出已实现的动作。")
-                            .font(font_ui(11.0))
-                            .color(p.text_faint),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("界面字体：{}", self.fonts.summary())).font(font_ui(10.8)).color(p.text_faint));
                 ui.add_space(6.0);
@@ -825,12 +798,12 @@ impl TermPierApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("仅“保存”会提交当前设置草稿；取消、Esc 或关闭会丢弃草稿。")
+                    RichText::new("仅点击“保存”会应用并写入；取消、Esc 或关闭会丢弃未保存的更改。")
                         .font(font_ui(11.0))
                         .color(p.text_faint),
                 );
                 ui.label(
-                    RichText::new("设置保存在当前配置目录；正式与演示模式相互隔离。")
+                    RichText::new("保存至当前配置目录；正式与演示模式隔离。")
                         .font(font_ui(11.0))
                         .color(p.text_faint),
                 );

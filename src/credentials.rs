@@ -123,19 +123,35 @@ pub fn credential_ref(profile_dir: &str, host_id: &str, method_scope: &str) -> S
 }
 
 pub enum CredentialCommand {
-    Probe,
-    Load { host_id: String, reference: String },
-    Delete { host_id: String, reference: String },
+    Probe {
+        /// App request id echoed on the result for ownership matching.
+        request_id: u64,
+    },
+    Load {
+        request_id: u64,
+        host_id: String,
+        reference: String,
+    },
+    Delete {
+        request_id: u64,
+        host_id: String,
+        reference: String,
+    },
 }
 
 pub enum CredentialResult {
-    Probe(Result<(), String>),
+    Probe {
+        request_id: u64,
+        result: Result<(), String>,
+    },
     Loaded {
+        request_id: u64,
         host_id: String,
         reference: String,
         result: Result<Option<Zeroizing<String>>, String>,
     },
     Deleted {
+        request_id: u64,
         host_id: String,
         reference: String,
         result: Result<(), String>,
@@ -159,18 +175,31 @@ impl CredentialWorker {
             .spawn(move || {
                 while let Ok(cmd) = rx_cmd.recv() {
                     let result = match cmd {
-                        CredentialCommand::Probe => CredentialResult::Probe(availability()),
-                        CredentialCommand::Load { host_id, reference } => {
+                        CredentialCommand::Probe { request_id } => CredentialResult::Probe {
+                            request_id,
+                            result: availability(),
+                        },
+                        CredentialCommand::Load {
+                            request_id,
+                            host_id,
+                            reference,
+                        } => {
                             let r = load_secret(&reference);
                             CredentialResult::Loaded {
+                                request_id,
                                 host_id,
                                 reference,
                                 result: r,
                             }
                         }
-                        CredentialCommand::Delete { host_id, reference } => {
+                        CredentialCommand::Delete {
+                            request_id,
+                            host_id,
+                            reference,
+                        } => {
                             let r = delete_secret(&reference);
                             CredentialResult::Deleted {
+                                request_id,
                                 host_id,
                                 reference,
                                 result: r,

@@ -261,9 +261,6 @@ impl Runtime {
             applied_events: 0,
         };
         let wid = runtime_workspace_id(host_id);
-        // A re-opened workspace must not inherit ownership records from an
-        // earlier runtime that used the same host id.
-        self.operation_ledger.close_workspace(&wid);
         self.target_registry.unregister(&wid);
         self.target_registry
             .register(&wid, ConnectionGeneration::FIRST)

@@ -719,11 +719,15 @@ impl TestSshServer {
 
     /// Server-initiated whole-connection disconnect (sends SSH_MSG_DISCONNECT).
     pub fn disconnect_all(&self) {
-        let handle = {
+        // HashMap order is unspecified. After a workspace is reopened, old
+        // handles can still be present; disconnecting only values().next()
+        // could repeatedly pick a dead handle and never notify the live
+        // connection. Tear down every registered connection instead.
+        let handles: Vec<_> = {
             let st = self.state.lock().unwrap();
-            st.handles.values().next().map(|(h, _)| h.clone())
+            st.handles.values().map(|(h, _)| h.clone()).collect()
         };
-        if let Some(handle) = handle {
+        for handle in handles {
             let _ = self.rt.block_on(async move {
                 handle
                     .disconnect(

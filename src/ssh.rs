@@ -245,26 +245,43 @@ pub enum SshEvent {
     MonitorFast {
         host_id: String,
         generation: u64,
+        /// Request id of the MonitorRefresh that caused this completed sample,
+        /// when it was explicitly requested (periodic samples carry None).
+        request_id: Option<RequestId>,
         state: monitor::MonitorUpdateState,
         data: Option<monitor::MonitorFastData>,
     },
     MonitorProcesses {
         host_id: String,
         generation: u64,
+        request_id: Option<RequestId>,
         state: monitor::MonitorUpdateState,
         data: Option<monitor::MonitorProcessesData>,
     },
     MonitorSystem {
         host_id: String,
         generation: u64,
+        request_id: Option<RequestId>,
         state: monitor::MonitorUpdateState,
         data: Option<monitor::MonitorSystemData>,
     },
     MonitorContainers {
         host_id: String,
         generation: u64,
+        request_id: Option<RequestId>,
         state: monitor::MonitorUpdateState,
         data: Option<monitor::MonitorContainersData>,
+    },
+    /// A MonitorRefresh completed without producing a sample (for example the
+    /// monitor panel was hidden before a job could run). Successful refreshes
+    /// settle through the first tagged MonitorFast/Processes/System/Containers
+    /// event instead.
+    MonitorRefreshFinished {
+        host_id: String,
+        generation: u64,
+        request_id: RequestId,
+        ok: bool,
+        error: Option<String>,
     },
     MonitorDockerStats {
         host_id: String,
@@ -416,6 +433,7 @@ pub enum SshCommand {
     MonitorRefresh {
         host_id: String,
         generation: u64,
+        request_id: RequestId,
     },
     MonitorDockerStats {
         host_id: String,
@@ -715,7 +733,9 @@ enum ConnCommand {
         processes_expanded: bool,
         containers_expanded: bool,
     },
-    MonitorRefresh,
+    MonitorRefresh {
+        request_id: RequestId,
+    },
     MonitorDockerStats {
         request_id: RequestId,
     },
@@ -770,6 +790,7 @@ enum ConnEvent {
     MonitorDone {
         kind: monitor::MonitorKind,
         result: Result<monitor::ExecOutput, String>,
+        request_id: Option<RequestId>,
     },
 }
 
@@ -955,7 +976,9 @@ async fn worker_main(
                                 processes_expanded,
                                 containers_expanded,
                             }),
-                            SshCommand::MonitorRefresh { .. } => Some(ConnCommand::MonitorRefresh),
+                            SshCommand::MonitorRefresh { request_id, .. } => {
+                                Some(ConnCommand::MonitorRefresh { request_id })
+                            }
                             SshCommand::MonitorDockerStats { request_id, .. } => {
                                 Some(ConnCommand::MonitorDockerStats { request_id })
                             }
@@ -2606,6 +2629,11 @@ async fn run_connection(
     let mut active_deletes: HashMap<u64, Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
     let mut monitor_runtime = monitor::MonitorRuntime::new();
     let mut monitor_task: Option<tokio::task::JoinHandle<()>> = None;
+    // MonitorRefresh requests waiting for their first completed sample. Each
+    // refresh's request id is attached to (at most) one MonitorDone job/event
+    // so the UI can settle exactly the OperationId that issued it.
+    let mut monitor_refresh_queue: VecDeque<RequestId> = VecDeque::new();
+    let mut monitor_in_flight_refresh: Option<RequestId> = None;
     let mut active_logs: HashMap<u64, ActiveLogTask> = HashMap::new();
     let mut pending_transfers: VecDeque<TransferJob> = VecDeque::new();
     let mut active_transfers: HashMap<u64, ActiveTransfer> = HashMap::new();
@@ -2902,10 +2930,31 @@ async fn run_connection(
                                 task.abort();
                             }
                             monitor_runtime.in_flight = None;
+                            let cancelled = monitor_in_flight_refresh.take();
+                            for request_id in cancelled.into_iter().chain(monitor_refresh_queue.drain(..)) {
+                                let _ = event_tx.send(SshEvent::MonitorRefreshFinished {
+                                    host_id: host_id.clone(),
+                                    generation,
+                                    request_id,
+                                    ok: false,
+                                    error: Some("监控面板已隐藏，刷新请求已取消".to_string()),
+                                });
+                            }
                         }
                     }
-                    Some(ConnCommand::MonitorRefresh) => {
-                        monitor_runtime.refresh_now(std::time::Instant::now());
+                    Some(ConnCommand::MonitorRefresh { request_id }) => {
+                        if monitor_runtime.visible {
+                            monitor_runtime.refresh_now(std::time::Instant::now());
+                            monitor_refresh_queue.push_back(request_id);
+                        } else {
+                            let _ = event_tx.send(SshEvent::MonitorRefreshFinished {
+                                host_id: host_id.clone(),
+                                generation,
+                                request_id,
+                                ok: false,
+                                error: Some("监控面板当前不可见，未启动刷新".to_string()),
+                            });
+                        }
                     }
                     Some(ConnCommand::MonitorDockerStats { request_id }) => {
                         let h = Arc::clone(&handle);
@@ -3150,10 +3199,15 @@ async fn run_connection(
                             truncated,
                         });
                     }
-                    Some(ConnEvent::MonitorDone { kind, result }) => {
+                    Some(ConnEvent::MonitorDone {
+                        kind,
+                        result,
+                        request_id,
+                    }) => {
                         let now = std::time::Instant::now();
                         let now_ms = now_unix_ms();
                         let visible = monitor_runtime.visible;
+                        monitor_in_flight_refresh = None;
                         match kind {
                             monitor::MonitorKind::Fast => {
                                 let (state, data) = monitor_runtime.finish_fast(now, now_ms, result);
@@ -3161,6 +3215,7 @@ async fn run_connection(
                                     let _ = event_tx.send(SshEvent::MonitorFast {
                                         host_id: host_id.clone(),
                                         generation,
+                                        request_id,
                                         state,
                                         data,
                                     });
@@ -3173,6 +3228,7 @@ async fn run_connection(
                                     let _ = event_tx.send(SshEvent::MonitorProcesses {
                                         host_id: host_id.clone(),
                                         generation,
+                                        request_id,
                                         state,
                                         data,
                                     });
@@ -3185,6 +3241,7 @@ async fn run_connection(
                                     let _ = event_tx.send(SshEvent::MonitorSystem {
                                         host_id: host_id.clone(),
                                         generation,
+                                        request_id,
                                         state,
                                         data,
                                     });
@@ -3197,10 +3254,22 @@ async fn run_connection(
                                     let _ = event_tx.send(SshEvent::MonitorContainers {
                                         host_id: host_id.clone(),
                                         generation,
+                                        request_id,
                                         state,
                                         data,
                                     });
                                 }
+                            }
+                        }
+                        if !visible {
+                            if let Some(request_id) = request_id {
+                                let _ = event_tx.send(SshEvent::MonitorRefreshFinished {
+                                    host_id: host_id.clone(),
+                                    generation,
+                                    request_id,
+                                    ok: false,
+                                    error: Some("监控面板已隐藏，刷新结果已取消".to_string()),
+                                });
                             }
                         }
                     }
@@ -3366,6 +3435,8 @@ async fn run_connection(
                 if let Some(kind) = monitor_runtime.next_job(std::time::Instant::now()) {
                     let h = Arc::clone(&handle);
                     let tx = internal_tx.clone();
+                    let refresh_request = monitor_refresh_queue.pop_front();
+                    monitor_in_flight_refresh = refresh_request;
                     let task = tokio::spawn(async move {
                         let result = exec_monitor_capture(
                             h.as_ref(),
@@ -3375,7 +3446,13 @@ async fn run_connection(
                             monitor::MONITOR_MAX_STDERR,
                         )
                         .await;
-                        let _ = tx.send(ConnEvent::MonitorDone { kind, result }).await;
+                        let _ = tx
+                            .send(ConnEvent::MonitorDone {
+                                kind,
+                                result,
+                                request_id: refresh_request,
+                            })
+                            .await;
                     });
                     if let Some(old) = monitor_task.replace(task) {
                         old.abort();

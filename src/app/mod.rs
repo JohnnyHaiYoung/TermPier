@@ -457,6 +457,12 @@ pub(super) enum ActionEntryTarget {
         terminal_id: String,
         generation: u64,
     },
+    /// Real SSH workspace header "关闭工作区" button: close exactly this
+    /// captured host/connection generation after releasing its owned work.
+    ButtonRealCloseWorkspace {
+        host_id: String,
+        generation: u64,
+    },
     /// Pointer entry (right-click or a ⋯ button) that opens the context menu
     /// for the explicitly captured object and position.
     ContextMenu {
@@ -487,7 +493,7 @@ struct AppActionSpec {
 /// is deliberately absent: Ctrl+Shift+F is still routed to its honest
 /// "尚未实现" notice, but an action without a real executor must not be
 /// registered or offered in a savable shortcut draft.
-fn app_action_specs() -> [AppActionSpec; 7] {
+fn app_action_specs() -> [AppActionSpec; 8] {
     let shortcut = ActionTriggers::SHORTCUT;
     let shortcut_and_menu = ActionTriggers::SHORTCUT.union(ActionTriggers::MENU);
     let shortcut_and_button = ActionTriggers::SHORTCUT.union(ActionTriggers::BUTTON);
@@ -548,6 +554,14 @@ fn app_action_specs() -> [AppActionSpec; 7] {
             triggers: shortcut_and_button,
             windows_linux: &["Shift+F10"],
             macos: &["Shift+F10"],
+        },
+        AppActionSpec {
+            id: action_ids::WORKSPACE_CLOSE,
+            label: "关闭工作区",
+            description: "关闭该 SSH 工作区并取消其所属后台任务；其他工作区不受影响",
+            triggers: ActionTriggers::BUTTON.union(ActionTriggers::MENU),
+            windows_linux: &[],
+            macos: &[],
         },
     ]
 }
@@ -1692,6 +1706,7 @@ impl TermPierApp {
             action_ids::TERMINAL_PASTE => self.perform_paste_terminal_text(),
             action_ids::TERMINAL_INTERRUPT => self.perform_interrupt(),
             action_ids::CONTEXT_MENU_OPEN => self.perform_open_context_menu(entry, ctx),
+            action_ids::WORKSPACE_CLOSE => self.perform_close_real_workspace(entry),
             _ => {
                 // Menu-only registered actions carry their captured
                 // `MenuAction` payload in `entry` and execute the existing
@@ -2053,6 +2068,10 @@ impl TermPierApp {
                 // These ids route to the shared terminal.new/close kernels in
                 // `execute_registered_action`; the menu-only fallback never sees
                 // them.
+            }
+            MenuAction::CloseWorkspace { .. } => {
+                // Routed to the shared workspace.close kernel in
+                // `execute_registered_action`; never reached here.
             }
             MenuAction::NewGroup { kind, parent_id } => {
                 self.open_group_dialog(kind, None, parent_id);

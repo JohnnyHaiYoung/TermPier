@@ -618,7 +618,7 @@ fn corrupt_shortcut_json_falls_back_to_defaults_with_visible_warning_and_no_fals
 
     // The safe defaults still drive the real route: Ctrl+, opens settings.
     u.key(Key::Comma, ctrl_command());
-    assert!(u.visible("设置草稿 · 保存后生效"));
+    assert!(u.visible("恢复默认设置…"));
 }
 
 #[test]

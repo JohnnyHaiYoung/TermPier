@@ -186,6 +186,9 @@ pub enum MenuAction {
     OpenSshHost {
         id: String,
     },
+    CloseWorkspace {
+        host_id: String,
+    },
     CopyTerminal {
         host_id: String,
     },
@@ -317,6 +320,7 @@ impl MenuAction {
             MenuAction::MoveSshHost { .. } => action_ids::HOST_MOVE,
             MenuAction::OpenSshHost { .. } => action_ids::HOST_OPEN,
             MenuAction::DeleteSshHost { .. } => action_ids::HOST_DELETE,
+            MenuAction::CloseWorkspace { .. } => action_ids::WORKSPACE_CLOSE,
             MenuAction::CopyTerminal { .. } => action_ids::TERMINAL_NEW,
             MenuAction::CloseTerminal { .. } => action_ids::TERMINAL_CLOSE,
             MenuAction::CloseOtherTerminals { .. } => action_ids::TERMINAL_CLOSE_OTHERS,
@@ -616,6 +620,14 @@ pub fn build_menu(target: &MenuTarget, ctx: &MenuContext<'_>) -> Vec<MenuSection
                 MenuEntry::item("编辑主机配置…", MenuAction::EditSshHost { id: id.clone() }),
                 MenuEntry::item("移至分组…", MenuAction::MoveSshHost { id: id.clone() }),
             ]);
+            // Closes only the real SSH workspace opened for this captured
+            // host id (if any); other hosts and the config record stay.
+            sections.push(vec![MenuEntry::item(
+                "关闭工作区",
+                MenuAction::CloseWorkspace {
+                    host_id: id.clone(),
+                },
+            )]);
             // Always present; the host-delete condition (demo host vs real host)
             // is attached by attach_target_conditions and decided by
             // ActionRegistry::evaluate, not by this local branch.

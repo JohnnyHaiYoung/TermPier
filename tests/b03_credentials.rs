@@ -83,18 +83,25 @@ fn disabled_keyring_reports_reason_and_never_falls_back_to_plaintext() {
     // Background credential worker reports the same unavailable reason; it does
     // not create a file or keep an in-process cache.
     let worker = CredentialWorker::spawn();
-    assert!(worker.send(CredentialCommand::Probe));
+    assert!(worker.send(CredentialCommand::Probe { request_id: 1 }));
     let result = wait_credential(&worker, |result| {
-        matches!(result, CredentialResult::Probe(_))
+        matches!(result, CredentialResult::Probe { .. })
     });
     match result {
-        CredentialResult::Probe(Err(reason)) => assert!(
-            reason.contains("不可用") || reason.contains("系统"),
-            "{reason}"
-        ),
+        CredentialResult::Probe {
+            request_id,
+            result: Err(reason),
+        } => {
+            assert_eq!(request_id, 1);
+            assert!(
+                reason.contains("不可用") || reason.contains("系统"),
+                "{reason}"
+            );
+        }
         _ => panic!("expected explicit unavailable result"),
     }
     assert!(worker.send(CredentialCommand::Load {
+        request_id: 2,
         host_id: "h".into(),
         reference: reference.clone(),
     }));

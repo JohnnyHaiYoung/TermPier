@@ -257,8 +257,8 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
     let ids: Vec<&str> = registry.ids().map(ActionId::as_str).collect();
     assert_eq!(
         ids.len(),
-        41,
-        "7 shortcut/button actions + 34 real menu-only actions"
+        42,
+        "7 shortcut/button actions + 1 workspace.close button action + 34 real menu-only actions"
     );
     assert_eq!(
         &ids[..7],
@@ -277,17 +277,17 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
         assert!(definition.has_executor(), "{action} needs a real executor");
         assert!(
             definition.supports(ActionTrigger::Shortcut)
-                || definition.supports(ActionTrigger::Menu),
+                || definition.supports(ActionTrigger::Menu)
+                || definition.supports(ActionTrigger::Button),
             "{action} must be reachable from a real entry"
         );
     }
     let menu_only: Vec<&ActionId> = registry
         .ids()
         .filter(|action| {
-            !registry
-                .get(action)
-                .unwrap()
-                .supports(ActionTrigger::Shortcut)
+            let definition = registry.get(action).unwrap();
+            !definition.supports(ActionTrigger::Shortcut)
+                && !definition.supports(ActionTrigger::Button)
         })
         .collect();
     assert_eq!(menu_only.len(), 34);
@@ -296,6 +296,12 @@ fn registry_lists_only_implemented_actions_with_real_executors_and_platform_defa
         assert!(definition.supports(ActionTrigger::Menu));
         assert!(!definition.supports(ActionTrigger::Button));
     }
+    let close_workspace = id(action_ids::WORKSPACE_CLOSE);
+    let close_definition = registry.get(&close_workspace).unwrap();
+    assert!(close_definition.has_executor());
+    assert!(close_definition.supports(ActionTrigger::Button));
+    assert!(!close_definition.supports(ActionTrigger::Shortcut));
+    assert!(close_definition.supports(ActionTrigger::Menu));
     // The unimplemented find gesture cannot be registered, cannot be saved and
     // cannot be reached from any entry.
     assert_eq!(ShortcutAction::Find.action_id(), None);
@@ -586,7 +592,7 @@ fn real_keyboard_shortcut_dispatches_through_the_registered_executor_with_real_e
     // Ctrl+, really opens the settings draft through the registered executor.
     ui.key(Key::Comma, ctrl_command());
     assert!(
-        ui.visible("设置草稿 · 保存后生效"),
+        ui.visible("恢复默认设置…"),
         "settings did not open from the real shortcut; tail: {:?}",
         ui.labels.iter().rev().take(20).collect::<Vec<_>>()
     );
@@ -600,9 +606,9 @@ fn real_keyboard_shortcut_dispatches_through_the_registered_executor_with_real_e
 
     // Esc dismisses settings; the same shortcut dispatches a second time.
     ui.key(Key::Escape, Mods::default());
-    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    assert!(!ui.visible("恢复默认设置…"));
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings), 2);
     assert_eq!(
         ui.app
@@ -649,7 +655,7 @@ fn ime_composition_blocks_the_real_shortcut_and_the_registry_gate_agrees() {
     // the real shortcut must neither open settings nor reach the executor.
     ui.key(Key::Comma, ctrl_command());
     assert!(
-        !ui.visible("设置草稿 · 保存后生效"),
+        !ui.visible("恢复默认设置…"),
         "IME composition must suppress the real Ctrl+, shortcut"
     );
     assert!(
@@ -682,7 +688,7 @@ fn ime_composition_blocks_the_real_shortcut_and_the_registry_gate_agrees() {
     ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
     ui.settle();
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings), 1);
     let last = ui.app.action_dispatch_log().last().unwrap();
     assert_eq!(last.action, settings);
@@ -1028,7 +1034,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
     // same registered executor as Ctrl+,.
     ui.left_exact("设置");
     assert!(
-        ui.visible("设置草稿 · 保存后生效"),
+        ui.visible("恢复默认设置…"),
         "settings button did not open the window; tail: {:?}",
         ui.labels.iter().rev().take(24).collect::<Vec<_>>()
     );
@@ -1043,9 +1049,9 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
     // Esc dismisses the window (no action); the keyboard shortcut increments the
     // same executor counter of the same registered action.
     ui.key(Key::Escape, Mods::default());
-    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    assert!(!ui.visible("恢复默认设置…"));
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings), 2);
     {
         let last = ui.app.action_dispatch_log().last().unwrap();
@@ -1064,7 +1070,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
     ui.settle();
     ui.left_exact("设置");
     assert!(
-        !ui.visible("设置草稿 · 保存后生效"),
+        !ui.visible("恢复默认设置…"),
         "IME composition must suppress the settings button"
     );
     assert_eq!(ui.app.action_executor_runs(&settings), 2);
@@ -1077,7 +1083,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
     ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
     ui.settle();
     ui.left_exact("设置");
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings), 3);
     assert_eq!(
         ui.app.action_dispatch_log().last().unwrap().result,
@@ -1601,7 +1607,7 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
 #[test]
 fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unregistered() {
     let registry = default_application_action_registry();
-    assert_eq!(registry.len(), 41);
+    assert_eq!(registry.len(), 42);
     let samples: Vec<(&str, MenuAction)> = vec![
         (
             action_ids::GROUP_NEW,
@@ -1837,6 +1843,12 @@ fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unr
                 host_id: "host-1".into(),
             },
         ),
+        (
+            action_ids::WORKSPACE_CLOSE,
+            MenuAction::CloseWorkspace {
+                host_id: "host-1".into(),
+            },
+        ),
     ];
     let mut unique = std::collections::BTreeSet::new();
     for (expected, action) in &samples {
@@ -1856,8 +1868,8 @@ fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unr
     }
     assert_eq!(
         unique.len(),
-        36,
-        "36 real menu actions (34 menu-only + 2 shared with terminal.new/close) map to distinct ids"
+        37,
+        "37 real menu actions (34 menu-only + terminal.new + terminal.close + workspace.close) map to distinct ids"
     );
     let draft = registry.shortcut_draft(Platform::WindowsLinux);
     let shortcut_ids: Vec<&str> = draft.action_ids().map(ActionId::as_str).collect();
@@ -1878,7 +1890,6 @@ fn real_menu_actions_map_to_one_registered_definition_and_withdrawn_db_stays_unr
                 !shortcut_ids.contains(&action_id.as_str()),
                 "menu-only action {action_id} must not appear in the savable shortcut list"
             );
-            assert!(!definition.supports(ActionTrigger::Button));
         }
     }
     // Withdrawn database menu variants have no action id: they stay inert and

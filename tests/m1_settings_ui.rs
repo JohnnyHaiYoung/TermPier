@@ -226,7 +226,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     assert!(u.app.last_settings_saved().is_none());
 
     u.left_exact("设置");
-    assert!(u.visible("设置草稿 · 保存后生效"));
+    assert!(u.visible("恢复默认设置…"));
     assert!(!u.has("更改即时生效"));
     assert!(u.visible("保存"));
     assert!(u.visible("取消"));
@@ -296,7 +296,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
         u.app.settings_draft().is_none(),
         "success closes the draft session"
     );
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &expected);
     assert_eq!(stored(&run), expected);
     let event = u
@@ -340,7 +340,7 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     assert!(u.app.settings_draft().unwrap().dirty());
     u.left_exact("取消");
     assert!(u.app.settings_draft().is_none());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
@@ -364,7 +364,7 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     assert!(u.has("保存未生效"));
     u.key(Key::Escape, Mods::default());
     assert!(u.app.settings_draft().is_none());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert!(!u.has("保存未生效"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
@@ -387,7 +387,7 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     u.left_exact("显示隐藏文件（点文件）");
     u.left_exact("关闭");
     assert!(u.app.settings_draft().is_none());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
@@ -421,7 +421,7 @@ fn validation_failure_keeps_complete_draft_visible_without_persisting_then_retry
         u.app.settings_draft().is_some(),
         "failure keeps the window open"
     );
-    assert!(u.visible("设置草稿 · 保存后生效"));
+    assert!(u.visible("恢复默认设置…"));
     assert!(u.visible("保存"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
@@ -510,7 +510,7 @@ fn runtime_apply_failure_rolls_back_persistence_and_runtime_keeps_draft_and_emit
     u.left_exact("保存");
 
     assert!(u.app.settings_draft().is_some());
-    assert!(u.visible("设置草稿 · 保存后生效"));
+    assert!(u.visible("恢复默认设置…"));
     assert!(u.visible("保存"));
     assert_eq!(
         u.app.effective_settings(),
@@ -768,7 +768,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &Settings::default());
     assert_eq!(stored(&run), Settings::default());
     let event = u
@@ -851,7 +851,7 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert!(!u.has("确认恢复默认"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
@@ -880,7 +880,7 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
@@ -1009,7 +1009,7 @@ fn save_success_discards_unconfirmed_restore_defaults_confirmation() {
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
-    assert!(!u.visible("设置草稿 · 保存后生效"));
+    assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &expected);
     assert_eq!(stored(&run), expected);
     let event = u

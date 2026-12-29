@@ -944,7 +944,18 @@ fn ui_real_ssh_connect_records_owned_operations_and_close_releases_only_owned_wo
     assert!(u
         .app
         .close_real_workspace_for_generation(workspace_id.as_str(), 1));
-    assert!(u.app.background_operation_ledger().is_empty());
+    // Closing the workspace releases all of its records; the app-global
+    // credential-store probe is not owned by that workspace and remains.
+    assert!(u
+        .app
+        .background_operation_ledger()
+        .operations_for_workspace(&workspace_id)
+        .is_empty());
+    assert!(u
+        .app
+        .background_operation_ledger()
+        .iter()
+        .any(|op| op.kind == BackgroundOperationKind::CredentialProbe));
     assert!(!u
         .app
         .close_real_workspace_for_generation(workspace_id.as_str(), 1));

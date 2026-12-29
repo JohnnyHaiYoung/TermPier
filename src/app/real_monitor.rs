@@ -308,11 +308,21 @@ impl TermPierApp {
             SshEvent::MonitorFast {
                 host_id,
                 generation,
+                request_id,
                 state,
                 data,
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if let Some(request_id) = request_id {
+                    if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorRefresh,
+                            state.ok,
+                        );
+                    }
                 }
                 let ui = self.host_monitor_mut(&host_id, generation);
                 ui.fast.apply(generation, state, data);
@@ -320,11 +330,21 @@ impl TermPierApp {
             SshEvent::MonitorProcesses {
                 host_id,
                 generation,
+                request_id,
                 state,
                 data,
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if let Some(request_id) = request_id {
+                    if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorRefresh,
+                            state.ok,
+                        );
+                    }
                 }
                 let ui = self.host_monitor_mut(&host_id, generation);
                 ui.processes.apply(generation, state, data);
@@ -359,11 +379,21 @@ impl TermPierApp {
             SshEvent::MonitorSystem {
                 host_id,
                 generation,
+                request_id,
                 state,
                 data,
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if let Some(request_id) = request_id {
+                    if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorRefresh,
+                            state.ok,
+                        );
+                    }
                 }
                 let ui = self.host_monitor_mut(&host_id, generation);
                 ui.system.apply(generation, state, data);
@@ -371,14 +401,49 @@ impl TermPierApp {
             SshEvent::MonitorContainers {
                 host_id,
                 generation,
+                request_id,
                 state,
                 data,
             } => {
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
                 }
+                if let Some(request_id) = request_id {
+                    if let Some(key) = OperationKey::request(&host_id, generation, request_id) {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorRefresh,
+                            state.ok,
+                        );
+                    }
+                }
                 let ui = self.host_monitor_mut(&host_id, generation);
                 ui.containers.apply(generation, state, data);
+            }
+            SshEvent::MonitorRefreshFinished {
+                host_id,
+                generation,
+                request_id,
+                ok,
+                error,
+            } => {
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
+                let settled = OperationKey::request(&host_id, generation, request_id)
+                    .and_then(|key| {
+                        self.runtime.operation_ledger_mut().finish_request(
+                            &key,
+                            BackgroundOperationKind::MonitorRefresh,
+                            ok,
+                        )
+                    })
+                    .is_some();
+                if settled {
+                    if let Some(error) = error {
+                        self.set_notice(NoticeKind::Warn, format!("监控刷新未执行：{error}"));
+                    }
+                }
             }
             SshEvent::MonitorDockerStats {
                 host_id,
@@ -551,11 +616,22 @@ impl TermPierApp {
         else {
             return;
         };
-        if let Some(worker) = self.real_ssh.worker.as_ref() {
-            let _ = worker.send(SshCommand::MonitorRefresh {
+        let request_id = self.next_ssh_request_id();
+        let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
+            worker.send(SshCommand::MonitorRefresh {
                 host_id: host_id.to_string(),
                 generation,
-            });
+                request_id,
+            })
+        });
+        if sent {
+            if let Some(key) = OperationKey::request(host_id, generation, request_id) {
+                self.runtime.operation_ledger_mut().begin(
+                    key,
+                    BackgroundOperationKind::MonitorRefresh,
+                    None,
+                );
+            }
         }
     }
 

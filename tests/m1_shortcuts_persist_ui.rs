@@ -146,8 +146,7 @@ impl Ui {
     /// Scroll the settings modal until the editable shortcut section is in view.
     fn reveal_shortcuts(&mut self) {
         for _ in 0..40 {
-            if self.visible("打开设置") || self.has("以下为已实现动作的快捷键绑定")
-            {
+            if self.visible("打开设置") || self.has("当前平台快捷键") {
                 return;
             }
             self.tick(vec![
@@ -325,11 +324,11 @@ fn saved_bindings_drive_the_real_route_across_restart_and_unbound_or_disabled_ac
 
     // The rebound old default no longer fires; the saved chord does, through the registry.
     ui.key(Key::Comma, ctrl_command());
-    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    assert!(!ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 0);
     assert!(ui.app.action_dispatch_log().is_empty());
     ui.key(Key::K, ctrl_shift_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 1);
     {
         let last = ui.app.action_dispatch_log().last().unwrap();
@@ -372,9 +371,9 @@ fn saved_bindings_drive_the_real_route_across_restart_and_unbound_or_disabled_ac
     // Restart: the persisted bindings still drive the route.
     let mut restarted = Ui::new(run.clone());
     restarted.key(Key::Comma, ctrl_command());
-    assert!(!restarted.visible("设置草稿 · 保存后生效"));
+    assert!(!restarted.visible("恢复默认设置…"));
     restarted.key(Key::K, ctrl_shift_command());
-    assert!(restarted.visible("设置草稿 · 保存后生效"));
+    assert!(restarted.visible("恢复默认设置…"));
     assert_eq!(restarted.app.action_executor_runs(&settings_id), 1);
 }
 
@@ -387,7 +386,7 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     let settings_id = id("settings.open");
 
     ui.left_exact("设置");
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
     ui.reveal_shortcuts();
     assert!(
         ui.visible("打开设置"),
@@ -433,11 +432,11 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     let runs_before_route = ui.app.action_executor_runs(&settings_id);
     let log_len_before_route = ui.app.action_dispatch_log().len();
     ui.key(Key::Comma, ctrl_command());
-    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    assert!(!ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), runs_before_route);
     assert_eq!(ui.app.action_dispatch_log().len(), log_len_before_route);
     ui.key(Key::K, ctrl_shift_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
     assert_eq!(
         ui.app.action_executor_runs(&settings_id),
         runs_before_route + 1
@@ -454,10 +453,10 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     // default bindings keep working.
     let mut restarted = Ui::new(run.clone());
     restarted.key(Key::Comma, ctrl_command());
-    assert!(!restarted.visible("设置草稿 · 保存后生效"));
+    assert!(!restarted.visible("恢复默认设置…"));
     assert_eq!(restarted.app.action_executor_runs(&settings_id), 0);
     restarted.key(Key::K, ctrl_shift_command());
-    assert!(restarted.visible("设置草稿 · 保存后生效"));
+    assert!(restarted.visible("恢复默认设置…"));
     assert_eq!(restarted.app.action_executor_runs(&settings_id), 1);
     restarted.key(Key::Escape, Mods::default());
     restarted.key(Key::T, ctrl_shift_command());
@@ -515,7 +514,7 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
     ui.key(Key::Escape, Mods::default());
     assert!(ui.app.settings_draft().is_none());
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
 
     // ---- Platform legality: "Q" has no primary modifier on Windows/Linux.
     ui.reveal_shortcuts();
@@ -551,7 +550,7 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
     // Discard the invalid draft; defaults are still active for the real route.
     ui.key(Key::Escape, Mods::default());
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
 }
 
 #[test]
@@ -567,7 +566,7 @@ fn restore_default_settings_resets_shortcuts_in_draft_and_requires_explicit_save
 
     // Before any UI edit the persisted custom binding drives the real route.
     ui.key(Key::K, ctrl_shift_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 1);
 
     ui.left_exact("恢复默认设置…");
@@ -599,9 +598,9 @@ fn restore_default_settings_resets_shortcuts_in_draft_and_requires_explicit_save
 
     // The default route is back: Ctrl+, fires again; the old custom chord is gone.
     ui.key(Key::K, ctrl_shift_command());
-    assert!(!ui.visible("设置草稿 · 保存后生效"));
+    assert!(!ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 1);
     ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("设置草稿 · 保存后生效"));
+    assert!(ui.visible("保存"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 2);
 }
