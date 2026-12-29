@@ -2,7 +2,9 @@
 //! and a UTF-8 text editor with baseline conflict protection and Save As.
 
 use super::*;
-use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::errors::{
+    sanitize_text, ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision,
+};
 use crate::m1::ids::{ConnectionGeneration, OperationId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_ops::{
@@ -1152,7 +1154,7 @@ impl TermPierApp {
                     if let Some(summary) = &task.summary {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&summary.message)
+                                RichText::new(sanitize_text(&summary.message))
                                     .font(font_ui(10.8))
                                     .color(p.text_muted),
                             )
@@ -1161,7 +1163,7 @@ impl TermPierApp {
                         for failure in summary.failures.iter().take(4) {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("失败：{failure}"))
+                                    RichText::new(format!("失败：{}", sanitize_text(failure)))
                                         .font(font_ui(10.4))
                                         .color(p.danger),
                                 )
@@ -1171,7 +1173,7 @@ impl TermPierApp {
                         for skipped in summary.skipped.iter().take(2) {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("跳过：{skipped}"))
+                                    RichText::new(format!("跳过：{}", sanitize_text(skipped)))
                                         .font(font_ui(10.2))
                                         .color(p.warn),
                                 )
@@ -1183,7 +1185,9 @@ impl TermPierApp {
                             egui::Label::new(
                                 RichText::new(format!(
                                     "{} / {} 项 · {}",
-                                    task.done, task.total, task.current
+                                    task.done,
+                                    task.total,
+                                    sanitize_text(&task.current)
                                 ))
                                 .font(font_ui(10.5))
                                 .color(p.text_muted),
@@ -1307,10 +1311,10 @@ impl TermPierApp {
                             .desired_width(820.0),
                     );
                     if let Some(error) = editor.error.clone() {
-                        ui.add(egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
+                        ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
                     }
                     if let Some(notice) = editor.notice.clone() {
-                        ui.add(egui::Label::new(RichText::new(notice).font(font_ui(10.8)).color(p.warn)).wrap_mode(egui::TextWrapMode::Wrap));
+                        ui.add(egui::Label::new(RichText::new(sanitize_text(&notice)).font(font_ui(10.8)).color(p.warn)).wrap_mode(egui::TextWrapMode::Wrap));
                     }
                     if editor.saving {
                         ui.label(RichText::new("正在保存并复核远端…").font(font_ui(11.0)).color(p.warn));
@@ -1398,7 +1402,9 @@ impl TermPierApp {
                     if let Some(error) = save_as.error.clone() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(error).font(font_ui(11.0)).color(p.danger),
+                                RichText::new(sanitize_text(&error))
+                                    .font(font_ui(11.0))
+                                    .color(p.danger),
                             )
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
@@ -1715,7 +1721,7 @@ impl TermPierApp {
                         }
                     }
                     if let Some(error) = dialog.error.clone() {
-                        ui.add(egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
+                        ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
                     }
                     if pending {
                         ui.label(RichText::new("正在等待服务器结果…").font(font_ui(11.0)).color(p.warn));

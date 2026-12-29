@@ -4,7 +4,9 @@
 
 use super::widgets::chip;
 use super::*;
-use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::errors::{
+    sanitize_text, ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision,
+};
 use crate::m1::ids::{ConnectionGeneration, OperationId};
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::monitor::{
@@ -1013,7 +1015,7 @@ fn monitor_status_line<T>(
                 .unwrap_or_default();
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!("采样失效：{err}{retry}"))
+                    RichText::new(format!("采样失效：{}{retry}", sanitize_text(err)))
                         .font(font_ui(10.4))
                         .color(p.danger),
                 )
@@ -1101,7 +1103,7 @@ fn render_monitor_log(
             if let Some(err) = &log.error {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("日志异常：{err}"))
+                        RichText::new(format!("日志异常：{}", sanitize_text(err)))
                             .font(font_ui(10.2))
                             .color(p.danger),
                     )
@@ -1404,8 +1406,12 @@ fn render_monitor_processes(
     }
     if let Some(message) = &view.process_message {
         ui.add(
-            egui::Label::new(RichText::new(message).font(font_ui(10.4)).color(p.warn))
-                .wrap_mode(egui::TextWrapMode::Wrap),
+            egui::Label::new(
+                RichText::new(sanitize_text(message))
+                    .font(font_ui(10.4))
+                    .color(p.warn),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
         );
     }
 }
@@ -1469,7 +1475,7 @@ fn render_monitor_docker(
                 }
                 if let Some(err) = &view.docker_stats_error {
                     ui.label(
-                        RichText::new(format!("统计采集失败：{err}"))
+                        RichText::new(format!("统计采集失败：{}", sanitize_text(err)))
                             .font(font_ui(10.2))
                             .color(p.danger),
                     );
@@ -1817,7 +1823,11 @@ impl TermPierApp {
                         ui.label(RichText::new("TERM 已超时且进程仍存在；KILL 是另行确认的强制动作，不会自动发送。").font(font_ui(10.8)).color(p.warn));
                     }
                     if let Some(err) = dialog.error.clone() {
-                        ui.label(RichText::new(err).font(font_ui(11.0)).color(p.danger));
+                        ui.label(
+                        RichText::new(sanitize_text(&err))
+                            .font(font_ui(11.0))
+                            .color(p.danger),
+                    );
                     }
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {

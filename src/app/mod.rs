@@ -40,7 +40,7 @@ use crate::m1::actions::{
 };
 use crate::m1::data_protection::DataProtectionError;
 use crate::m1::errors::{
-    AppError, ConfirmationGate, ErrorCategory, ErrorPresentation, SubmissionGate,
+    sanitize_text, AppError, ConfirmationGate, ErrorCategory, ErrorPresentation, SubmissionGate,
 };
 use crate::m1::secret_audit::{sanitize_error_text, sanitize_log_text};
 use crate::m1::settings::{
@@ -1014,8 +1014,11 @@ impl TermPierApp {
     // ------------------------------------------------------------------ helpers
 
     pub(super) fn set_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        // T17: every notice text goes through the shared M1 redaction layer
+        // before storage; this also covers all existing set_notice call sites.
+        let text = sanitize_text(&text.into());
         self.notice = Some(Notice {
-            text: text.into(),
+            text,
             kind,
             expires_at: Instant::now() + Duration::from_millis(4800),
             error: None,
@@ -1025,7 +1028,7 @@ impl TermPierApp {
     /// Show a warning toast from a classified error: summary + next step only.
     /// Technical detail stays sanitized and collapsed inside the AppError.
     pub(super) fn set_app_error_notice(&mut self, error: AppError) {
-        let text = format!("{} {}", error.summary(), error.next_step());
+        let text = sanitize_text(&format!("{} {}", error.summary(), error.next_step()));
         self.notice = Some(Notice {
             text,
             kind: NoticeKind::Warn,

@@ -2,6 +2,7 @@
 
 use super::widgets::*;
 use super::{NoticeKind, TermPierApp};
+use crate::m1::errors::sanitize_text;
 use crate::menu::{build_menu, MenuAction, MenuTarget};
 use crate::model::*;
 use crate::theme::*;
@@ -195,7 +196,7 @@ impl TermPierApp {
                                 ui.set_width(width - 8.0);
                                 ui.add(
                                     Label::new(
-                                        RichText::new(header)
+                                        RichText::new(sanitize_text(&header))
                                             .font(font_ui(10.8))
                                             .color(p.text_faint),
                                     )
@@ -215,7 +216,7 @@ impl TermPierApp {
                                     if flat_menu_row(
                                         ui,
                                         p,
-                                        &entry.label,
+                                        &sanitize_text(&entry.label),
                                         entry.shortcut.as_deref(),
                                         true,
                                         entry.danger,
@@ -243,7 +244,7 @@ impl TermPierApp {
                                                 ui.set_width(width - 22.0);
                                                 ui.add(
                                                     Label::new(
-                                                        RichText::new(reason)
+                                                        RichText::new(sanitize_text(reason))
                                                             .font(font_ui(10.3))
                                                             .color(p.text_faint),
                                                     )
@@ -275,7 +276,10 @@ impl TermPierApp {
             NoticeKind::Success => (p.ok, p.text),
             NoticeKind::Warn => (p.warn, p.text),
         };
-        let text = notice.text.clone();
+        // Defense in depth at the direct-draw boundary: notices are sanitized
+        // on set_notice, but the startup notice and any future direct assignment
+        // bypass it, so toast rendering redacts again before RichText::new.
+        let text = sanitize_text(&notice.text);
         let kind = notice.kind;
         let shadow = Shadow {
             offset: [0, 8],

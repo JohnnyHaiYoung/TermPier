@@ -18,7 +18,7 @@ use crate::credentials::{
 };
 use crate::host_tools::{self, ImportPreview};
 use crate::m1::errors::{
-    ConfirmBinding, ConfirmToken, ErrorCategory, OperationState, SubmissionDecision,
+    sanitize_text, ConfirmBinding, ConfirmToken, ErrorCategory, OperationState, SubmissionDecision,
 };
 use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
 use crate::m1::task_ownership::{
@@ -2587,8 +2587,12 @@ impl TermPierApp {
                     );
                     if let Some(error) = dialog.error.clone() {
                         ui.add(
-                            egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger))
-                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            egui::Label::new(
+                                RichText::new(sanitize_text(&error))
+                                    .font(font_ui(11.0))
+                                    .color(p.danger),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
                     ui.add_space(6.0);
@@ -2895,7 +2899,7 @@ impl TermPierApp {
                             if let Some(err) = &prompt.error {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(format!("⚠ {err}"))
+                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
                                         .font(font_ui(12.0))
                                         .color(p.danger),
                                 );
@@ -3364,7 +3368,11 @@ impl TermPierApp {
                                 }
                             });
                             if let Some(err) = &dialog.error {
-                                ui.label(RichText::new(format!("⚠ {err}")).font(font_ui(12.0)).color(p.danger));
+                                ui.label(
+                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
+                                        .font(font_ui(12.0))
+                                        .color(p.danger),
+                                );
                             }
                             if let Some(preview) = &dialog.preview {
                                 ui.add_space(4.0);
@@ -3481,7 +3489,11 @@ impl TermPierApp {
                             ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(f32::INFINITY));
                             ui.checkbox(&mut dialog.ack, "我已了解地址等元数据也可能敏感，确认导出到该文件");
                             if let Some(err) = &dialog.error {
-                                ui.label(RichText::new(format!("⚠ {err}")).font(font_ui(12.0)).color(p.danger));
+                                ui.label(
+                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
+                                        .font(font_ui(12.0))
+                                        .color(p.danger),
+                                );
                             }
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -3714,7 +3726,7 @@ impl TermPierApp {
                 |ui| {
                     ui.set_clip_rect(alert_rect);
                     ui.label(
-                        RichText::new(format!("无法打开终端：{}", failure.reason))
+                        RichText::new(format!("无法打开终端：{}", sanitize_text(&failure.reason)))
                             .font(font_ui(11.8))
                             .color(p.danger),
                     );

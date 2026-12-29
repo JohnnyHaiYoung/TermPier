@@ -2,7 +2,9 @@
 //! in-panel task progress/controls. All network/file IO stays in the worker.
 
 use super::*;
-use crate::m1::errors::{ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision};
+use crate::m1::errors::{
+    sanitize_text, ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision,
+};
 use crate::m1::ids::ConnectionGeneration;
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationCancelOutcome, OperationKey};
 use crate::sftp_transfer::{
@@ -778,7 +780,7 @@ impl TermPierApp {
                     if !task.message.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&task.message)
+                                RichText::new(sanitize_text(&task.message))
                                     .font(font_ui(10.8))
                                     .color(p.text_muted),
                             )
@@ -788,7 +790,7 @@ impl TermPierApp {
                     for failure in task.failures.iter().take(4) {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("失败：{failure}"))
+                                RichText::new(format!("失败：{}", sanitize_text(failure)))
                                     .font(font_ui(10.4))
                                     .color(p.danger),
                             )
@@ -798,7 +800,7 @@ impl TermPierApp {
                     for warning in task.warnings.iter().take(2) {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("提示：{warning}"))
+                                RichText::new(format!("提示：{}", sanitize_text(warning)))
                                     .font(font_ui(10.2))
                                     .color(p.warn),
                             )
@@ -912,7 +914,11 @@ impl TermPierApp {
                     ui.label(RichText::new("同名目标不会被静默覆盖：将逐项询问 覆盖 / 改名保存 / 跳过。").font(font_ui(10.8)).color(p.warn));
                     if let Some(error) = dialog.error.clone() {
                         ui.add(
-                            egui::Label::new(RichText::new(error).font(font_ui(11.0)).color(p.danger))
+                            egui::Label::new(
+                            RichText::new(sanitize_text(&error))
+                                .font(font_ui(11.0))
+                                .color(p.danger),
+                        )
                                 .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }

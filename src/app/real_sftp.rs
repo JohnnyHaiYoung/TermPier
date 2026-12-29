@@ -4,6 +4,7 @@
 
 use super::widgets::*;
 use super::*;
+use crate::m1::errors::sanitize_text;
 use crate::m1::task_ownership::{BackgroundOperationKind, OperationKey};
 use crate::menu::MenuTarget;
 use crate::ssh::{RequestId, SftpEntry, SftpEntryKind, SftpErrorKind, SshCommand, SshStatus};
@@ -654,7 +655,10 @@ impl TermPierApp {
                             ui.set_width((ui.available_width() - 10.0).max(80.0));
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("⚠ {}", error.reason))
+                                    RichText::new(format!(
+                                        "⚠ {}",
+                                        sanitize_text(&error.reason)
+                                    ))
                                         .font(font_ui(11.0))
                                         .color(p.danger),
                                 )
