@@ -122,9 +122,47 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
-    fn text(&mut self, text: &str) {
-        self.tick(vec![Event::Text(text.into())]);
-        self.settle();
+    /// Click a control (e.g. the row's `+`) on the same visual line as the
+    /// Chinese action-name label. H5 rows no longer expose action ids or
+    /// per-row TextEdits.
+    fn click_row_control(&mut self, row_label: &str, control: &str) {
+        let row = self.find_exact(row_label);
+        let pos = self
+            .labels
+            .iter()
+            .rev()
+            .find(|(text, pos)| text == control && (pos.y - row.y).abs() < 18.0 && pos.x > row.x)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing row control {control} for {row_label}; visible: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                )
+            })
+            .1;
+        self.click(pos, Btn::Primary);
+    }
+
+    /// Click the inline × immediately to the right of a binding pill.
+    fn click_delete_for_binding(&mut self, binding: &str) {
+        let key = self.find_exact(binding);
+        let pos = self
+            .labels
+            .iter()
+            .filter(|(text, pos)| text == "×" && (pos.y - key.y).abs() < 16.0 && pos.x > key.x)
+            .min_by(|(_, a), (_, b)| {
+                (a.x - key.x)
+                    .abs()
+                    .partial_cmp(&(b.x - key.x).abs())
+                    .unwrap()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing inline × for binding {binding}; visible: {:?}",
+                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
+                )
+            })
+            .1;
+        self.click(pos, Btn::Primary);
     }
 
     fn key(&mut self, key: Key, modifiers: Mods) {
@@ -145,54 +183,13 @@ impl Ui {
 
     /// Scroll the settings modal until the editable shortcut section is in view.
     fn reveal_shortcuts(&mut self) {
-        for _ in 0..40 {
-            if self.visible("打开设置") || self.has("当前平台快捷键") {
-                return;
-            }
-            self.tick(vec![
-                Event::PointerMoved(pos2(720.0, 450.0)),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -320.0),
-                    modifiers: Mods::default(),
-                },
-            ]);
-            self.settle();
+        if self.visible("打开设置") {
+            return;
         }
-        panic!(
-            "could not scroll to the shortcut editor; tail: {:?}",
-            self.labels.iter().rev().take(40).collect::<Vec<_>>()
-        );
-    }
-
-    /// Focus the shortcut text field showing `old`, select its content and type
-    /// `new` through the real egui TextEdit event path.
-    fn replace_text(&mut self, old: &str, new: &str) {
-        let pos = self.find_exact(old);
-        self.click(pos, Btn::Primary);
-        self.key(Key::A, ctrl_command());
-        self.text(new);
-    }
-
-    /// Wheel the settings scroll area further down until the exact label is
-    /// painted inside the visible clip rect.
-    fn scroll_until_visible(&mut self, text: &str) {
-        for _ in 0..40 {
-            if self.labels.iter().any(|(label, _)| label == text) {
-                return;
-            }
-            self.tick(vec![
-                Event::PointerMoved(pos2(720.0, 450.0)),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0.0, -220.0),
-                    modifiers: Mods::default(),
-                },
-            ]);
-            self.settle();
-        }
-        panic!(
-            "could not scroll to shortcut text {text:?}; tail: {:?}",
+        self.left_exact("快捷键");
+        assert!(
+            self.visible("打开设置"),
+            "H5 shortcut page did not open; tail: {:?}",
             self.labels.iter().rev().take(40).collect::<Vec<_>>()
         );
     }
@@ -390,32 +387,67 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     ui.reveal_shortcuts();
     assert!(
         ui.visible("打开设置"),
-        "shortcut editor row should be visible"
+        "H5 shortcut row should show the Chinese action label"
     );
     assert!(
         ui.visible("Ctrl+,"),
-        "current binding must be shown in its editor"
+        "current binding should be a compact clickable capsule"
     );
-    ui.replace_text("Ctrl+,", "Ctrl+Shift+K");
-    assert!(ui.visible("Ctrl+Shift+K"));
+    // H5 compact rows never expose raw registry action ids.
+    for binding in &defaults.bindings {
+        assert!(
+            !ui.has(&binding.action_id),
+            "internal action id {} leaked into visible shortcut UI",
+            binding.action_id
+        );
+    }
+    assert!(!ui.has("settings.open"));
+    assert!(!ui.has("添加绑定"));
+
+    // Inline × removes the default binding from the shared draft only.
+    ui.click_delete_for_binding("Ctrl+,");
+    assert!(!ui.visible("Ctrl+,"), "inline × must remove the capsule");
+    assert!(ui.visible("未设置"));
     {
         let draft = ui.app.settings_draft().unwrap();
-        let binding = draft
+        assert!(draft
             .draft()
             .shortcuts
             .bindings
             .iter()
-            .find(|binding| binding.action_id == "settings.open")
-            .unwrap();
-        assert_eq!(binding.keys, "Ctrl+Shift+K");
-        assert!(draft.dirty(), "the edited binding must dirty the draft");
+            .all(|binding| binding.action_id != "settings.open"));
+        assert!(draft.dirty(), "inline delete must dirty the shared draft");
     }
     assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
     assert_eq!(
         persisted_shortcuts(&run),
         None,
-        "draft edit must not persist"
+        "inline delete must not persist before save"
     );
+
+    // The trailing + starts capture; the displayed text tells the user how
+    // to cancel with Esc. Pressing the actual chord adds an enabled capsule
+    // to the same draft and clears capture.
+    ui.click_row_control("打开设置", "+");
+    assert!(ui.visible("按下新快捷键… Esc 取消"));
+    ui.key(Key::K, ctrl_shift_command());
+    assert!(ui.visible("Ctrl+Shift+K"));
+    assert!(!ui.visible("按下新快捷键… Esc 取消"));
+    {
+        let draft = ui.app.settings_draft().unwrap();
+        let bindings: Vec<_> = draft
+            .draft()
+            .shortcuts
+            .bindings
+            .iter()
+            .filter(|binding| binding.action_id == "settings.open")
+            .collect();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].keys, "Ctrl+Shift+K");
+        assert!(bindings[0].enabled);
+    }
+    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
+    assert_eq!(persisted_shortcuts(&run), None);
 
     ui.left_exact("保存");
     assert!(ui.app.settings_draft().is_none());
@@ -428,11 +460,12 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
         saved
     );
 
-    // The old default chord no longer fires; the saved chord does, through the registry.
+    // The deleted Ctrl+, no longer fires; the captured key does through the
+    // real registry route.
     let runs_before_route = ui.app.action_executor_runs(&settings_id);
     let log_len_before_route = ui.app.action_dispatch_log().len();
     ui.key(Key::Comma, ctrl_command());
-    assert!(!ui.visible("恢复默认设置…"));
+    assert!(!ui.visible("保存"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), runs_before_route);
     assert_eq!(ui.app.action_dispatch_log().len(), log_len_before_route);
     ui.key(Key::K, ctrl_shift_command());
@@ -449,14 +482,14 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     }
     ui.key(Key::Escape, Mods::default());
 
-    // Restart: the saved binding is loaded and still drives the route; other
-    // default bindings keep working.
+    // Restart: the saved binding is loaded and still drives the route; an
+    // untouched default binding keeps working.
     let mut restarted = Ui::new(run.clone());
     restarted.key(Key::Comma, ctrl_command());
-    assert!(!restarted.visible("恢复默认设置…"));
+    assert!(!restarted.visible("保存"));
     assert_eq!(restarted.app.action_executor_runs(&settings_id), 0);
     restarted.key(Key::K, ctrl_shift_command());
-    assert!(restarted.visible("恢复默认设置…"));
+    assert!(restarted.visible("保存"));
     assert_eq!(restarted.app.action_executor_runs(&settings_id), 1);
     restarted.key(Key::Escape, Mods::default());
     restarted.key(Key::T, ctrl_shift_command());
@@ -471,15 +504,105 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
     let defaults = default_application_shortcuts(Platform::current());
     let mut ui = Ui::new(run.clone());
 
-    // ---- Global conflict: terminal.copy -> Ctrl+Shift+T (terminal.new default).
     ui.left_exact("设置");
     ui.reveal_shortcuts();
-    ui.scroll_until_visible("Ctrl+Shift+C");
-    ui.replace_text("Ctrl+Shift+C", "Ctrl+Shift+T");
+
+    // ---- H5 capture rejects a chord already owned by another action before
+    // it can enter the shared draft. Only Chinese action names are shown.
+    ui.click_row_control("复制终端所选文本", "+");
+    assert!(ui.visible("按下新快捷键… Esc 取消"));
+    ui.key(Key::T, ctrl_shift_command());
+    assert!(
+        ui.has("已分配给“同主机新终端（复制终端）”"),
+        "conflict error should name the owning action in Chinese; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(!ui.visible("按下新快捷键… Esc 取消"));
+    assert_eq!(
+        ui.labels
+            .iter()
+            .filter(|(label, _)| label == "Ctrl+Shift+T")
+            .count(),
+        1,
+        "conflicting capture must not add a duplicate capsule"
+    );
+    assert!(!ui.has("terminal.copy"));
+    assert!(!ui.has("terminal.new"));
+    {
+        let draft = ui.app.settings_draft().unwrap();
+        assert_eq!(draft.draft().shortcuts, defaults);
+        assert!(
+            !draft.dirty(),
+            "rejected capture must not change the shared draft"
+        );
+        assert!(draft.errors().is_empty());
+    }
+    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
+    assert_eq!(persisted_shortcuts(&run), None);
+    assert!(ui.app.last_settings_saved().is_none());
+
+    // ---- H5 capture rejects a platform-illegal plain letter immediately,
+    // keeping the existing Ctrl+, binding and draft intact.
+    ui.click_row_control("打开设置", "+");
+    assert!(ui.visible("按下新快捷键… Esc 取消"));
+    ui.key(Key::K, Mods::default());
+    assert!(
+        ui.has("不符合当前平台规则"),
+        "platform legality error must be visible; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(ui.has("Ctrl+/Alt") || ui.has("Ctrl／Alt"));
+    assert!(!ui.visible("按下新快捷键… Esc 取消"));
+    assert_eq!(
+        ui.labels
+            .iter()
+            .filter(|(label, _)| label == "Ctrl+,")
+            .count(),
+        1,
+        "illegal capture must keep the original capsule unchanged"
+    );
+    {
+        let draft = ui.app.settings_draft().unwrap();
+        assert_eq!(draft.draft().shortcuts, defaults);
+        assert!(!draft.dirty());
+    }
+    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
+    assert_eq!(persisted_shortcuts(&run), None);
+
+    // ---- A subsequent valid capture clears the old error and adds only to
+    // the draft; cancelling the window discards it and restores saved bindings.
+    ui.click_row_control("打开设置", "+");
+    ui.key(Key::K, ctrl_shift_command());
+    assert!(ui.visible("Ctrl+Shift+K"));
+    assert!(!ui.has("不符合当前平台规则"));
+    assert_eq!(persisted_shortcuts(&run), None);
+    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
+    ui.key(Key::Escape, Mods::default());
+    assert!(ui.app.settings_draft().is_none());
+    ui.key(Key::Comma, ctrl_command());
+    assert!(ui.visible("保存"));
+    ui.reveal_shortcuts();
+    assert!(ui.visible("Ctrl+,"));
+    assert!(!ui.visible("Ctrl+Shift+K"));
+
+    // ---- Save-time validation remains the defense in depth: a conflicting
+    // snapshot injected into the real draft must fail before persistence, keep
+    // the full draft open, and show located sanitized detail without raw IDs.
+    ui.app
+        .settings_draft_mut()
+        .unwrap()
+        .draft_mut()
+        .shortcuts
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.action_id == "terminal.copy")
+        .unwrap()
+        .keys = "Ctrl+Shift+T".to_string();
+    ui.settle();
     ui.left_exact("保存");
     assert!(
         ui.app.settings_draft().is_some(),
-        "a conflict must keep the modal and the draft open"
+        "a conflict must keep the modal and complete draft open"
     );
     assert!(ui.has("保存未生效"));
     assert!(ui.has("冲突"));
@@ -488,6 +611,9 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
         "the located field path must be visible; tail: {:?}",
         ui.labels.iter().rev().take(30).collect::<Vec<_>>()
     );
+    assert!(ui.has("技术详情（已脱敏）"));
+    assert!(!ui.has("terminal.copy"));
+    assert!(!ui.has("terminal.new"));
     {
         let draft = ui.app.settings_draft().unwrap();
         assert!(draft.last_failure().is_some());
@@ -510,47 +636,8 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
     assert_eq!(persisted_shortcuts(&run), None);
     assert!(ui.app.last_settings_saved().is_none());
 
-    // Esc discards the conflicted draft; defaults still drive the route.
     ui.key(Key::Escape, Mods::default());
     assert!(ui.app.settings_draft().is_none());
-    ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("保存"));
-
-    // ---- Platform legality: "Q" has no primary modifier on Windows/Linux.
-    ui.reveal_shortcuts();
-    ui.scroll_until_visible("Ctrl+,");
-    ui.replace_text("Ctrl+,", "Q");
-    ui.left_exact("保存");
-    assert!(ui.app.settings_draft().is_some());
-    assert!(ui.has("保存未生效"));
-    assert!(ui.has("不符合当前平台规则"));
-    assert!(ui.has("shortcuts.bindings["));
-    assert!(ui.app.settings_draft().unwrap().dirty());
-    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
-    assert_eq!(persisted_shortcuts(&run), None);
-    assert!(ui.app.last_settings_saved().is_none());
-
-    // ---- Unparseable tail: SettingsDraft structural validation owns this and
-    // reports the same located field.
-    ui.replace_text("Q", "Ctrl+");
-    ui.left_exact("保存");
-    assert!(ui.app.settings_draft().is_some());
-    assert!(ui.has("保存未生效"));
-    assert!(ui.has("shortcuts.bindings["));
-    {
-        let draft = ui.app.settings_draft().unwrap();
-        assert!(draft
-            .errors()
-            .iter()
-            .any(|issue| issue.field.starts_with("shortcuts.bindings[")));
-    }
-    assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
-    assert_eq!(persisted_shortcuts(&run), None);
-
-    // Discard the invalid draft; defaults are still active for the real route.
-    ui.key(Key::Escape, Mods::default());
-    ui.key(Key::Comma, ctrl_command());
-    assert!(ui.visible("保存"));
 }
 
 #[test]

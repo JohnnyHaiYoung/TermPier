@@ -178,6 +178,27 @@ impl Ui {
         self.settle();
     }
 
+    /// Click the standard title-bar close (X) control of an egui Window.
+    /// The close icon is painted with strokes, so locate it from the window
+    /// rectangle remembered by egui and the title label's vertical center.
+    fn click_window_close(&mut self, window_id: &str, title: &str) {
+        let title_y = self.find(title).y;
+        let area = self
+            .ctx
+            .memory(|memory| memory.area_rect(egui::Id::new(window_id)))
+            .expect("modal window area should be remembered");
+        // egui's remembered area rectangle includes the window shadow, so the
+        // title-bar button sits about 24-38px inside its right edge.
+        for offset in [31.0, 29.0, 33.0, 27.0, 35.0] {
+            let pos = Pos2::new(area.right() - offset, title_y);
+            self.click(pos, Btn::Primary);
+            if !self.has(title) {
+                return;
+            }
+        }
+        panic!("could not close window {window_id} via its title-bar close control");
+    }
+
     fn replace_text(&mut self, text: &str) {
         self.key(
             egui::Key::A,
@@ -323,6 +344,21 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
     u.pump(3, |ui| {
         ui.visible("删除已保存的凭据？") && ui.visible("确认删除已保存凭据")
     });
+    assert!(u.visible("取消"));
+    let cancel_pos = u.find("取消");
+    let confirm_pos = u.find("确认删除已保存凭据");
+    assert!(
+        cancel_pos.x < confirm_pos.x,
+        "secondary cancel must sit left of the dangerous confirm action"
+    );
+    assert!(
+        (cancel_pos.y - confirm_pos.y).abs() < 0.5,
+        "cancel and dangerous confirm must share the footer row"
+    );
+    assert!(
+        !u.has("系统凭据库中的已保存凭据"),
+        "credential dialog must have a single title"
+    );
     assert!(u.has("p01-saved-delete-confirm"));
     assert!(
         u.has(&reference),
@@ -378,6 +414,31 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
     u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
     assert!(u.app.pending_credential_forget_binding().is_some());
     u.key(egui::Key::Escape, Mods::default());
+    u.pump(3, |ui| !ui.visible("删除已保存的凭据？"));
+    assert_eq!(u.app.active_confirmation_count(), 0);
+    assert_eq!(
+        load_secret(&reference)
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some(secret.as_str())
+    );
+    assert_eq!(
+        Store::open(&u.run.db_path, Profile::Normal)
+            .unwrap()
+            .load_config()
+            .unwrap()
+            .ssh_hosts[0]
+            .credential_ref
+            .as_deref(),
+        Some(reference.as_str())
+    );
+
+    // Standard window close (X): same no-write guarantee and token revoked.
+    u.left("忘记已保存凭据");
+    u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
+    assert!(u.app.pending_credential_forget_binding().is_some());
+    u.click_window_close("tp_ssh_credential_forget_modal", "删除已保存的凭据？");
     u.pump(3, |ui| !ui.visible("删除已保存的凭据？"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(

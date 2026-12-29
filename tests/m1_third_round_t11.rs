@@ -1167,8 +1167,8 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     assert!(!u.has("尚未添加主机"));
     assert!(u.labels.iter().any(|(text, _)| {
         (text.contains("t11-a") || text.contains("t11-b"))
-            && text.contains("未连接")
             && text.contains('▾')
+            && !text.contains("未连接")
     }));
     assert!(u.visible("未连接"));
     assert!(u.has("· 未连接"));
@@ -1370,7 +1370,7 @@ fn interrupted_credential_delete_late_worker_receipt_settles_once_without_succes
             credential_ref: new_ref.clone(),
         },
     );
-    u.pump(4, |ui| ui.visible("旧凭据独立删除确认"));
+    u.pump(4, |ui| ui.visible("旧凭据仍保存在系统凭据库"));
     let binding = u
         .app
         .pending_old_credential_binding()
@@ -1590,7 +1590,7 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
             credential_ref: new_ref.clone(),
         },
     );
-    u.pump(4, |ui| ui.visible("旧凭据独立删除确认"));
+    u.pump(4, |ui| ui.visible("旧凭据仍保存在系统凭据库"));
     let binding = u
         .app
         .pending_old_credential_binding()
@@ -1684,7 +1684,7 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
     assert!(!u.has("尚未添加主机"));
     assert!(
         u.labels.iter().any(|(text, _)| {
-            text.contains("t11-ind") && text.contains("未连接") && text.contains('▾')
+            text.contains("t11-ind") && text.contains('▾') && !text.contains("未连接")
         }),
         "topbar should show the config host and 未连接: {:?}",
         u.labels.iter().rev().take(30).collect::<Vec<_>>()

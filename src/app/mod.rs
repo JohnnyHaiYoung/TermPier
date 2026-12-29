@@ -1994,6 +1994,9 @@ impl TermPierApp {
             return;
         }
         if self.settings_open {
+            if self.handle_settings_overlay_escape() {
+                return;
+            }
             self.dismiss_settings(SettingsDismissReason::Escape);
             return;
         }

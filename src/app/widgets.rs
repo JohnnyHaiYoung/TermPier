@@ -3,8 +3,8 @@
 use crate::model::EnvTag;
 use crate::theme::*;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Stroke,
-    TextWrapMode, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response, RichText, Sense,
+    Stroke, TextWrapMode, Ui, Vec2,
 };
 
 pub fn ink_on_accent(p: &Palette) -> Color32 {
@@ -92,6 +92,41 @@ pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
         .corner_radius(CornerRadius::same(7))
         .min_size(Vec2::new(0.0, 32.0)),
     )
+}
+
+/// Separator and spacing between modal dialog body content and its action footer.
+pub fn dialog_footer_divider(ui: &mut Ui, p: &Palette) {
+    ui.add_space(8.0);
+    let y = ui.cursor().top();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    ui.add_space(8.0);
+}
+
+/// Shared modal footer: a separator followed by a right-aligned action row.
+/// Cancel is secondary and sits on the left; the confirming action is on the
+/// right. Dangerous confirmations use the shared danger button style so both
+/// buttons keep the same 32px height. Returns `(cancelled, confirmed)`.
+pub fn dialog_footer(ui: &mut Ui, p: &Palette, confirm_label: &str, danger: bool) -> (bool, bool) {
+    dialog_footer_divider(ui, p);
+    let mut cancel = false;
+    let mut confirm = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let response = if danger {
+                danger_button(ui, p, confirm_label)
+            } else {
+                primary_button(ui, p, confirm_label)
+            };
+            if response.clicked() {
+                confirm = true;
+            }
+            if secondary_button(ui, p, "取消").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    (cancel, confirm)
 }
 
 /// Toolbar toggle with a clear active state and keyboard focus outline from egui.

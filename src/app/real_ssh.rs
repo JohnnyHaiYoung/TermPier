@@ -10,7 +10,7 @@ use super::real_sftp::SftpUiState;
 use super::real_transfer::{
     RemoteClipboardUi, TransferConflictUi, TransferDialogUi, TransferTaskUi,
 };
-use super::widgets::ink_on_accent;
+use super::widgets::{dialog_footer, ink_on_accent};
 use super::*;
 use crate::credentials::{
     credential_ref, unavailable_fallback_notice, unavailable_notice, CredentialCommand,
@@ -2798,18 +2798,18 @@ impl TermPierApp {
             }
         }
         if let Some(mut dialog) = self.real_ssh.old_credential_delete.take() {
+            let mut open = true;
             let mut cancel = false;
-            let mut close = false;
             let mut confirm = false;
             egui::Window::new("旧凭据仍保存在系统凭据库")
                 .id(Id::new("tp_ssh_old_credential_delete_modal"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
+                .open(&mut open)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_max_width(600.0);
-                    ui.label(RichText::new("旧凭据独立删除确认").font(font_bold(19.0)).color(p.text));
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("主机：{}（{}）", dialog.host_label, dialog.host_address)).font(font_ui(12.2)));
                     ui.label(RichText::new(format!("主机 ID：{}", dialog.config_host_id)).font(font_mono(10.6)).color(p.text_muted));
@@ -2820,14 +2820,15 @@ impl TermPierApp {
                     if let Some(error) = dialog.error.clone() {
                         ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("保留旧凭据").clicked() { cancel = true; }
-                        if ui.button("关闭").clicked() { close = true; }
-                        if ui.button("确认删除旧凭据").clicked() { confirm = true; }
-                    });
+                    let (footer_cancel, footer_confirm) =
+                        dialog_footer(ui, p, "确认删除旧凭据", true);
+                    cancel = footer_cancel;
+                    confirm = footer_confirm;
                 });
-            if cancel || close {
+            if !open {
+                cancel = true;
+            }
+            if cancel {
                 if let Some(token) = &dialog.confirmation {
                     self.confirm_gate.cancel(token);
                 }
@@ -2952,6 +2953,7 @@ impl TermPierApp {
             }
         }
         if let Some(mut dialog) = self.real_ssh.credential_forget.take() {
+            let mut open = true;
             let mut cancel = false;
             let mut confirm = false;
             egui::Window::new("删除已保存的凭据？")
@@ -2959,14 +2961,10 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
+                .open(&mut open)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_max_width(560.0);
-                    ui.label(
-                        RichText::new("系统凭据库中的已保存凭据")
-                            .font(font_bold(19.0))
-                            .color(p.text),
-                    );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
@@ -3005,16 +3003,14 @@ impl TermPierApp {
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui.button("确认删除已保存凭据").clicked() {
-                            confirm = true;
-                        }
-                    });
+                    let (footer_cancel, footer_confirm) =
+                        dialog_footer(ui, p, "确认删除已保存凭据", true);
+                    cancel = footer_cancel;
+                    confirm = footer_confirm;
                 });
+            if !open {
+                cancel = true;
+            }
             if cancel {
                 if let Some(token) = &dialog.confirmation {
                     self.confirm_gate.cancel(token);

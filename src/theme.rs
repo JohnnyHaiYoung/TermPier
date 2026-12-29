@@ -165,15 +165,18 @@ impl Palette {
             danger: rgb(0xB92E40),
             danger_soft: rgb(0xFDE3E3),
             input_bg: rgb(0xFFFFFF),
-            terminal_bg: rgb(0xF7F9FC),
-            terminal_bar: rgb(0xEDF2F8),
-            terminal_text: rgb(0x1C2938),
-            terminal_muted: rgb(0x586B80),
-            terminal_prompt: rgb(0x086F61),
-            terminal_error: rgb(0xC0392B),
-            terminal_system: rgb(0x996400),
-            terminal_banner: rgb(0x1D4ED8),
-            terminal_border: rgb(0xD9E2ED),
+            // H5 default: the light application chrome wraps a dark, high-
+            // contrast terminal surface (the terminal is a separate visual
+            // layer, not an inverted light form).
+            terminal_bg: rgb(0x0B1220),
+            terminal_bar: rgb(0x111A2B),
+            terminal_text: rgb(0xE6EDF7),
+            terminal_muted: rgb(0x9FB2C8),
+            terminal_prompt: rgb(0x67E8C7),
+            terminal_error: rgb(0xFF9A9A),
+            terminal_system: rgb(0xF6CC7A),
+            terminal_banner: rgb(0x8FC5FF),
+            terminal_border: rgb(0x2A3A52),
             demo: rgb(0x884C04),
             demo_soft: rgb(0xFFEFD2),
             scrim: Color32::from_black_alpha(110),
@@ -538,6 +541,54 @@ mod tests {
         }
     }
 
+    fn relative_luminance(c: Color32) -> f32 {
+        fn channel(v: u8) -> f32 {
+            let s = v as f32 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn light_theme_keeps_h5_dark_terminal_surface_with_high_contrast_tokens() {
+        let p = Palette::light();
+        assert!(!p.dark, "application chrome remains the light theme");
+        assert!(
+            relative_luminance(p.terminal_bg) < 0.02,
+            "light theme terminal surface must stay dark"
+        );
+        assert!(
+            relative_luminance(p.terminal_bar) < 0.03,
+            "terminal toolbar stays in the dark terminal layer"
+        );
+        assert!(
+            contrast_ratio(p.terminal_text, p.terminal_bg) >= 12.0,
+            "terminal main text needs H5-level contrast"
+        );
+        for (name, fg) in [
+            ("terminal_text", p.terminal_text),
+            ("terminal_muted", p.terminal_muted),
+            ("terminal_prompt", p.terminal_prompt),
+            ("terminal_error", p.terminal_error),
+            ("terminal_system", p.terminal_system),
+            ("terminal_banner", p.terminal_banner),
+        ] {
+            let on_bg = contrast_ratio(fg, p.terminal_bg);
+            let on_bar = contrast_ratio(fg, p.terminal_bar);
+            assert!(on_bg >= 7.0, "{name} on terminal_bg contrast {on_bg:.2}");
+            assert!(on_bar >= 7.0, "{name} on terminal_bar contrast {on_bar:.2}");
+        }
+    }
     #[test]
     fn font_family_helpers_return_requested_sizes() {
         assert_eq!(font_ui(13.5).size, 13.5);

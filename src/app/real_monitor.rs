@@ -1646,6 +1646,72 @@ fn render_monitor_services(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorBadgeTone {
+    Neutral,
+    Accent,
+    Warn,
+    Danger,
+}
+
+/// Single badge model for the monitor panel header. It is derived only from
+/// the same sampled-section state the body renders: a visible error may never
+/// be labelled as "waiting" and a healthy/last-known value may never hide a
+/// current failure.
+fn monitor_badge_model(
+    view: &HostMonitorUi,
+    config_visible: bool,
+    refresh_in_flight: bool,
+) -> (String, MonitorBadgeTone) {
+    if !config_visible {
+        return ("采样暂停".to_string(), MonitorBadgeTone::Neutral);
+    }
+    if refresh_in_flight {
+        return ("采样中…".to_string(), MonitorBadgeTone::Accent);
+    }
+    let fast_ok = view.fast.ok;
+    let system_ok = view.system.ok;
+    let any_ok = fast_ok || system_ok;
+    let any_error = view.fast.error.is_some() || view.system.error.is_some();
+    let retry_after_ms = [
+        if fast_ok {
+            None
+        } else {
+            view.fast.retry_after_ms
+        },
+        if system_ok {
+            None
+        } else {
+            view.system.retry_after_ms
+        },
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let retry_suffix = retry_after_ms
+        .map(|ms| format!(" · 退避 {:.1}s 后重试", ms as f64 / 1000.0))
+        .unwrap_or_default();
+    if !any_ok {
+        if any_error {
+            return (format!("采样失败{retry_suffix}"), MonitorBadgeTone::Danger);
+        }
+        return ("等待采样".to_string(), MonitorBadgeTone::Accent);
+    }
+    if any_error {
+        return (format!("部分失败{retry_suffix}"), MonitorBadgeTone::Warn);
+    }
+    if !(fast_ok && system_ok) {
+        // One required overview section succeeded, the other has no result
+        // yet (or is incomplete): partial success, never a fabricated "all-ok".
+        return ("部分成功".to_string(), MonitorBadgeTone::Warn);
+    }
+    let degraded = (fast_ok && !view.fast.degradations.is_empty())
+        || (system_ok && !view.system.degradations.is_empty());
+    if degraded {
+        return ("部分成功".to_string(), MonitorBadgeTone::Warn);
+    }
+    ("只读采样".to_string(), MonitorBadgeTone::Accent)
+}
 impl TermPierApp {
     pub(super) fn real_monitor_panel(
         &mut self,
@@ -1672,6 +1738,23 @@ impl TermPierApp {
             .monitor_configs
             .get(host_id)
             .is_some_and(|cfg| cfg.visible);
+        let refresh_in_flight = self
+            .runtime
+            .workspace(host_id)
+            .and_then(|ws| {
+                let workspace_id = crate::m1::ids::WorkspaceId::new(host_id).ok()?;
+                let generation = ConnectionGeneration::new(ws.generation).ok()?;
+                Some(
+                    self.runtime
+                        .operation_ledger()
+                        .operations_for_generation(&workspace_id, generation)
+                        .iter()
+                        .any(|op| {
+                            op.kind == BackgroundOperationKind::MonitorRefresh && op.is_active()
+                        }),
+                )
+            })
+            .unwrap_or(false);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add_space(12.0);
@@ -1680,27 +1763,14 @@ impl TermPierApp {
                     .font(font_bold(14.0))
                     .color(p.text),
             );
-            let _ = chip(
-                ui,
-                p,
-                if !config_visible {
-                    "采样暂停"
-                } else if view.fast.ok || view.system.ok {
-                    "只读采样"
-                } else {
-                    "等待采样"
-                },
-                if !config_visible {
-                    p.text_muted
-                } else {
-                    p.accent_text
-                },
-                if !config_visible {
-                    p.surface
-                } else {
-                    p.accent_soft
-                },
-            );
+            let (badge, tone) = monitor_badge_model(&view, config_visible, refresh_in_flight);
+            let (fg, bg) = match tone {
+                MonitorBadgeTone::Neutral => (p.text_muted, p.surface),
+                MonitorBadgeTone::Accent => (p.accent_text, p.accent_soft),
+                MonitorBadgeTone::Warn => (p.warn, p.warn_soft),
+                MonitorBadgeTone::Danger => (p.danger, p.danger_soft),
+            };
+            let _ = chip(ui, p, &badge, fg, bg);
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1940,5 +2010,77 @@ impl TermPierApp {
                 self.real_ssh.monitor_signal_dialog = Some(dialog);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_badge_tests {
+    use super::*;
+
+    fn label(view: &HostMonitorUi, config_visible: bool, refreshing: bool) -> String {
+        monitor_badge_model(view, config_visible, refreshing).0
+    }
+
+    #[test]
+    fn monitor_badge_matches_waiting_sampling_partial_failure_backoff_and_pause() {
+        let mut view = HostMonitorUi::default();
+        assert_eq!(label(&view, true, false), "等待采样");
+        assert_eq!(label(&view, false, false), "采样暂停");
+
+        // A pending refresh is a real sampling state, not a frozen old badge.
+        assert_eq!(label(&view, true, true), "采样中…");
+
+        // Failure without any successful sample: never "等待采样". Backoff
+        // seconds come from the failed sections the body also prints.
+        view.fast.error = Some("fast exec denied".into());
+        view.fast.retry_after_ms = Some(6_000);
+        assert_eq!(label(&view, true, false), "采样失败 · 退避 6.0s 后重试");
+        assert_eq!(
+            monitor_badge_model(&view, true, false).1,
+            MonitorBadgeTone::Danger
+        );
+        view.system.error = Some("system exec denied".into());
+        view.system.retry_after_ms = Some(30_000);
+        assert_eq!(label(&view, true, false), "采样失败 · 退避 6.0s 后重试");
+
+        // One success while another section still fails is partial failure
+        // (not "只读采样"), and keeps the failed section's retry information.
+        view.fast.ok = true;
+        view.fast.error = None;
+        view.fast.retry_after_ms = None;
+        assert_eq!(label(&view, true, false), "部分失败 · 退避 30.0s 后重试");
+        assert_eq!(
+            monitor_badge_model(&view, true, false).1,
+            MonitorBadgeTone::Warn
+        );
+
+        // A success with no other section result yet is only partial success.
+        view.system.error = None;
+        view.system.retry_after_ms = None;
+        assert_eq!(label(&view, true, false), "部分成功");
+
+        // Success with degradation is still partial; fully successful is the
+        // existing healthy state.
+        view.system.ok = true;
+        assert_eq!(label(&view, true, false), "只读采样");
+        view.fast.degradations = vec!["network counters missing".into()];
+        assert_eq!(label(&view, true, false), "部分成功");
+        view.fast.degradations.clear();
+        view.system.degradations = vec!["df unavailable".into()];
+        assert_eq!(label(&view, true, false), "部分成功");
+
+        // Paused stays paused even if the last state had failures; if a real
+        // refresh is in flight the refreshed state says so explicitly.
+        view.fast.ok = false;
+        view.fast.error = Some("fast exec denied".into());
+        view.system.ok = false;
+        view.system.error = Some("system exec denied".into());
+        view.system.retry_after_ms = Some(6_000);
+        assert_eq!(label(&view, false, false), "采样暂停");
+        assert_eq!(label(&view, true, true), "采样中…");
+        assert_eq!(
+            monitor_badge_model(&view, true, true).1,
+            MonitorBadgeTone::Accent
+        );
     }
 }

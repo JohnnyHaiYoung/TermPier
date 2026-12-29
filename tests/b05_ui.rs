@@ -298,6 +298,12 @@ fn ui_monitor_overview_processes_docker_services_and_log_stop_are_operable() {
     // Overview: real sampling arrives, shows sample time and whole-machine CPU.
     u.pump(10, |ui| ui.has("实时 Linux 监控"));
     u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
+    u.pump(6, |ui| ui.visible("只读采样"));
+    assert!(
+        u.visible("只读采样"),
+        "healthy monitor badge must stay 只读采样"
+    );
+    assert!(!u.has("采样失败") && !u.has("部分失败"));
     assert!(u.visible("系统信息"));
     assert!(u.has("采样时间"));
     assert!(u.has("edge-test"));
@@ -407,4 +413,108 @@ fn ui_monitor_overview_processes_docker_services_and_log_stop_are_operable() {
         Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
     }
+}
+
+const BADGE_BOOT: &str = "11111111-2222-3333-4444-555555555555";
+
+fn badge_responder(mode: Arc<AtomicUsize>) -> ExecResponder {
+    ExecResponder::new(move |cmd| {
+        let mode = mode.load(Ordering::SeqCst);
+        const DELAY_MS: u64 = 350;
+        if cmd.contains("#TP_STAT") {
+            let mut spec = if mode == 0 {
+                ExecResponseSpec::exit(127, "monitor denied by policy")
+            } else {
+                ExecResponseSpec::stdout(format!(
+                    "#TP_STAT\ncpu  100 0 0 300 0 0 0 0 0 0\n#TP_MEM\nMemTotal: 1000000 kB\nMemAvailable: 400000 kB\n#TP_NET\nInter-|Receive\n face|bytes\n  eth0: 1000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0\n#TP_UPTIME\n100.0 0.0\n#TP_BOOT\n{BADGE_BOOT}\n#TP_LOAD\n0.10 0.20 0.30 1/100 123\n#TP_CLK\n100\n#TP_END\n"
+                ))
+            };
+            spec.initial_delay_ms = DELAY_MS;
+            return spec;
+        }
+        if cmd.contains("#TP_UNAME") {
+            let mut spec = if mode >= 2 {
+                ExecResponseSpec::stdout(format!(
+                    "#TP_UNAME\nLinux 6.1.0-test x86_64\n#TP_HOST\nbadge-test\n#TP_OS\nPRETTY_NAME=\"Alpine Linux 3.20\"\n#TP_BOOT\n{BADGE_BOOT}\n#TP_UPTIME\n1234.0 1.0\n#TP_DF\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 1000000 400000 600000 40% /\n#TP_SYSTEMD\nTP_SYSTEMD=yes\nssh.service loaded active running OpenSSH server\nTP_SYSTEMD_RC=0\n#TP_END\n"
+                ))
+            } else {
+                ExecResponseSpec::exit(127, "monitor denied by policy")
+            };
+            spec.initial_delay_ms = DELAY_MS;
+            return spec;
+        }
+        ExecResponseSpec::exit(127, "unexpected exec")
+    })
+}
+
+#[test]
+fn ui_monitor_badge_matches_failure_sampling_partial_and_healthy_body_states() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = Arc::new(AtomicUsize::new(0));
+    let server = TestSshServer::start(ServerConfig {
+        exec_responder: Some(badge_responder(Arc::clone(&mode))),
+        ..Default::default()
+    });
+    let mut u = Ui::new();
+    add_local_host(&mut u, &server, "b05-badge-ui");
+    login_host(&mut u, &server, "test-secret");
+
+    // Real failure responses from both overview sections, no successful sample
+    // yet: the badge must report the failure (07/10 regression), never 等待采样.
+    u.pump(12, |ui| ui.has("采样失效") && ui.has("采样失败"));
+    assert!(
+        !u.labels.iter().any(|(text, _)| text == "等待采样"),
+        "failure without a success must never say 等待采样: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(!u.has("只读采样"));
+    let badge = u
+        .labels
+        .iter()
+        .find(|(text, _)| text.starts_with("采样失败"))
+        .map(|(text, _)| text.clone())
+        .expect("failure badge");
+    assert!(
+        badge.contains("退避") && badge.contains("后重试"),
+        "failure badge should carry the retry/backoff context: {badge}"
+    );
+    let badge_seconds = badge
+        .split("退避 ")
+        .nth(1)
+        .and_then(|tail| tail.split('s').next())
+        .expect("backoff seconds in badge")
+        .to_string();
+    assert!(
+        u.has(&format!("退避约 {badge_seconds}s 后重试")),
+        "badge backoff {badge_seconds}s must match the sampling-invalid body: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(u.has("本次采样时间"));
+    assert!(u.has("实时 Linux 监控"));
+
+    // Fast succeeds while the system section keeps failing: first a real
+    // in-flight refresh (采样中…), then a mixed failure state (部分失败).
+    mode.store(1, Ordering::SeqCst);
+    u.left("刷新采样");
+    assert!(
+        u.visible("采样中…"),
+        "an in-flight MonitorRefresh should show the sampling state: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    u.pump(10, |ui| ui.has("部分失败"));
+    assert!(u.has("部分失败"));
+    assert!(
+        !u.labels.iter().any(|(text, _)| text == "等待采样"),
+        "partial failure can never claim waiting"
+    );
+    assert!(!u.visible("只读采样"));
+    assert!(u.has("采样失效"));
+
+    // Both overview sections succeed: only then may the healthy state show.
+    mode.store(2, Ordering::SeqCst);
+    u.left("刷新采样");
+    u.pump(12, |ui| ui.visible("只读采样"));
+    assert!(u.visible("只读采样"));
+    assert!(!u.has("采样失败") && !u.has("部分失败"));
+    assert!(!u.labels.iter().any(|(text, _)| text == "等待采样"));
 }

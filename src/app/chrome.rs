@@ -149,11 +149,6 @@ impl TermPierApp {
                     Some(host) => {
                         if very_compact {
                             format!("{}  ▾", host.name)
-                        } else if self.selected_ssh_host.as_deref() == Some(host.id.as_str())
-                            && !is_demo_workspace
-                            && active_real_status.is_none()
-                        {
-                            format!("{} / {}  ·  未连接  ▾", target_group_path, host.name)
                         } else {
                             format!("{} / {}  ▾", target_group_path, host.name)
                         }
@@ -202,9 +197,8 @@ impl TermPierApp {
                     env_chip(ui, p, host.env);
                     if !very_compact {
                         let identity = format!(
-                            "{}@{}  {}:{}",
+                            "{}@{}:{}",
                             host.username,
-                            host.name,
                             display_host_address(&host.address),
                             host.port
                         );

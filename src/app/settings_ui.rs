@@ -6,7 +6,9 @@ use super::{
     app_error_from_settings_failure, app_error_from_store, NoticeKind, RestoreDefaultsFeedback,
     TermPierApp,
 };
-use crate::m1::actions::{ActionTrigger, MAX_SHORTCUTS_PER_ACTION};
+use crate::m1::actions::{
+    ActionTrigger, ShortcutChord, ShortcutViolation, MAX_SHORTCUTS_PER_ACTION,
+};
 use crate::m1::errors::AppError;
 use crate::m1::settings::{
     RestoreDefaultsError, RestoreDefaultsScope, SettingsCallbacks, SettingsDismissReason,
@@ -15,12 +17,14 @@ use crate::m1::settings::{
 };
 use crate::model::*;
 use crate::shortcuts::{
-    default_shortcut_settings, validate_application_shortcut_settings, Platform,
+    default_shortcut_settings, validate_application_shortcut_settings, FocusRegion, KeyInput,
+    Platform,
 };
 use crate::store::Store;
 use crate::theme::*;
 use egui::{
-    Align, Context, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui, Vec2,
+    Align, Align2, Context, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, RichText,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 
 /// Bridges the unified `SettingsDraft` save pipeline to TermPier's real
@@ -127,6 +131,194 @@ struct SettingsDraftAttempt {
     error: Option<AppError>,
 }
 
+/// 只展示当前真正有控件的设置分类；未实现分类不得出现在导航。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPane {
+    Appearance,
+    Terminal,
+    Layout,
+    SshFiles,
+    Shortcuts,
+}
+
+impl SettingsPane {
+    const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Terminal,
+        Self::Layout,
+        Self::SshFiles,
+        Self::Shortcuts,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Terminal => "终端",
+            Self::Layout => "布局与窗口",
+            Self::SshFiles => "SSH 与文件",
+            Self::Shortcuts => "快捷键",
+        }
+    }
+
+    const fn scroll_salt(self) -> &'static str {
+        match self {
+            Self::Appearance => "tp_settings_scroll_appearance",
+            Self::Terminal => "tp_settings_scroll_terminal",
+            Self::Layout => "tp_settings_scroll_layout",
+            Self::SshFiles => "tp_settings_scroll_ssh_files",
+            Self::Shortcuts => "tp_settings_scroll_shortcuts",
+        }
+    }
+}
+
+impl Default for SettingsPane {
+    fn default() -> Self {
+        Self::Appearance
+    }
+}
+
+/// 胶囊点击后打开的绑定编辑弹层目标。索引指向 SettingsDraft 中完整的
+/// shortcut bindings 向量；删除/切换分类/保存时关闭弹层，避免悬空索引。
+#[derive(Clone, Debug)]
+struct ShortcutBindingEditor {
+    action_id: String,
+    binding_index: usize,
+}
+
+/// 设置窗口的临时 UI 状态（仅 egui Context temp data，不持久化，也不进入
+/// SettingsDraft）。离开设置窗口或开始新会话时清除。
+#[derive(Clone, Debug, Default)]
+struct SettingsWindowMemory {
+    pane: SettingsPane,
+    shortcut_capture: Option<String>,
+    shortcut_error: Option<String>,
+    binding_editor: Option<ShortcutBindingEditor>,
+}
+
+const SETTINGS_WINDOW_MEMORY_ID: &str = "tp_settings_window_memory_v2";
+
+fn settings_window_memory(ctx: &Context) -> SettingsWindowMemory {
+    ctx.data_mut(|data| {
+        data.get_temp::<SettingsWindowMemory>(Id::new(SETTINGS_WINDOW_MEMORY_ID))
+            .unwrap_or_default()
+    })
+}
+
+fn store_settings_window_memory(ctx: &Context, memory: &SettingsWindowMemory) {
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::new(SETTINGS_WINDOW_MEMORY_ID), memory.clone());
+    });
+}
+
+fn clear_settings_window_memory(ctx: &Context) {
+    ctx.data_mut(|data| {
+        data.remove::<SettingsWindowMemory>(Id::new(SETTINGS_WINDOW_MEMORY_ID));
+    });
+}
+
+/// 可见错误里的已知 action_id 也替换为中文动作名，避免任何内部 ID 暴露。
+fn humanize_action_ids(text: &str, actions: &[(String, String)]) -> String {
+    let mut displayed = text.to_string();
+    for (action_id, label) in actions {
+        if !action_id.is_empty() {
+            displayed = displayed.replace(action_id, &format!("「{label}」"));
+        }
+    }
+    displayed
+}
+
+fn action_label(actions: &[(String, String)], action_id: &str) -> String {
+    actions
+        .iter()
+        .find(|(id, _)| id == action_id)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| "当前动作".to_string())
+}
+
+fn settings_nav_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let fill = if selected {
+        p.accent_soft
+    } else if response.hovered() {
+        p.button_hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    let text_color = if selected {
+        p.accent_text
+    } else {
+        p.text_muted
+    };
+    let font = if selected {
+        font_bold(12.8)
+    } else {
+        font_ui(12.6)
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn settings_page_heading(ui: &mut Ui, p: &Palette, title: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(title).font(font_bold(20.0)).color(p.text));
+    ui.add_space(4.0);
+}
+
+/// H5 紧凑行捕获后的即时校验。最终保存仍由 SettingsDraft 的通用校验与注册表
+/// 校验兜底；这里只让明显非法/冲突/超上限的捕获不进入草稿，并给出中文定位。
+fn captured_shortcut_binding(
+    platform: Platform,
+    action_id: &str,
+    chord: ShortcutChord,
+    actions: &[(String, String)],
+    bindings: &[ShortcutBinding],
+) -> Result<ShortcutBinding, String> {
+    match chord.validate_for(platform) {
+        Ok(()) => {}
+        Err(ShortcutViolation::ModifierRequired) => {
+            return Err("新快捷键不符合当前平台规则：普通键须含 Ctrl／Alt（macOS 可为 Command），F1–F12 可单独使用。".to_string());
+        }
+        Err(ShortcutViolation::UnsupportedCharacter(_)) => {
+            return Err("新快捷键不符合当前平台规则：此字符不能用作快捷键。".to_string());
+        }
+        Err(ShortcutViolation::InvalidFunctionKey(_)) => {
+            return Err("新快捷键不符合当前平台规则：仅支持 F1–F12。".to_string());
+        }
+    }
+    let count = bindings
+        .iter()
+        .filter(|binding| binding.action_id == action_id)
+        .count();
+    if count >= MAX_SHORTCUTS_PER_ACTION {
+        return Err(format!(
+            "每个动作最多设置 {MAX_SHORTCUTS_PER_ACTION} 个快捷键，请先删除一个绑定。"
+        ));
+    }
+    if let Some(existing) = bindings
+        .iter()
+        .find(|binding| binding.enabled && ShortcutChord::parse(&binding.keys).ok() == Some(chord))
+    {
+        let label = action_label(actions, &existing.action_id);
+        return Err(format!(
+            "{chord} 已分配给“{label}”；请换一个按键，或先删除/停用原绑定。"
+        ));
+    }
+    Ok(ShortcutBinding::enabled(action_id, chord.to_string()))
+}
+
 impl TermPierApp {
     fn ensure_settings_draft(&mut self) {
         if self.settings_draft.is_none() {
@@ -223,8 +415,26 @@ impl TermPierApp {
         self.restore_defaults_feedback = None;
     }
 
+    /// Escape 的局部优先层：快捷键捕获只取消捕获（不改绑定、不关设置）；
+    /// 绑定编辑弹层只关闭弹层。其余情况返回 false，由 handle_escape 原路径
+    /// 关闭整个设置窗口并丢弃草稿。
+    pub(super) fn handle_settings_overlay_escape(&mut self) -> bool {
+        let mut memory = settings_window_memory(&self.egui_ctx);
+        if memory.shortcut_capture.take().is_some() {
+            memory.shortcut_error = None;
+            store_settings_window_memory(&self.egui_ctx, &memory);
+            return true;
+        }
+        if memory.binding_editor.take().is_some() {
+            store_settings_window_memory(&self.egui_ctx, &memory);
+            return true;
+        }
+        false
+    }
+
     fn leave_settings_modal(&mut self) {
         self.settings_open = false;
+        clear_settings_window_memory(&self.egui_ctx);
         self.clear_restore_defaults_ui();
         if self.active_workspace_host().is_some() {
             self.pending_focus_terminal = true;
@@ -371,6 +581,9 @@ impl TermPierApp {
         let Some(draft) = self.settings_draft.as_ref() else {
             return;
         };
+        let ctx = ui.ctx().clone();
+        let mut window_memory = settings_window_memory(&ctx);
+
         let initial_theme = draft.draft().appearance.theme;
         let initial_font_size = draft.draft().terminal.font_size;
         let initial_show_hidden = draft.draft().ssh.show_hidden_files;
@@ -383,17 +596,26 @@ impl TermPierApp {
             .filter(|definition| definition.supports(ActionTrigger::Shortcut))
             .map(|definition| (definition.id().to_string(), definition.label().to_string()))
             .collect();
-        // Clone the unified error so later mutable self access in this modal is
-        // not blocked by a long-lived borrow. Display still goes through
-        // AppError/ErrorPresentation; the raw string failure text is never shown.
+
+        // Clone modal-level state so the rendering closures never hold a
+        // long-lived borrow of self or of the draft session.
         let error = self.settings_error.clone();
-        // Copy transient restore-defaults UI state so the modal closures do not
-        // hold a long-lived borrow of self while other controls run.
         let restore_prompt = self.restore_defaults_prompt;
         let restore_feedback = self.restore_defaults_feedback.clone();
-        let width = 660.0_f32;
+
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 80.0).clamp(660.0, 900.0);
+        let body_height = (screen.height() - 260.0).clamp(300.0, 540.0);
+        let nav_width = 184.0_f32;
+        let nav_inner_width = nav_width - 20.0;
+        let nav_inner_height = body_height - 28.0;
+        let main_width = width - nav_width;
+        let main_inner_width = main_width - 52.0;
+        let main_inner_height = body_height - 28.0;
+
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
         let mut theme = initial_theme;
         let mut font_size = initial_font_size;
         let mut show_hidden = initial_show_hidden;
@@ -403,9 +625,17 @@ impl TermPierApp {
         let mut request_restore_defaults = false;
         let mut confirm_restore_defaults = false;
         let mut cancel_restore_defaults = false;
+        let mut navigation_request: Option<SettingsPane> = None;
+        let mut remove_shortcut_binding: Option<usize> = None;
+        let mut open_binding_editor: Option<ShortcutBindingEditor> = None;
+        let mut begin_capture: Option<String> = None;
+        let mut toggle_editor_binding: Option<bool> = None;
+        let mut delete_editor_binding = false;
+        let mut close_binding_editor = false;
 
+        // ---------------------------------------------------------------- header
         ui.horizontal(|ui| {
-            ui.label(RichText::new("设置").font(font_bold(22.0)).color(p.text));
+            ui.label(RichText::new("设置").font(font_bold(21.0)).color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if small_icon_button(ui, p, "关闭", "关闭设置（Esc，不保存草稿）").clicked()
                 {
@@ -420,374 +650,785 @@ impl TermPierApp {
             divider_y,
             Stroke::new(1.0, p.border),
         );
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
-        let error_reserve = if error.is_some() { 190.0 } else { 0.0 };
-        let scroll_h =
-            (ui.ctx().screen_rect().height() - 265.0 - error_reserve).clamp(220.0, 590.0);
-        ScrollArea::vertical()
-            .id_salt("tp_settings_scroll")
-            .auto_shrink([false, false])
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_width(width - 14.0);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        // -------------------------------------------------- H5 two-column body
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
 
-                // ---- Restore defaults (draft only) ----
-                section_heading(ui, p, "默认设置");
-                ui.horizontal_wrapped(|ui| {
+            Frame::new()
+                .fill(p.bg)
+                .inner_margin(Margin::symmetric(10, 14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                    ui.set_width(nav_inner_width);
+                    ui.set_min_height(nav_inner_height);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    let nav_top = ui.cursor().top();
+                    let nav_bottom = nav_top + nav_inner_height;
+                    ui.label(
+                        RichText::new("设置分类")
+                            .font(font_bold(10.8))
+                            .color(p.text_faint),
+                    );
+                    ui.add_space(2.0);
+                    for pane in SettingsPane::ALL {
+                        let selected = window_memory.pane == pane;
+                        if settings_nav_button(ui, p, pane.label(), selected, nav_inner_width)
+                            .clicked()
+                            && !selected
+                        {
+                            navigation_request = Some(pane);
+                        }
+                    }
+                    let after_nav = ui.cursor().top();
+                    ui.add_space((nav_bottom - after_nav - 32.0).max(0.0));
                     let _ = ui.add_enabled_ui(restore_prompt.is_none(), |ui| {
                         if secondary_button(ui, p, "恢复默认设置…")
-                            .on_hover_text("恢复默认值到草稿，保存后生效")
+                            .on_hover_text("先弹出确认；确认后仅把全部设置项恢复为当前草稿的默认值，不会立即持久化或生效")
                             .clicked()
                         {
                             request_restore_defaults = true;
                         }
                     });
+                    });
                 });
-                if restore_prompt.is_some() {
-                    ui.add_space(2.0);
-                    Frame::new()
-                        .fill(p.accent_soft)
-                        .stroke(Stroke::new(1.0, p.accent))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 8))
+
+            Frame::new()
+                .fill(p.panel)
+                .inner_margin(Margin::symmetric(26, 14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                    ui.set_width(main_inner_width);
+                    ui.set_min_height(main_inner_height);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    let content_top = ui.cursor().top();
+                    let banner_width = (main_inner_width - 20.0).max(200.0);
+
+                    // Restore-default-settings confirmation/feedback stays fixed
+                    // above the current category so a scrolled category never
+                    // hides a pending or stale confirmation.
+                    if restore_prompt.is_some() {
+                        Frame::new()
+                            .fill(p.accent_soft)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(banner_width);
+                                ui.label(
+                                    RichText::new("恢复默认设置？")
+                                        .font(font_bold(12.8))
+                                        .color(p.text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("确认后将当前全部设置恢复为默认值。只修改草稿，仍需点击“保存”才会生效。")
+                                            .font(font_ui(11.5))
+                                            .color(p.text_muted),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.horizontal(|ui| {
+                                    if primary_button(ui, p, "确认恢复默认").clicked() {
+                                        confirm_restore_defaults = true;
+                                    }
+                                    if secondary_button(ui, p, "取消恢复默认").clicked() {
+                                        cancel_restore_defaults = true;
+                                    }
+                                });
+                            });
+                    } else if let Some(feedback) = &restore_feedback {
+                        let (message, fill, stroke, ink) = match feedback {
+                            RestoreDefaultsFeedback::Restored { requires_save: true } => (
+                                "草稿已恢复为默认值，但仍需点击“保存”才会持久化并生效。"
+                                    .to_string(),
+                                p.ok_soft,
+                                p.ok,
+                                p.ok,
+                            ),
+                            RestoreDefaultsFeedback::Restored { requires_save: false } => (
+                                "草稿已恢复为默认值；当前生效配置已是默认设置，无需保存。"
+                                    .to_string(),
+                                p.accent_soft,
+                                p.accent,
+                                p.accent_text,
+                            ),
+                            RestoreDefaultsFeedback::Stale { .. } => (
+                                "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
+                                    .to_string(),
+                                p.warn_soft,
+                                p.warn,
+                                p.warn,
+                            ),
+                            RestoreDefaultsFeedback::DifferentDraft => (
+                                "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
+                                    .to_string(),
+                                p.warn_soft,
+                                p.warn,
+                                p.warn,
+                            ),
+                        };
+                        Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, stroke))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(banner_width);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(message.as_str())
+                                            .font(font_ui(11.8))
+                                            .color(ink),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                            });
+                    }
+
+                    if let Some(error) = &error {
+                        // Show the shared classification plus sanitized detail.
+                        // Known shortcut action ids in core error text are
+                        // displayed as their Chinese labels only.
+                        let presentation = error.presentation_with_detail(true);
+                        let displayed_detail = presentation
+                            .technical_detail
+                            .as_deref()
+                            .map(|detail| humanize_action_ids(detail, &shortcut_actions));
+                        Frame::new()
+                            .fill(p.warn_soft)
+                            .stroke(Stroke::new(1.0, p.warn))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(banner_width);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}：{}",
+                                        presentation.title, presentation.summary
+                                    ))
+                                    .font(font_bold(12.2))
+                                    .color(p.warn),
+                                );
+                                ui.label(
+                                    RichText::new(&presentation.next_step)
+                                        .font(font_ui(11.8))
+                                        .color(p.warn),
+                                );
+                                if let Some(detail) = &displayed_detail {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("技术详情（已脱敏）")
+                                            .font(font_ui(10.8))
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail.as_str())
+                                                .font(font_ui(11.5))
+                                                .color(p.warn),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                }
+                            });
+                    }
+
+                    let used_height = (ui.cursor().top() - content_top).max(0.0);
+                    let scroll_h = (main_inner_height - used_height).max(120.0);
+                    ScrollArea::vertical()
+                        .id_salt(window_memory.pane.scroll_salt())
+                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
                         .show(ui, |ui| {
-                            ui.set_width(width - 70.0);
+                            let content_width = (main_inner_width - 14.0).max(200.0);
+                            ui.set_width(content_width);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+
+                            match window_memory.pane {
+                                SettingsPane::Appearance => {
+                                    settings_page_heading(ui, p, "外观");
+                                    section_heading(ui, p, "界面主题");
+                                    ui.horizontal_wrapped(|ui| {
+                                        for option in ThemeSetting::ALL {
+                                            let selected = theme == option;
+                                            let button = egui::Button::new(
+                                                RichText::new(option.label())
+                                                    .font(if selected {
+                                                        font_bold(12.8)
+                                                    } else {
+                                                        font_ui(12.6)
+                                                    })
+                                                    .color(if selected {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text_muted
+                                                    }),
+                                            )
+                                            .fill(if selected {
+                                                p.accent_soft
+                                            } else {
+                                                p.surface
+                                            })
+                                            .stroke(if selected {
+                                                Stroke::new(1.0, p.accent)
+                                            } else {
+                                                Stroke::new(1.0, p.border)
+                                            })
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(Vec2::new(128.0, 36.0));
+                                            if ui.add(button).clicked() {
+                                                theme = option;
+                                            }
+                                        }
+                                    });
+                                }
+                                SettingsPane::Terminal => {
+                                    settings_page_heading(ui, p, "终端");
+                                    section_heading(ui, p, "显示");
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new("终端字号")
+                                                    .font(font_bold(13.0))
+                                                    .color(p.text),
+                                            );
+                                            ui.label(
+                                                RichText::new("10–24 pt · 仅影响等宽终端文本")
+                                                    .font(font_ui(11.2))
+                                                    .color(p.text_faint),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        font_size < Settings::TERMINAL_FONT_MAX,
+                                                        egui::Button::new("＋")
+                                                            .min_size(Vec2::new(34.0, 30.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    font_size = (font_size + 1)
+                                                        .min(Settings::TERMINAL_FONT_MAX);
+                                                }
+                                                ui.add_sized(
+                                                    Vec2::new(62.0, 30.0),
+                                                    egui::Label::new(
+                                                        RichText::new(format!("{font_size} pt"))
+                                                            .font(font_mono(12.6))
+                                                            .color(p.text),
+                                                    ),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        font_size > Settings::TERMINAL_FONT_MIN,
+                                                        egui::Button::new("−")
+                                                            .min_size(Vec2::new(34.0, 30.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    font_size = font_size
+                                                        .saturating_sub(1)
+                                                        .max(Settings::TERMINAL_FONT_MIN);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    // Keep invalid draft numbers (e.g. injected
+                                    // validation cases) out of the preview font
+                                    // size so the modal remains usable and the
+                                    // located error can be shown.
+                                    let preview_font_size = font_size.clamp(
+                                        Settings::TERMINAL_FONT_MIN,
+                                        Settings::TERMINAL_FONT_MAX,
+                                    );
+                                    Frame::new()
+                                        .fill(p.terminal_bg)
+                                        .stroke(Stroke::new(1.0, p.terminal_border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(
+                                                (content_width - 24.0).max(180.0),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "dev@api-01 /srv/orders $ echo 终端字号预览",
+                                                    )
+                                                    .font(font_mono(f32::from(preview_font_size)))
+                                                    .color(p.terminal_text),
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        });
+                                }
+                                SettingsPane::Layout => {
+                                    settings_page_heading(ui, p, "布局与窗口");
+                                    section_heading(ui, p, "布局偏好");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("左右显示状态、宽度按主机独立保存。临时专注与窄窗抽屉不写入偏好。")
+                                                .font(font_ui(12.0))
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    if let Some(host) =
+                                        self.active_workspace_host().map(str::to_string)
+                                    {
+                                        let prefs = self.layout_for(&host);
+                                        let host_name = self
+                                            .config
+                                            .host(&host)
+                                            .map(|h| h.name.clone())
+                                            .unwrap_or_else(|| host.clone());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "当前主机 {host_name}：左侧 {} {:.0}px · 右侧 {} {:.0}px{}",
+                                                if prefs.left_visible { "展开" } else { "隐藏" },
+                                                prefs.left_width,
+                                                if prefs.right_visible { "展开" } else { "隐藏" },
+                                                prefs.right_width,
+                                                if self.focus_hosts.contains(&host) {
+                                                    " · 专注中（临时）"
+                                                } else {
+                                                    ""
+                                                }
+                                            ))
+                                            .font(font_ui(11.8))
+                                            .color(p.text_muted),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    if secondary_button(ui, p, "恢复默认布局")
+                                        .on_hover_text("重置所有主机的左右可见性与宽度为默认值；不删除连接、分组或设置")
+                                        .clicked()
+                                    {
+                                        self.reset_all_layouts();
+                                    }
+                                    ui.label(
+                                        RichText::new("默认：两侧展开，左 256px / 右 280px；不删除连接与分组")
+                                            .font(font_ui(11.0))
+                                            .color(p.text_faint),
+                                    );
+                                }
+                                SettingsPane::SshFiles => {
+                                    settings_page_heading(ui, p, "SSH 与文件");
+                                    section_heading(ui, p, "文件");
+                                    let mut checked = show_hidden;
+                                    if ui
+                                        .checkbox(
+                                            &mut checked,
+                                            RichText::new("显示隐藏文件（点文件）")
+                                                .font(font_ui(12.8))
+                                                .color(p.text),
+                                        )
+                                        .changed()
+                                    {
+                                        show_hidden = checked;
+                                    }
+                                    ui.label(
+                                        RichText::new("保存后影响演示文件列表与 SFTP 文件面板；不修改任何远端文件。")
+                                            .font(font_ui(11.2))
+                                            .color(p.text_faint),
+                                    );
+                                    ui.add_space(8.0);
+                                    section_heading(ui, p, "连接");
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            Vec2::new(150.0, 28.0),
+                                            egui::Label::new(
+                                                RichText::new("SSH 保活间隔")
+                                                    .font(font_bold(13.0))
+                                                    .color(p.text),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut keepalive)
+                                                .range(0..=3600)
+                                                .speed(5)
+                                                .suffix(" 秒"),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new("0 = 关闭；默认 30 秒。只发送 SSH keepalive，不触发重新登录或重放输入。")
+                                            .font(font_ui(11.2))
+                                            .color(p.text_faint),
+                                    );
+                                }
+                                SettingsPane::Shortcuts => {
+                                    settings_page_heading(ui, p, "快捷键");
+                                    let platform_label = match self.platform {
+                                        Platform::WindowsLinux => {
+                                            "当前平台：Windows / Linux。普通键须含 Ctrl／Alt（macOS 可为 Command），F1–F12 可单独使用；每个动作最多 4 个绑定。"
+                                        }
+                                        Platform::MacOs => {
+                                            "当前平台：macOS。普通键须含 Ctrl／Alt／Command，F1–F12 可单独使用；每个动作最多 4 个绑定。"
+                                        }
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(platform_label)
+                                                .font(font_ui(11.2))
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("点击绑定键可启停或删除；点击 + 后按下新快捷键，Esc 取消。")
+                                                .font(font_ui(11.2))
+                                                .color(p.text_faint),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                    if let Some(message) = &window_memory.shortcut_error {
+                                        ui.add_space(2.0);
+                                        Frame::new()
+                                            .fill(p.warn_soft)
+                                            .stroke(Stroke::new(1.0, p.warn))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(message.as_str())
+                                                            .font(font_ui(11.8))
+                                                            .color(p.warn),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                                );
+                                            });
+                                    }
+                                    ui.add_space(2.0);
+
+                                    for (action_id, label) in &shortcut_actions {
+                                        let indices: Vec<usize> = shortcut_bindings
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, binding)| binding.action_id == *action_id)
+                                            .map(|(index, _)| index)
+                                            .collect();
+                                        let capturing = window_memory.shortcut_capture.as_deref()
+                                            == Some(action_id.as_str());
+                                        ui.horizontal(|ui| {
+                                            ui.set_min_height(42.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(label)
+                                                        .font(font_ui(12.8))
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    if capturing {
+                                                        let _ = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(
+                                                                        "按下新快捷键… Esc 取消",
+                                                                    )
+                                                                    .font(font_ui(11.2))
+                                                                    .color(p.accent_text),
+                                                                )
+                                                                .fill(p.accent_soft)
+                                                                .stroke(Stroke::new(1.0, p.accent))
+                                                                .corner_radius(CornerRadius::same(6))
+                                                                .min_size(Vec2::new(0.0, 28.0)),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "正在为“{label}”捕获快捷键"
+                                                            ));
+                                                    } else {
+                                                        let plus = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("+")
+                                                                        .font(font_ui(16.0))
+                                                                        .color(p.text_muted),
+                                                                )
+                                                                .frame(false)
+                                                                .min_size(Vec2::new(28.0, 28.0)),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "为“{label}”添加快捷键"
+                                                            ));
+                                                        if plus.clicked() {
+                                                            begin_capture = Some(action_id.clone());
+                                                        }
+                                                    }
+                                                    if indices.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("未设置")
+                                                                .font(font_ui(11.0))
+                                                                .color(p.text_faint),
+                                                        );
+                                                    }
+                                                    for index in indices.iter().rev() {
+                                                        let binding = &shortcut_bindings[*index];
+                                                        let weak = !binding.enabled;
+                                                        Frame::new()
+                                                            .fill(if weak { p.bg } else { p.surface })
+                                                            .stroke(Stroke::new(1.0, p.border))
+                                                            .corner_radius(CornerRadius::same(6))
+                                                            .inner_margin(Margin::symmetric(7, 2))
+                                                            .show(ui, |ui| {
+                                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                                // This frame inherits the row's right-to-left layout. Adding
+                                                                // widgets directly (without a nested full-width layout) keeps
+                                                                // the frame as wide as the key text plus the inline × only.
+                                                                // In RTL the first widget is rightmost, so add × first and
+                                                                // the key label next: visually it reads [key] [×].
+                                                                let remove = ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("×")
+                                                                                .font(font_ui(12.0))
+                                                                                .color(p.text_faint),
+                                                                        )
+                                                                        .frame(false)
+                                                                        .min_size(Vec2::new(18.0, 22.0)),
+                                                                    )
+                                                                    .on_hover_text(format!(
+                                                                        "删除绑定 {}",
+                                                                        binding.keys
+                                                                    ));
+                                                                if remove.clicked() {
+                                                                    remove_shortcut_binding =
+                                                                        Some(*index);
+                                                                }
+                                                                let key_response = ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            binding.keys.as_str(),
+                                                                        )
+                                                                        .font(font_mono(11.0))
+                                                                        .color(if weak {
+                                                                            p.text_faint
+                                                                        } else {
+                                                                            p.text
+                                                                        }),
+                                                                    )
+                                                                    .sense(Sense::click()),
+                                                                );
+                                                                if key_response.clicked() {
+                                                                    open_binding_editor = Some(
+                                                                        ShortcutBindingEditor {
+                                                                            action_id: action_id
+                                                                                .clone(),
+                                                                            binding_index: *index,
+                                                                        },
+                                                                    );
+                                                                }
+                                                            });
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        let y = ui.cursor().top() + 1.0;
+                                        ui.painter().hline(
+                                            ui.max_rect().x_range(),
+                                            y,
+                                            Stroke::new(1.0, p.border),
+                                        );
+                                        ui.add_space(1.0);
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                    });
+                });
+        });
+
+        // --------------------------------------------- transient UI state changes
+        if let Some(pane) = navigation_request {
+            if window_memory.pane != pane {
+                window_memory.pane = pane;
+                window_memory.shortcut_capture = None;
+                window_memory.shortcut_error = None;
+                window_memory.binding_editor = None;
+            }
+        }
+        if let Some(index) = remove_shortcut_binding {
+            if index < shortcut_bindings.len() {
+                shortcut_bindings.remove(index);
+                window_memory.shortcut_error = None;
+                window_memory.shortcut_capture = None;
+                window_memory.binding_editor = None;
+            }
+        }
+        if let Some(editor) = open_binding_editor {
+            window_memory.binding_editor = Some(editor);
+            window_memory.shortcut_capture = None;
+            window_memory.shortcut_error = None;
+        }
+        if let Some(action_id) = begin_capture {
+            window_memory.binding_editor = None;
+            window_memory.shortcut_capture = Some(action_id);
+            window_memory.shortcut_error = None;
+        }
+
+        // --------------------------------------- binding editor floating layer
+        let editor_valid = window_memory.binding_editor.as_ref().is_some_and(|editor| {
+            shortcut_bindings
+                .get(editor.binding_index)
+                .is_some_and(|binding| binding.action_id == editor.action_id)
+        });
+        if !editor_valid {
+            window_memory.binding_editor = None;
+        }
+        if let Some(editor) = window_memory.binding_editor.clone() {
+            let binding = shortcut_bindings[editor.binding_index].clone();
+            let label = action_label(&shortcut_actions, &editor.action_id);
+            egui::Area::new(Id::new("tp_shortcut_binding_editor"))
+                .order(Order::Tooltip)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .movable(false)
+                .show(&ctx, |ui| {
+                    Frame::new()
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(340.0);
                             ui.label(
-                                RichText::new("恢复默认设置？")
-                                    .font(font_bold(12.8))
+                                RichText::new("编辑快捷键绑定")
+                                    .font(font_bold(15.0))
                                     .color(p.text),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("确认后将当前全部设置恢复为默认值。只修改草稿，仍需点击“保存”才会生效。")
-                                    .font(font_ui(11.5))
-                                    .color(p.text_muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("{label} · {}", binding.keys))
+                                    .font(font_ui(12.5))
+                                    .color(p.text),
                             );
+                            ui.label(
+                                RichText::new(if binding.enabled {
+                                    "当前：已启用"
+                                } else {
+                                    "当前：已停用"
+                                })
+                                .font(font_ui(11.2))
+                                .color(if binding.enabled { p.ok } else { p.text_faint }),
+                            );
+                            ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if primary_button(ui, p, "确认恢复默认").clicked() {
-                                    confirm_restore_defaults = true;
+                                if secondary_button(
+                                    ui,
+                                    p,
+                                    if binding.enabled {
+                                        "停用绑定"
+                                    } else {
+                                        "启用绑定"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    toggle_editor_binding = Some(!binding.enabled);
                                 }
-                                if secondary_button(ui, p, "取消恢复默认").clicked() {
-                                    cancel_restore_defaults = true;
+                                if secondary_button(ui, p, "删除绑定").clicked() {
+                                    delete_editor_binding = true;
+                                }
+                                if primary_button(ui, p, "完成").clicked() {
+                                    close_binding_editor = true;
                                 }
                             });
                         });
-                } else if let Some(feedback) = &restore_feedback {
-                    let (message, fill, stroke, ink) = match feedback {
-                        RestoreDefaultsFeedback::Restored { requires_save: true } => (
-                            "草稿已恢复为默认值，但仍需点击“保存”才会持久化并生效。"
-                                .to_string(),
-                            p.ok_soft,
-                            p.ok,
-                            p.ok,
-                        ),
-                        RestoreDefaultsFeedback::Restored { requires_save: false } => (
-                            "草稿已恢复为默认值；当前生效配置已是默认设置，无需保存。"
-                                .to_string(),
-                            p.accent_soft,
-                            p.accent,
-                            p.accent_text,
-                        ),
-                        RestoreDefaultsFeedback::Stale { .. } => (
-                            "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。".to_string(),
-                            p.warn_soft,
-                            p.warn,
-                            p.warn,
-                        ),
-                        RestoreDefaultsFeedback::DifferentDraft => (
-                            "恢复默认确认已失效；未应用默认值，请重新点击“恢复默认设置…”发起确认。"
-                                .to_string(),
-                            p.warn_soft,
-                            p.warn,
-                            p.warn,
-                        ),
-                    };
-                    ui.add_space(2.0);
-                    Frame::new()
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0, stroke))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(width - 70.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(message.as_str())
-                                        .font(font_ui(11.8))
-                                        .color(ink),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                        });
-                }
-                ui.add_space(4.0);
-
-                // ---- Appearance ----
-                section_heading(ui, p, "外观");
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("主题").font(font_ui(13.0)).color(p.text)));
-                    for option in ThemeSetting::ALL {
-                        let selected = theme == option;
-                        let button = egui::Button::new(
-                            RichText::new(option.label())
-                                .font(if selected { font_bold(12.5) } else { font_ui(12.5) })
-                                .color(if selected { p.accent_text } else { p.text_muted }),
-                        )
-                        .fill(if selected { p.accent_soft } else { p.button })
-                        .stroke(if selected { Stroke::new(1.0, p.accent) } else { Stroke::new(1.0, p.border) })
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(0.0, 28.0));
-                        if ui.add(button).clicked() {
-                            theme = option;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(150.0);
-                    ui.label(RichText::new("跟随系统会响应操作系统的浅色 / 深色切换；主题在点击“保存”后生效。").font(font_ui(11.2)).color(p.text_faint));
-                });
-                ui.add_space(4.0);
-
-                // ---- Terminal ----
-                section_heading(ui, p, "终端");
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("终端字号").font(font_ui(13.0)).color(p.text)));
-                    if ui.add_enabled(font_size > Settings::TERMINAL_FONT_MIN, egui::Button::new("−").min_size(Vec2::new(30.0, 28.0))).clicked() {
-                        font_size = font_size.saturating_sub(1).max(Settings::TERMINAL_FONT_MIN);
-                    }
-                    ui.add_sized(
-                        Vec2::new(66.0, 28.0),
-                        egui::Label::new(RichText::new(format!("{font_size} pt")).font(font_mono(12.6)).color(p.text)),
-                    );
-                    if ui.add_enabled(font_size < Settings::TERMINAL_FONT_MAX, egui::Button::new("＋").min_size(Vec2::new(30.0, 28.0))).clicked() {
-                        font_size = (font_size + 1).min(Settings::TERMINAL_FONT_MAX);
-                    }
-                    ui.label(RichText::new("10–24 pt，默认 14；仅影响等宽终端文本").font(font_ui(11.0)).color(p.text_faint));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(150.0);
-                    // An invalid draft value (for example one injected through
-                    // a future editor) must not make the modal unusable before
-                    // validation can show its located error. Keep the numeric
-                    // value visible as entered, but clamp only this preview font.
-                    let preview_font_size =
-                        font_size.clamp(Settings::TERMINAL_FONT_MIN, Settings::TERMINAL_FONT_MAX);
-                    Frame::new()
-                        .fill(p.terminal_bg)
-                        .stroke(Stroke::new(1.0, p.terminal_border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(456.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("dev@api-01 /srv/orders $ echo 终端字号预览")
-                                        .font(font_mono(f32::from(preview_font_size)))
-                                        .color(p.terminal_text),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(150.0);
-                    ui.label(RichText::new("上方预览跟随草稿字号；保存后应用到终端。").font(font_ui(11.2)).color(p.text_faint));
-                });
-                ui.add_space(4.0);
-
-                // ---- Layout ----
-                section_heading(ui, p, "布局与窗口");
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("布局偏好").font(font_ui(13.0)).color(p.text)));
-                    ui.label(
-                        RichText::new("左右显示状态、宽度按主机独立保存。临时专注与窄窗抽屉不写入偏好。")
-                            .font(font_ui(12.0))
-                            .color(p.text_muted),
-                    );
-                });
-                if let Some(host) = self.active_workspace_host().map(str::to_string) {
-                    let prefs = self.layout_for(&host);
-                    let host_name = self.config.host(&host).map(|h| h.name.clone()).unwrap_or_else(|| host.clone());
-                    ui.horizontal(|ui| {
-                        ui.add_space(150.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "当前主机 {host_name}：左侧 {} {:.0}px · 右侧 {} {:.0}px{}",
-                                if prefs.left_visible { "展开" } else { "隐藏" },
-                                prefs.left_width,
-                                if prefs.right_visible { "展开" } else { "隐藏" },
-                                prefs.right_width,
-                                if self.focus_hosts.contains(&host) { " · 专注中（临时）" } else { "" }
-                            ))
-                            .font(font_ui(11.8))
-                            .color(p.text_muted),
-                        );
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.add_space(150.0);
-                    if secondary_button(ui, p, "恢复默认布局").on_hover_text("重置所有主机的左右可见性与宽度为默认值；不删除连接、分组或设置").clicked() {
-                        self.reset_all_layouts();
-                    }
-                    ui.label(RichText::new("默认：两侧展开，左 256px / 右 280px；不删除连接与分组").font(font_ui(11.0)).color(p.text_faint));
-                });
-                ui.add_space(4.0);
-
-                // ---- SSH & files ----
-                section_heading(ui, p, "SSH 与文件");
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("隐藏文件").font(font_ui(13.0)).color(p.text)));
-                    let mut checked = show_hidden;
-                    if ui.checkbox(&mut checked, RichText::new("显示隐藏文件（点文件）").font(font_ui(12.6)).color(p.text)).changed() {
-                        show_hidden = checked;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_space(150.0);
-                    ui.label(RichText::new("保存后影响演示文件列表与 SFTP 文件面板；不修改任何远端文件。").font(font_ui(11.2)).color(p.text_faint));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(150.0, 28.0), egui::Label::new(RichText::new("SSH 保活间隔").font(font_ui(13.0)).color(p.text)));
-                    ui.add(
-                        egui::DragValue::new(&mut keepalive)
-                            .range(0..=3600)
-                            .speed(5)
-                            .suffix(" 秒"),
-                    );
-                    ui.label(RichText::new("0 = 关闭；默认 30 秒。只发送 SSH keepalive，不触发重新登录或重放输入。").font(font_ui(11.0)).color(p.text_faint));
-                });
-                ui.add_space(4.0);
-
-                // ---- Shortcuts ----
-                section_heading(ui, p, "快捷键");
-                ui.horizontal(|ui| {
-                    let platform_label = match self.platform {
-                        Platform::WindowsLinux => "当前平台：Windows / Linux（按编译目标选择键位）",
-                        Platform::MacOs => "当前平台：macOS（⌘ 与 ⌃ 分开）",
-                    };
-                    let _ = chip(ui, p, platform_label, p.accent_text, p.accent_soft);
-                    ui.label(RichText::new("示例").font(font_ui(10.8)).color(p.text_faint));
-                    kbd_chip(ui, p, "Ctrl+Shift+P");
-                });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("当前平台快捷键。普通键需 Ctrl／Alt（macOS 可为 Command），F1–F12 可单独使用；保存时校验冲突与空按键。")
-                            .font(font_ui(11.2))
-                            .color(p.text_muted),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add_space(2.0);
-                let mut remove_shortcut_binding: Option<usize> = None;
-                let mut add_shortcut_binding: Option<String> = None;
-                for (action_id, label) in &shortcut_actions {
-                    let indices: Vec<usize> = shortcut_bindings
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, binding)| binding.action_id == *action_id)
-                        .map(|(index, _)| index)
-                        .collect();
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            Vec2::new(150.0, 28.0),
-                            egui::Label::new(RichText::new(label).font(font_ui(12.4)).color(p.text)),
-                        );
-                        ui.label(RichText::new(action_id).font(font_mono(10.0)).color(p.text_faint));
-                        if indices.len() < MAX_SHORTCUTS_PER_ACTION && ui.small_button("添加绑定").clicked() {
-                            add_shortcut_binding = Some(action_id.clone());
-                        }
-                    });
-                    if indices.is_empty() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(150.0);
-                            ui.label(
-                                RichText::new("未绑定（该动作不会触发）")
-                                    .font(font_ui(11.5))
-                                    .color(p.text_faint),
-                            );
-                        });
-                    }
-                    for index in indices {
-                        ui.horizontal(|ui| {
-                            ui.add_space(150.0);
-                            let _ = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut shortcut_bindings[index].keys)
-                                        .id_salt(("tp_shortcut_keys", index))
-                                        .desired_width(150.0),
-                                )
-                                .on_hover_text("例如 Ctrl+Shift+P 或 F5；保存后立即用于真实快捷键路由");
-                            ui.checkbox(
-                                &mut shortcut_bindings[index].enabled,
-                                RichText::new("启用").font(font_ui(11.8)).color(p.text),
-                            );
-                            if ui.small_button("删除").clicked() {
-                                remove_shortcut_binding = Some(index);
-                            }
-                        });
-                    }
-                    let y = ui.cursor().top() + 1.0;
-                    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
-                    ui.add_space(1.0);
-                }
-                if let Some(action_id) = add_shortcut_binding {
-                    shortcut_bindings.push(ShortcutBinding::enabled(action_id, ""));
-                } else if let Some(index) = remove_shortcut_binding {
-                    shortcut_bindings.remove(index);
-                }
-                ui.add_space(4.0);
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("界面字体：{}", self.fonts.summary())).font(font_ui(10.8)).color(p.text_faint));
-                ui.add_space(6.0);
-            });
-
-        if let Some(error) = &error {
-            // Show the shared classification plus the sanitized technical
-            // detail needed to locate the failed field. AppError already passed
-            // the detail through the common redaction layer.
-            let presentation = error.presentation_with_detail(true);
-            ui.add_space(4.0);
-            Frame::new()
-                .fill(p.warn_soft)
-                .stroke(Stroke::new(1.0, p.warn))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(width - 20.0);
-                    ui.label(
-                        RichText::new(format!("{}：{}", presentation.title, presentation.summary))
-                            .font(font_bold(12.2))
-                            .color(p.warn),
-                    );
-                    ui.label(
-                        RichText::new(&presentation.next_step)
-                            .font(font_ui(11.8))
-                            .color(p.warn),
-                    );
-                    if let Some(detail) = &presentation.technical_detail {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new("技术详情（已脱敏）")
-                                .font(font_ui(10.8))
-                                .color(p.text_muted),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(detail.as_str())
-                                    .font(font_ui(11.5))
-                                    .color(p.warn),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                        );
-                    }
                 });
         }
+        if close_binding_editor {
+            window_memory.binding_editor = None;
+        }
+        if let Some(enabled) = toggle_editor_binding {
+            if let Some(editor) = window_memory.binding_editor.as_ref() {
+                if let Some(binding) = shortcut_bindings.get_mut(editor.binding_index) {
+                    if binding.action_id == editor.action_id {
+                        binding.enabled = enabled;
+                    }
+                }
+            }
+            window_memory.shortcut_error = None;
+        }
+        if delete_editor_binding {
+            if let Some(editor) = window_memory.binding_editor.take() {
+                if shortcut_bindings
+                    .get(editor.binding_index)
+                    .is_some_and(|binding| binding.action_id == editor.action_id)
+                {
+                    shortcut_bindings.remove(editor.binding_index);
+                }
+            }
+            window_memory.shortcut_error = None;
+        }
 
-        ui.add_space(4.0);
+        // ------------------------------------------- H5 shortcut key capture
+        if let Some(action_id) = window_memory.shortcut_capture.clone() {
+            let events = ctx.input(|input| input.events.clone());
+            for event in &events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                if *key == egui::Key::Escape {
+                    // Normally consumed by handle_escape before rendering; this
+                    // local fallback keeps capture Esc non-destructive if an IME
+                    // or direct caller delivered it here.
+                    window_memory.shortcut_capture = None;
+                    window_memory.shortcut_error = None;
+                    break;
+                }
+                let input = KeyInput {
+                    platform: self.platform,
+                    key: Self::map_egui_key(*key),
+                    ctrl: modifiers.ctrl,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    meta: modifiers.mac_cmd,
+                    focus: FocusRegion::Other,
+                    ime_composing: self.ime_composing,
+                };
+                let Some(chord) = input.chord() else {
+                    continue;
+                };
+                window_memory.shortcut_capture = None;
+                match captured_shortcut_binding(
+                    self.platform,
+                    &action_id,
+                    chord,
+                    &shortcut_actions,
+                    &shortcut_bindings,
+                ) {
+                    Ok(binding) => {
+                        shortcut_bindings.push(binding);
+                        window_memory.shortcut_error = None;
+                    }
+                    Err(message) => {
+                        window_memory.shortcut_error = Some(message);
+                    }
+                }
+                break;
+            }
+        }
+
+        // ------------------------------------------- fixed footer action bar
+        ui.add_space(2.0);
         let bottom_y = ui.cursor().top();
         ui.painter().hline(
             ui.max_rect().x_range(),
@@ -796,18 +1437,11 @@ impl TermPierApp {
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("仅点击“保存”会应用并写入；取消、Esc 或关闭会丢弃未保存的更改。")
-                        .font(font_ui(11.0))
-                        .color(p.text_faint),
-                );
-                ui.label(
-                    RichText::new("保存至当前配置目录；正式与演示模式隔离。")
-                        .font(font_ui(11.0))
-                        .color(p.text_faint),
-                );
-            });
+            ui.label(
+                RichText::new("更改将在保存后生效")
+                    .font(font_ui(11.2))
+                    .color(p.text_faint),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, p, "保存").clicked() {
                     save = true;
@@ -851,6 +1485,19 @@ impl TermPierApp {
             // kept so SettingsDraft can reject it as stale if confirmed later.
             self.restore_defaults_feedback = None;
         }
+
+        if save
+            || close_reason.is_some()
+            || request_restore_defaults
+            || confirm_restore_defaults
+            || cancel_restore_defaults
+        {
+            window_memory.shortcut_capture = None;
+            window_memory.shortcut_error = None;
+            window_memory.binding_editor = None;
+        }
+        store_settings_window_memory(&ctx, &window_memory);
+
         if confirm_restore_defaults {
             self.confirm_restore_defaults_confirmation();
         } else if cancel_restore_defaults {
@@ -859,7 +1506,7 @@ impl TermPierApp {
             self.request_restore_defaults_confirmation();
         }
         if save {
-            self.save_settings_draft(ui.ctx());
+            self.save_settings_draft(&ctx);
         } else if let Some(reason) = close_reason {
             self.dismiss_settings(reason);
         }

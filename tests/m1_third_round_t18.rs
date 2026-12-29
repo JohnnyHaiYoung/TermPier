@@ -183,6 +183,27 @@ impl Ui {
         self.settle();
     }
 
+    /// Click the standard title-bar close (X) control of an egui Window. The
+    /// close icon is painted as strokes rather than text, so locate it from the
+    /// remembered window rectangle and the title label's vertical center.
+    fn click_window_close(&mut self, window_id: &str, title: &str) {
+        let title_y = self.find(title).y;
+        let area = self
+            .ctx
+            .memory(|memory| memory.area_rect(egui::Id::new(window_id)))
+            .expect("modal window area should be remembered");
+        // egui's remembered area rectangle includes the window shadow, so the
+        // title-bar button sits about 24-38px inside its right edge.
+        for offset in [31.0, 29.0, 33.0, 27.0, 35.0] {
+            let pos = Pos2::new(area.right() - offset, title_y);
+            self.click(pos, Btn::Primary);
+            if !self.has(title) {
+                return;
+            }
+        }
+        panic!("could not close window {window_id} via its title-bar close control");
+    }
+
     fn replace_text(&mut self, text: &str) {
         self.key(
             egui::Key::A,
@@ -352,7 +373,7 @@ fn setup_switched(host_name: &str) -> Switched {
             .and_then(|cfg| cfg.ssh_hosts.first().and_then(|h| h.credential_ref.clone()))
             .is_some_and(|r| r.ends_with(":password") && r != first_ref)
     });
-    u.pump(8, |ui| ui.visible("旧凭据独立删除确认"));
+    u.pump(8, |ui| ui.visible("旧凭据仍保存在系统凭据库"));
     let new_ref = Store::open(&u.run.db_path, Profile::Normal)
         .unwrap()
         .load_config()
@@ -412,8 +433,24 @@ fn switching_method_shows_independent_modal_cancel_keeps_both_and_restores_termi
     assert!(binding.generation.get() >= 1);
     assert_eq!(u.app.old_credential_submission_state(&binding), None);
     assert!(u.app.active_confirmation_count() >= 1);
-    u.left("保留旧凭据");
-    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    assert!(u.visible("旧凭据仍保存在系统凭据库"));
+    assert!(u.visible("取消"));
+    assert!(u.visible("确认删除旧凭据"));
+    let cancel_pos = u.find("取消");
+    let confirm_pos = u.find("确认删除旧凭据");
+    assert!(
+        cancel_pos.x < confirm_pos.x,
+        "secondary cancel must sit left of the dangerous confirm action"
+    );
+    assert!(
+        (cancel_pos.y - confirm_pos.y).abs() < 0.5,
+        "cancel and dangerous confirm must share the footer row"
+    );
+    assert!(!u.has("旧凭据独立删除确认"));
+    assert!(!u.has("保留旧凭据"));
+    assert!(!u.visible("关闭"));
+    u.left("取消");
+    u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(u.app.old_credential_submission_state(&binding), None);
     assert_eq!(credential_delete_ledger_count(u), 0);
@@ -451,7 +488,7 @@ fn escaping_old_credential_confirmation_keeps_both_credentials_and_restores_focu
     let u = &mut s.u;
     let binding = u.app.pending_old_credential_binding().expect("binding");
     u.key(egui::Key::Escape, Mods::default());
-    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(u.app.old_credential_submission_state(&binding), None);
     assert_eq!(credential_delete_ledger_count(u), 0);
@@ -483,7 +520,7 @@ fn old_credential_delete_double_click_deletes_only_old_once_settles_and_keeps_ne
     let binding = u.app.pending_old_credential_binding().expect("binding");
     u.rapid_double_left("确认删除旧凭据");
     u.pump(10, |ui| {
-        load_secret(&s.old_ref).ok().flatten().is_none() && !ui.has("旧凭据独立删除确认")
+        load_secret(&s.old_ref).ok().flatten().is_none() && !ui.has("旧凭据仍保存在系统凭据库")
     });
     u.settle();
     assert_eq!(load_secret(&s.old_ref).unwrap(), None);
@@ -558,8 +595,8 @@ fn config_revision_change_invalidates_old_credential_confirmation_without_delete
             .map(String::as_str),
         Some(s.new_secret.as_str())
     );
-    u.left("保留旧凭据");
-    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    u.left("取消");
+    u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     u.pump(4, |ui| ui.app.terminal_input_has_focus());
     assert!(u.app.terminal_input_has_focus());
 }
@@ -572,8 +609,13 @@ fn closing_old_credential_confirmation_keeps_both_clears_token_and_restores_focu
     let u = &mut s.u;
     let binding = u.app.pending_old_credential_binding().expect("binding");
     assert!(u.app.active_confirmation_count() >= 1);
-    u.left("关闭");
-    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    // The dialog no longer has a body Close button; the standard window
+    // title-bar close (X) must take the same cancel path and restore focus.
+    u.click_window_close(
+        "tp_ssh_old_credential_delete_modal",
+        "旧凭据仍保存在系统凭据库",
+    );
+    u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(u.app.old_credential_submission_state(&binding), None);
     assert_eq!(credential_delete_ledger_count(u), 0);
@@ -624,7 +666,7 @@ fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_u
     u.settle();
     assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
     assert!(
-        u.has("旧凭据独立删除确认"),
+        u.has("旧凭据仍保存在系统凭据库"),
         "modal must remain for the original host"
     );
     assert_eq!(u.app.active_confirmation_count(), 1);
@@ -645,10 +687,13 @@ fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_u
         Some(s.new_secret.as_str())
     );
 
-    // Close only cancels; target stays the original host and focus returns to
-    // its terminal input.
-    u.left("关闭");
-    u.pump(4, |ui| !ui.has("旧凭据独立删除确认"));
+    // Closing via the standard title-bar X only cancels; target stays the
+    // original host and focus returns to its terminal input.
+    u.click_window_close(
+        "tp_ssh_old_credential_delete_modal",
+        "旧凭据仍保存在系统凭据库",
+    );
+    u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(credential_delete_ledger_count(u), 0);

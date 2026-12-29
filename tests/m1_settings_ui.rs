@@ -228,11 +228,37 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     u.left_exact("设置");
     assert!(u.visible("恢复默认设置…"));
     assert!(!u.has("更改即时生效"));
+    for category in ["外观", "终端", "布局与窗口", "SSH 与文件", "快捷键"] {
+        assert!(u.visible(category), "missing H5 category {category}");
+    }
+    for unavailable in ["配色与高亮", "连接", "本地终端", "安全", "数据", "关于"] {
+        assert!(
+            !u.visible(unavailable),
+            "unimplemented settings category must not be shown: {unavailable}"
+        );
+    }
     assert!(u.visible("保存"));
     assert!(u.visible("取消"));
     assert!(u.visible("关闭"));
-    assert!(u.visible("16 pt"));
-    assert!(u.has("45 秒"));
+    assert_eq!(
+        u.labels
+            .iter()
+            .filter(|(label, _)| label == "更改将在保存后生效")
+            .count(),
+        1,
+        "footer keeps only one short save hint"
+    );
+    assert!(!u.has("跟随系统会响应"));
+    assert!(!u.has("保存至当前配置目录"));
+    assert!(!u.has("界面字体"));
+    // Only the active category is on screen: other category controls must not
+    // leak into the Appearance page.
+    assert!(u.visible("深色"));
+    assert!(u.visible("浅色"));
+    assert!(u.visible("跟随系统"));
+    assert!(!u.visible("16 pt"));
+    assert!(!u.visible("显示隐藏文件（点文件）"));
+    assert!(!u.visible("恢复默认布局"));
     assert_open_draft_is_clean(&mut u.app, &base);
 
     // Every edit below must remain draft-only: neither effective settings nor
@@ -245,6 +271,11 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
         ThemeSetting::Dark
     );
 
+    // Category switches keep editing the same shared draft.
+    u.left_exact("终端");
+    assert!(u.visible("16 pt"));
+    assert!(!u.visible("深色"));
+    assert!(!u.has("上方预览跟随"));
     u.left_exact("＋");
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
@@ -253,6 +284,8 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
         17
     );
 
+    u.left_exact("SSH 与文件");
+    assert!(u.has("45 秒"));
     u.left_exact("显示隐藏文件（点文件）");
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
@@ -329,7 +362,9 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     // Cancel after editing all existing draft fields.
     u.left_exact("设置");
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
+    u.left_exact("SSH 与文件");
     u.left_exact("显示隐藏文件（点文件）");
     u.app
         .settings_draft_mut()
@@ -350,6 +385,7 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     // Escape after a failed save must discard the retained invalid draft,
     // visible error, located errors and failure state as one unit.
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
     u.app
         .settings_draft_mut()
@@ -383,7 +419,9 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
 
     // Header close button is a dismissal, not a save.
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("−");
+    u.left_exact("SSH 与文件");
     u.left_exact("显示隐藏文件（点文件）");
     u.left_exact("关闭");
     assert!(u.app.settings_draft().is_none());
@@ -406,7 +444,9 @@ fn validation_failure_keeps_complete_draft_visible_without_persisting_then_retry
 
     u.left_exact("设置");
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
+    u.left_exact("SSH 与文件");
     u.left_exact("显示隐藏文件（点文件）");
     u.app
         .settings_draft_mut()
@@ -496,6 +536,7 @@ fn runtime_apply_failure_rolls_back_persistence_and_runtime_keeps_draft_and_emit
 
     u.left_exact("设置");
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
     // A valid snapshot value that the M1 legacy runtime cannot represent:
     // validation and persistence must pass first, then runtime application
@@ -592,9 +633,12 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
     a.left_exact("设置");
     b.left_exact("设置");
     a.left_exact("深色");
+    a.left_exact("终端");
+    b.left_exact("终端");
     a.left_exact("＋");
     b.left_exact("＋");
     b.left_exact("＋");
+    a.left_exact("SSH 与文件");
     a.left_exact("显示隐藏文件（点文件）");
     b.app
         .settings_draft_mut()
@@ -682,13 +726,14 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
 
     u.left_exact("设置");
     assert!(u.visible("恢复默认设置…"));
-    assert!(u.visible("恢复默认布局"));
+    assert!(!u.visible("恢复默认布局"));
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
 
     // Create a non-default draft, including a valid field outside the four
     // legacy settings controls. Confirming Scope::All must reset all of it.
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
     u.app
         .settings_draft_mut()
@@ -789,6 +834,8 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     // “恢复默认布局” stays an independent immediate action: no second
     // confirmation is required, layouts are cleared now, and settings are
     // neither reset nor saved by it.
+    u.left_exact("布局与窗口");
+    assert!(u.visible("恢复默认布局"));
     u.left_exact("恢复默认布局");
     assert!(u.has("已恢复所有主机的默认布局"));
     assert!(
@@ -816,6 +863,7 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
 
     u.left_exact("设置");
     u.left_exact("深色");
+    u.left_exact("终端");
     u.left_exact("＋");
     let edited_snapshot = u.app.settings_draft().unwrap().draft().clone();
     let edited_revision = u.app.settings_draft().unwrap().edit_revision();
@@ -991,6 +1039,7 @@ fn save_success_discards_unconfirmed_restore_defaults_confirmation() {
     let mut u = Ui::new(run.clone());
 
     u.left_exact("设置");
+    u.left_exact("终端");
     u.left_exact("＋");
     u.left_exact("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());

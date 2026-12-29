@@ -742,6 +742,9 @@ fn sftp_hidden_filter_clears_invisible_selection_via_toolbar_menu_and_settings()
     u.left(".hidden");
     u.settle();
     u.left("设置");
+    // H5 settings shows one category at a time; open the SSH/files page that
+    // owns the real hidden-files checkbox before interacting with it.
+    u.left("SSH 与文件");
     u.pump(4, |ui| ui.has("显示隐藏文件（点文件）"));
     u.left("显示隐藏文件（点文件）");
     u.settle();
