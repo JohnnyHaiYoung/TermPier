@@ -85,6 +85,23 @@ pub(super) struct PendingCredentialDeleteUi {
     pub request_id: u64,
 }
 
+/// Independent confirmation for an old credential reference left behind after
+/// saving a new reference for a switched authentication method. Saving the new
+/// credential never implies consent to delete the old one.
+#[derive(Clone)]
+pub(super) struct OldCredentialDeleteUi {
+    pub workspace_id: String,
+    pub config_host_id: String,
+    pub host_label: String,
+    pub host_address: String,
+    pub old_credential_ref: String,
+    pub new_credential_ref: String,
+    pub generation: u64,
+    pub config_revision: u64,
+    pub error: Option<String>,
+    pub confirmation: Option<ConfirmToken>,
+}
+
 pub(super) struct AuthPromptUi {
     pub workspace_id: String,
     pub config_host_id: String,
@@ -199,6 +216,7 @@ pub(super) struct RealSshUi {
     pub monitor_configs: HashMap<String, MonitorUiConfig>,
     pub monitor_signal_dialog: Option<ProcessSignalDialogUi>,
     pub credential_forget: Option<CredentialForgetUi>,
+    pub old_credential_delete: Option<OldCredentialDeleteUi>,
     pub pending_credential_deletes: Vec<PendingCredentialDeleteUi>,
     /// Highest generation already used for a host workspace. Reopening the
     /// same host after a close starts above this watermark, so delayed events
@@ -242,6 +260,7 @@ impl Default for RealSshUi {
             monitor_configs: HashMap::new(),
             monitor_signal_dialog: None,
             credential_forget: None,
+            old_credential_delete: None,
             pending_credential_deletes: Vec::new(),
             retired_generations: HashMap::new(),
         }
@@ -268,6 +287,7 @@ impl RealSshUi {
             || self.fs_dialog.is_some()
             || self.monitor_signal_dialog.is_some()
             || self.credential_forget.is_some()
+            || self.old_credential_delete.is_some()
     }
     fn has_active_work(&self) -> bool {
         self.workspaces.values().any(|ws| {
@@ -886,6 +906,51 @@ impl TermPierApp {
         }
     }
 
+    /// Bind an old-credential deletion confirmation to the host/config target,
+    /// old reference, current new reference, config revision and workspace
+    /// generation. Saving the new credential never opens this token.
+    fn old_credential_delete_binding(dialog: &OldCredentialDeleteUi) -> Option<ConfirmBinding> {
+        let generation = ConnectionGeneration::new(dialog.config_revision.max(1)).ok()?;
+        use sha2::{Digest, Sha256};
+        let material = format!(
+            "credentials.delete_old|{}|{}|{}|{}|{}|{}|{}",
+            dialog.workspace_id,
+            dialog.config_host_id,
+            dialog.generation,
+            dialog.old_credential_ref,
+            dialog.new_credential_ref,
+            dialog.config_revision,
+            dialog.host_label
+        );
+        let digest = Sha256::digest(material.as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        let version = u64::from_be_bytes(first);
+        Some(ConfirmBinding::new(
+            "credentials.delete_old",
+            format!(
+                "credential.delete_old:{}:{}",
+                dialog.config_host_id, dialog.old_credential_ref
+            ),
+            generation,
+            version,
+        ))
+    }
+
+    /// Binding of the current old-credential independent confirmation.
+    pub fn pending_old_credential_binding(&self) -> Option<ConfirmBinding> {
+        let dialog = self.real_ssh.old_credential_delete.as_ref()?;
+        Self::old_credential_delete_binding(dialog)
+    }
+
+    /// SubmissionGate state for an old-credential deletion confirmation.
+    pub fn old_credential_submission_state(
+        &self,
+        binding: &ConfirmBinding,
+    ) -> Option<OperationState> {
+        self.submission_gate.state_for(binding)
+    }
+
     fn credential_forget_binding(
         host_id: &str,
         credential_ref: &str,
@@ -1088,6 +1153,46 @@ impl TermPierApp {
                 self.set_notice(NoticeKind::Warn, format!("最近使用时间保存失败：{err}"));
             } else if let Ok(new_config) = self.store.load_config() {
                 self.config = new_config;
+                // T18: a successful connect touches last_used_at, which advances
+                // the config revision after CredentialSaved opened the old-credential
+                // confirmation. That timestamp-only save is not a target/version
+                // change, so refresh the pending dialog's revision and token. A real
+                // peer/config change (e.g. added group) never passes through here and
+                // still invalidates the confirmation.
+                let target_matches =
+                    self.real_ssh
+                        .old_credential_delete
+                        .as_ref()
+                        .is_some_and(|dialog| {
+                            dialog.config_host_id == config_host_id
+                                && self
+                                    .config
+                                    .host(&dialog.config_host_id)
+                                    .and_then(|host| host.credential_ref.as_deref())
+                                    == Some(dialog.new_credential_ref.as_str())
+                                && self
+                                    .real_ssh
+                                    .workspaces
+                                    .get(&dialog.workspace_id)
+                                    .is_some_and(|ws| ws.generation == dialog.generation)
+                        });
+                if target_matches {
+                    if let Some(dialog) = self.real_ssh.old_credential_delete.as_mut() {
+                        if let Some(old_token) = dialog.confirmation.take() {
+                            self.confirm_gate.cancel(&old_token);
+                        }
+                        dialog.config_revision = self.config.revision() as u64;
+                        dialog.confirmation =
+                            Self::old_credential_delete_binding(dialog).map(|binding| {
+                                self.confirm_gate.open(
+                                    binding.action,
+                                    binding.target,
+                                    binding.generation,
+                                    binding.version,
+                                )
+                            });
+                    }
+                }
             }
         }
     }
@@ -1637,6 +1742,20 @@ impl TermPierApp {
                 }
             }
         }
+        if self
+            .real_ssh
+            .old_credential_delete
+            .as_ref()
+            .is_some_and(|dialog| {
+                dialog.workspace_id == host_id || dialog.config_host_id == host_id
+            })
+        {
+            if let Some(dialog) = self.real_ssh.old_credential_delete.take() {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+            }
+        }
         self.real_ssh.monitor_hosts.remove(host_id);
         self.real_ssh.monitor_configs.remove(host_id);
         if self
@@ -2044,29 +2163,42 @@ impl TermPierApp {
                         NoticeKind::Success,
                         "已按你的选择把凭据保存到系统凭据库；配置中只记录凭据引用。".to_string(),
                     );
-                    // A credential reference is scoped by auth method. If the user
-                    // switched method and opted in again, remove the old entry in the
-                    // background so it is not left orphaned.
+                    // T18: saving the new reference is NOT consent to delete an
+                    // old, method-scoped entry. Keep the old credential untouched
+                    // and ask for an independent explicit confirmation.
                     if let Some(old) = old_reference.filter(|old| old != &credential_ref) {
-                        self.real_ssh_ensure_cred_worker();
-                        let request_id = self.next_ssh_request_id();
-                        let sent = self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
-                            worker.send(CredentialCommand::Delete {
-                                request_id,
-                                host_id: config_id.clone(),
-                                reference: old.clone(),
-                            })
-                        });
-                        if sent {
-                            if let Some(key) =
-                                OperationKey::request(&host_id, generation, request_id)
-                            {
-                                self.runtime.operation_ledger_mut().begin(
-                                    key,
-                                    BackgroundOperationKind::CredentialDelete,
-                                    None,
-                                );
+                        if let Some(old_dialog) = self.real_ssh.old_credential_delete.take() {
+                            if let Some(token) = &old_dialog.confirmation {
+                                self.confirm_gate.cancel(token);
                             }
+                        }
+                        if let Some((host_label, host_address)) = self
+                            .config
+                            .host(&config_id)
+                            .map(|h| (h.name.clone(), h.address.clone()))
+                        {
+                            let mut dialog = OldCredentialDeleteUi {
+                                workspace_id: host_id,
+                                config_host_id: config_id,
+                                host_label,
+                                host_address,
+                                old_credential_ref: old,
+                                new_credential_ref: credential_ref.clone(),
+                                generation,
+                                config_revision: self.config.revision() as u64,
+                                error: None,
+                                confirmation: None,
+                            };
+                            dialog.confirmation =
+                                Self::old_credential_delete_binding(&dialog).map(|binding| {
+                                    self.confirm_gate.open(
+                                        binding.action,
+                                        binding.target,
+                                        binding.generation,
+                                        binding.version,
+                                    )
+                                });
+                            self.real_ssh.old_credential_delete = Some(dialog);
                         }
                     }
                 }
@@ -2498,6 +2630,17 @@ impl TermPierApp {
             }
             return true;
         }
+        if let Some(dialog) = self.real_ssh.old_credential_delete.take() {
+            if let Some(token) = &dialog.confirmation {
+                self.confirm_gate.cancel(token);
+            }
+            self.pending_focus_terminal = true;
+            self.set_notice(
+                NoticeKind::Info,
+                "已保留旧凭据；未删除任何系统凭据库条目。".to_string(),
+            );
+            return true;
+        }
         if let Some(dialog) = self.real_ssh.credential_forget.take() {
             if let Some(token) = &dialog.confirmation {
                 self.confirm_gate.cancel(token);
@@ -2540,6 +2683,149 @@ impl TermPierApp {
                 egui::Id::new("tp_real_ssh_scrim"),
             ))
             .rect_filled(ctx.screen_rect(), 0.0, p.scrim);
+        }
+        if let Some(mut dialog) = self.real_ssh.old_credential_delete.take() {
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("旧凭据仍保存在系统凭据库")
+                .id(Id::new("tp_ssh_old_credential_delete_modal"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(600.0);
+                    ui.label(RichText::new("旧凭据独立删除确认").font(font_bold(19.0)).color(p.text));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("主机：{}（{}）", dialog.host_label, dialog.host_address)).font(font_ui(12.2)));
+                    ui.label(RichText::new(format!("主机 ID：{}", dialog.config_host_id)).font(font_mono(10.6)).color(p.text_muted));
+                    ui.add(egui::Label::new(RichText::new(format!("旧凭据引用：{}", dialog.old_credential_ref)).font(font_mono(10.6))).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.add(egui::Label::new(RichText::new(format!("新保存凭据引用（不会被删除）：{}", dialog.new_credential_ref)).font(font_mono(10.4)).color(p.text_muted)).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("保存新凭据不等于同意删除旧凭据。旧条目仍保留在系统凭据库，只有在此明确确认后才会删除；不会显示、读取或写入任何密码/密钥内容。").font(font_ui(11.0)).color(p.warn));
+                    if let Some(error) = dialog.error.clone() {
+                        ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("保留旧凭据").clicked() { cancel = true; }
+                        if ui.button("确认删除旧凭据").clicked() { confirm = true; }
+                    });
+                });
+            if cancel {
+                if let Some(token) = &dialog.confirmation {
+                    self.confirm_gate.cancel(token);
+                }
+                self.pending_focus_terminal = true;
+                self.set_notice(
+                    NoticeKind::Info,
+                    "已保留旧凭据；未删除任何系统凭据库条目。".to_string(),
+                );
+            } else if confirm {
+                let current_ok = self.config.revision() as u64 == dialog.config_revision
+                    && self
+                        .config
+                        .host(&dialog.config_host_id)
+                        .and_then(|host| host.credential_ref.as_deref())
+                        == Some(dialog.new_credential_ref.as_str())
+                    && self
+                        .real_ssh
+                        .workspaces
+                        .get(&dialog.workspace_id)
+                        .is_some_and(|ws| ws.generation == dialog.generation);
+                let current_binding = if current_ok {
+                    Self::old_credential_delete_binding(&dialog)
+                } else {
+                    None
+                };
+                let token = dialog.confirmation.clone();
+                let mut keep_dialog = true;
+                if let (Some(binding), Some(token)) = (current_binding, token) {
+                    match self.confirm_gate.validate(&token, &binding) {
+                        Ok(()) => match self.submission_gate.begin(&binding) {
+                            SubmissionDecision::Started(operation_id) => {
+                                self.real_ssh_ensure_cred_worker();
+                                let request_id = self.next_ssh_request_id();
+                                let sent =
+                                    self.real_ssh.cred_worker.as_ref().is_some_and(|worker| {
+                                        worker.send(CredentialCommand::Delete {
+                                            request_id,
+                                            host_id: dialog.config_host_id.clone(),
+                                            reference: dialog.old_credential_ref.clone(),
+                                        })
+                                    });
+                                if sent {
+                                    if let Some(key) = OperationKey::request(
+                                        &dialog.workspace_id,
+                                        dialog.generation,
+                                        request_id,
+                                    ) {
+                                        self.runtime.operation_ledger_mut().begin(
+                                            key,
+                                            BackgroundOperationKind::CredentialDelete,
+                                            None,
+                                        );
+                                    }
+                                    self.confirm_gate.cancel(&token);
+                                    self.real_ssh.pending_credential_deletes.push(
+                                        PendingCredentialDeleteUi {
+                                            host_id: dialog.config_host_id.clone(),
+                                            credential_ref: dialog.old_credential_ref.clone(),
+                                            operation_id,
+                                            request_id,
+                                        },
+                                    );
+                                    self.set_notice(
+                                        NoticeKind::Info,
+                                        "正在后台删除旧凭据条目…".to_string(),
+                                    );
+                                    self.pending_focus_terminal = true;
+                                    keep_dialog = false;
+                                } else {
+                                    let _ = self
+                                        .submission_gate
+                                        .settle_failure(&operation_id, ErrorCategory::ConfigError);
+                                    self.confirm_gate.cancel(&token);
+                                    dialog.confirmation = Self::old_credential_delete_binding(
+                                        &dialog,
+                                    )
+                                    .map(|binding| {
+                                        self.confirm_gate.open(
+                                            binding.action,
+                                            binding.target,
+                                            binding.generation,
+                                            binding.version,
+                                        )
+                                    });
+                                    dialog.error = Some("无法发送旧凭据删除请求：系统凭据服务不可用，未删除任何凭据。".to_string());
+                                }
+                            }
+                            _ => {
+                                self.confirm_gate.cancel(&token);
+                                dialog.confirmation = None;
+                                dialog.error = Some("该旧凭据删除已提交或结果未确认，本次不会重复发送；请关闭后查看通知。".to_string());
+                            }
+                        },
+                        Err(_) => {
+                            self.confirm_gate.cancel(&token);
+                            dialog.confirmation = None;
+                            dialog.error = Some("旧凭据删除确认已失效（主机、旧引用、新引用、配置版本或连接代际已变化），未删除任何凭据。".to_string());
+                        }
+                    }
+                } else {
+                    if let Some(token) = &dialog.confirmation {
+                        self.confirm_gate.cancel(token);
+                    }
+                    dialog.confirmation = None;
+                    dialog.error =
+                        Some("旧凭据引用或当前配置已变化，确认无效；未删除任何凭据。".to_string());
+                }
+                if keep_dialog {
+                    self.real_ssh.old_credential_delete = Some(dialog);
+                }
+            } else {
+                self.real_ssh.old_credential_delete = Some(dialog);
+            }
         }
         if let Some(mut dialog) = self.real_ssh.credential_forget.take() {
             let mut cancel = false;

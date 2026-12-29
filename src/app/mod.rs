@@ -1062,6 +1062,12 @@ impl TermPierApp {
         self.config.revision()
     }
 
+    /// Real egui focus state captured during the terminal render (used by the
+    /// T18 focus-restoration evidence after closing the old-credential modal).
+    pub fn terminal_input_has_focus(&self) -> bool {
+        self.terminal_input_focused
+    }
+
     /// Re-read the committed configuration snapshot. Exposed so UI tests can
     /// verify that a refreshed target/version invalidates a pending confirmation.
     pub fn sync_config_from_store(&mut self) -> Result<(), AppError> {
