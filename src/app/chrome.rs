@@ -6,6 +6,7 @@ use crate::config::display_host_address;
 use crate::layout::Side;
 use crate::model::*;
 use crate::shortcuts::action_ids;
+use crate::ssh::SshStatus;
 use crate::theme::*;
 use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -27,10 +28,26 @@ impl TermPierApp {
 
         // Snapshot data needed for labels before interacting with self.
         let active_host = self.active_host.clone().filter(|_| self.mode == Mode::Ssh);
+        // A real workspace may be an independent connection whose runtime id is
+        // `config_host#independent-N`. Resolve its owning config host and live
+        // status from the workspace itself, never from a selected row guess.
+        let active_real_status = active_host
+            .as_deref()
+            .and_then(|id| self.real_ssh.workspaces.get(id))
+            .map(|ws| ws.status.clone());
+        let active_config_host_id = active_host
+            .as_deref()
+            .and_then(|id| self.real_ssh.workspaces.get(id))
+            .map(|ws| ws.config_host_id.clone());
         let target_host: Option<SshHostConfig> = if self.mode == Mode::Ssh {
-            active_host
+            active_config_host_id
                 .as_deref()
                 .and_then(|id| self.config.host(id).cloned())
+                .or_else(|| {
+                    active_host
+                        .as_deref()
+                        .and_then(|id| self.config.host(id).cloned())
+                })
                 .or_else(|| {
                     self.selected_ssh_host
                         .as_deref()
@@ -134,6 +151,7 @@ impl TermPierApp {
                             format!("{}  ▾", host.name)
                         } else if self.selected_ssh_host.as_deref() == Some(host.id.as_str())
                             && !is_demo_workspace
+                            && active_real_status.is_none()
                         {
                             format!("{} / {}  ·  未连接  ▾", target_group_path, host.name)
                         } else {
@@ -204,6 +222,33 @@ impl TermPierApp {
                         if is_demo_workspace {
                             chip(ui, p, "演示会话", p.ok, p.ok_soft)
                                 .on_hover_text("演示模式中的模拟登录态；不是真实 SSH 连接");
+                        } else if let Some(status) = &active_real_status {
+                            let (label, fg, bg, hover) = match status {
+                                SshStatus::Connected => {
+                                    ("已连接", p.ok, p.ok_soft, "真实 SSH 工作区已连接")
+                                }
+                                SshStatus::Connecting
+                                | SshStatus::VerifyingHostKey
+                                | SshStatus::Authenticating => (
+                                    "连接中…",
+                                    p.warn,
+                                    p.warn_soft,
+                                    "真实 SSH 工作区正在建立连接",
+                                ),
+                                SshStatus::Interrupted { .. } => {
+                                    ("已中断", p.danger, p.danger_soft, "真实 SSH 连接已中断")
+                                }
+                                SshStatus::Failed { .. } => {
+                                    ("连接失败", p.danger, p.danger_soft, "真实 SSH 连接失败")
+                                }
+                                SshStatus::Closed => (
+                                    "连接已关闭",
+                                    p.warn,
+                                    p.warn_soft,
+                                    "真实 SSH 连接已关闭；可重新登录",
+                                ),
+                            };
+                            chip(ui, p, label, fg, bg).on_hover_text(hover);
                         } else {
                             chip(ui, p, "未连接", p.warn, p.warn_soft)
                                 .on_hover_text("未连接：在主机卡片点击「连接…」发起 SSH 登录");

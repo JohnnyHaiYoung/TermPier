@@ -3,7 +3,7 @@
 //! external commands are executed.
 
 use crate::config::ConfigState;
-use crate::m1::errors::{sanitize_json_text, RedactionTarget};
+use crate::m1::errors::{sanitize_json_text, sanitize_text, RedactionTarget};
 use crate::model::*;
 use serde_json::{json, Value};
 
@@ -304,7 +304,9 @@ pub fn parse_ssh_config(input: &str, existing: &ConfigState) -> ImportPreview {
                     preview.skipped.push(ImportSkipped {
                         line: Some(block.start_line),
                         label: name,
-                        reason: format!("端口无效：{}", strip_quotes(raw)),
+                        // Do not echo the raw invalid Port value: it may contain
+                        // arbitrary (password-like) input. Keep the actionable reason.
+                        reason: "端口无效：需为 1–65535 的整数".to_string(),
                     });
                     return;
                 }
@@ -476,6 +478,12 @@ pub fn parse_ssh_config(input: &str, existing: &ConfigState) -> ImportPreview {
         }
     }
     finish(current.take(), existing, &mut preview);
+    // Defense in depth at the import source: every skipped label/reason is
+    // shown in the preview, so all of them pass through the shared redactor.
+    for skipped in &mut preview.skipped {
+        skipped.label = sanitize_text(&skipped.label);
+        skipped.reason = sanitize_text(&skipped.reason);
+    }
     preview
 }
 
@@ -529,6 +537,10 @@ pub fn apply_import(config: &mut ConfigState, preview: &ImportPreview) -> Import
                 reason: format!("导入失败：{err}"),
             }),
         }
+    }
+    for skipped in &mut report.skipped {
+        skipped.label = sanitize_text(&skipped.label);
+        skipped.reason = sanitize_text(&skipped.reason);
     }
     report
 }

@@ -2,6 +2,7 @@
 //! scheduling helpers. All network execution lives in ssh.rs on independent
 //! SSH exec channels; this module never sends commands to a terminal channel.
 
+use crate::m1::errors::sanitize_text;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -415,6 +416,19 @@ fn sections(stdout: &str) -> HashMap<String, String> {
     let mut current: Option<String> = None;
     for line in stdout.lines() {
         if let Some(name) = line.strip_prefix("#TP_") {
+            // `echo "#TP_SYSTEMD_RC=$?"` in CMD_SYSTEM is a content marker, not
+            // a new section header; keep it in the SYSTEMD section so the
+            // service exit-code/error path is actually reachable.
+            if name.starts_with("SYSTEMD_RC=") {
+                if let Some(sec) = current.as_ref() {
+                    let entry = out.entry(sec.clone()).or_default();
+                    if !entry.is_empty() {
+                        entry.push('\n');
+                    }
+                    entry.push_str(line);
+                }
+                continue;
+            }
             current = Some(name.trim().to_string());
             if let Some(sec) = current.as_ref() {
                 out.entry(sec.clone()).or_default();
@@ -931,7 +945,10 @@ fn parse_systemd(section: &str, output_truncated: bool) -> MonitorServicesData {
             data.message = Some("远端缺少 systemctl，无法读取服务状态".to_string());
             return data;
         }
-        if let Some(rest) = line.strip_prefix("TP_SYSTEMD_RC=") {
+        if let Some(rest) = line
+            .strip_prefix("TP_SYSTEMD_RC=")
+            .or_else(|| line.strip_prefix("#TP_SYSTEMD_RC="))
+        {
             saw_rc = rest.trim().parse().ok();
             continue;
         }
@@ -948,7 +965,7 @@ fn parse_systemd(section: &str, output_truncated: bool) -> MonitorServicesData {
             || lower.contains("not been booted with systemd")
             || lower.contains("failed to connect to bus")
         {
-            messages.push(line.to_string());
+            messages.push(sanitize_text(line));
             continue;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -979,11 +996,11 @@ fn parse_systemd(section: &str, output_truncated: bool) -> MonitorServicesData {
     if let Some(rc) = saw_rc {
         if rc != 0 {
             data.availability = ServiceAvailability::Error;
-            data.message = Some(if messages.is_empty() {
+            data.message = Some(sanitize_text(&if messages.is_empty() {
                 format!("systemctl 退出码 {rc}")
             } else {
                 messages.join("；")
-            });
+            }));
             return data;
         }
     }
@@ -1049,7 +1066,10 @@ pub fn parse_containers(
             data.context = Some(rest.trim().to_string());
             continue;
         }
-        if let Some(rest) = l.strip_prefix("TP_DOCKER_LS_RC=") {
+        if let Some(rest) = l
+            .strip_prefix("TP_DOCKER_LS_RC=")
+            .or_else(|| l.strip_prefix("#TP_DOCKER_LS_RC="))
+        {
             rc = rest.trim().parse().ok();
             continue;
         }
@@ -1078,7 +1098,8 @@ pub fn parse_containers(
         {
             data.availability = DockerAvailability::RemoteContext;
             data.message = Some(format!(
-                "Docker 上下文指向其他服务器（{ctx}），已停止自动采集"
+                "Docker 上下文指向其他服务器（{}），已停止自动采集",
+                sanitize_text(ctx)
             ));
             return Ok((data, degradations));
         }
@@ -1091,11 +1112,11 @@ pub fn parse_containers(
             .cloned()
             .collect::<Vec<_>>()
             .join("；");
-        data.message = Some(if msg.is_empty() {
+        data.message = Some(sanitize_text(&if msg.is_empty() {
             format!("docker 退出码 {:?}", rc)
         } else {
             msg
-        });
+        }));
         return Ok((data, degradations));
     }
     if output.truncated {

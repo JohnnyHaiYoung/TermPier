@@ -120,6 +120,11 @@ fn parent_remote_dir(path: &str) -> Option<String> {
 
 impl TermPierApp {
     pub(super) fn real_sftp_on_connected(&mut self, host_id: &str, generation: u64) {
+        // Defense in depth: never rebuild SFTP projection state for a closed
+        // or stale workspace generation (the caller already rejects it).
+        if !self.real_workspace_generation_matches(host_id, generation) {
+            return;
+        }
         let state = self
             .real_ssh
             .sftp

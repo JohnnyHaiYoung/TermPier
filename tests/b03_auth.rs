@@ -503,26 +503,31 @@ fn agent_provider_success_via_injected_test_pipe_never_exports_or_copies_private
             let pipe_for_listener = pipe_for_agent.clone();
             let (conn_tx, mut conn_rx) =
                 tokio::sync::mpsc::channel::<std::io::Result<NamedPipeServer>>(8);
+            // Create the first server instance before spawning the accept loop.
+            // This removes the scheduling race where the client retries for a
+            // pipe that does not exist yet. Creation errors are loud so a
+            // sandbox that denies named pipes is distinguishable from a hang.
+            let first_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe_for_listener)
+                .expect("create first injected test agent pipe server");
             let listener_task = tokio::spawn(async move {
-                let mut first = true;
+                let mut server = first_server;
                 loop {
-                    let created = if first {
-                        ServerOptions::new()
-                            .first_pipe_instance(true)
-                            .create(&pipe_for_listener)
-                    } else {
-                        ServerOptions::new().create(&pipe_for_listener)
-                    };
-                    let Ok(server) = created else {
-                        break;
-                    };
                     if server.connect().await.is_err() {
                         break;
                     }
-                    first = false;
                     if conn_tx.send(Ok(server)).await.is_err() {
                         break;
                     }
+                    let next = match ServerOptions::new().create(&pipe_for_listener) {
+                        Ok(server) => server,
+                        Err(error) => {
+                            eprintln!("create next injected test agent pipe server: {error}");
+                            break;
+                        }
+                    };
+                    server = next;
                 }
             });
             let stream = futures::stream::poll_fn(move |cx| conn_rx.poll_recv(cx));
@@ -532,7 +537,7 @@ fn agent_provider_success_via_injected_test_pipe_never_exports_or_copies_private
             });
             // The test provider adds one identity only to its private test pipe.
             let mut client = None;
-            for _ in 0..200 {
+            for _ in 0..1000 {
                 match AgentClient::connect_named_pipe(&pipe_for_agent).await {
                     Ok(connected) => {
                         client = Some(connected);

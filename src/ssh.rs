@@ -6,6 +6,7 @@
 //! Every event carries workspace/host id, connection generation and — where a
 //! terminal is involved — terminal id and request id.
 
+use crate::m1::errors::sanitize_text;
 use crate::model::AuthMethod;
 use crate::monitor;
 use crate::sftp_ops::{
@@ -1946,7 +1947,7 @@ async fn run_monitor_log(
                             generation,
                             log_id,
                             stderr: false,
-                            text: piece.to_string(),
+                            text: sanitize_text(piece),
                         })
                         .await;
                 }
@@ -1956,7 +1957,7 @@ async fn run_monitor_log(
                 }
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
-                let text = String::from_utf8_lossy(&data).to_string();
+                let text = sanitize_text(&String::from_utf8_lossy(&data));
                 if bytes + text.len() > monitor::LOG_MAX_BYTES {
                     truncated = true;
                     let _ = channel.close().await;

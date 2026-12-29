@@ -117,6 +117,26 @@ fn wait_for_success(
     }
 }
 
+/// Windows may expose TEMP through an 8.3 short path while PowerShell reports
+/// the canonical long path (or vice versa). Both name the same directory, so
+/// compare filesystem-canonical paths case-insensitively instead of raw text.
+fn assert_cwd_matches(output: &str, prefix: &str, expected: &Path) {
+    let actual = output
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("missing {prefix} in output: {output:?}"));
+    let actual = std::fs::canonicalize(actual).unwrap_or_else(|_| Path::new(actual).to_path_buf());
+    let expected = std::fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    assert!(
+        actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy()),
+        "CWD mismatch: expected {expected:?}, got {actual:?} (raw {actual:?})"
+    );
+}
+
 fn print_evidence(output: &[u8]) {
     for line in String::from_utf8_lossy(output)
         .lines()
@@ -149,7 +169,7 @@ fn real_powershell_conpty_supports_io_resize_cwd_and_clean_exit() {
     wait_for_success(&mut pty, &mut output, observed_exit);
     let text = String::from_utf8_lossy(&output);
     assert!(text.contains("M0_PS_VERSION=5.1."));
-    assert!(text.contains(&format!("M0_PS_CWD={}", directory.path().display())));
+    assert_cwd_matches(&text, "M0_PS_CWD=", directory.path());
     assert!(text.contains("M0_PS_SIZE=120x40"));
     print_evidence(&output);
 }
@@ -163,6 +183,6 @@ fn real_cmd_conpty_supports_io_cwd_and_clean_exit() {
     let (mut output, observed_exit) = wait_for_output(&mut pty, "M0_CMD_OK");
     wait_for_success(&mut pty, &mut output, observed_exit);
     let text = String::from_utf8_lossy(&output);
-    assert!(text.contains(&format!("M0_CMD_CWD={}", directory.path().display())));
+    assert_cwd_matches(&text, "M0_CMD_CWD=", directory.path());
     print_evidence(&output);
 }

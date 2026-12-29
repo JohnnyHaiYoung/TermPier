@@ -77,7 +77,15 @@ pub(super) struct CredentialForgetUi {
 
 #[derive(Clone)]
 pub(super) struct PendingCredentialDeleteUi {
-    pub host_id: String,
+    /// Owning real workspace id (an original host id or `host#independent-N`).
+    /// Closing that exact workspace/generation releases this wait; closing a
+    /// sibling workspace that shares the same config host never touches it.
+    pub workspace_id: String,
+    /// Connection generation captured when the delete command was sent.
+    pub generation: u64,
+    /// Config host id echoed by `CredentialResult::Deleted` and used to clear
+    /// the config credential reference only for this exact target.
+    pub config_host_id: String,
     pub credential_ref: String,
     pub operation_id: OperationId,
     /// Numeric request id of the CredentialCommand::Delete whose result may
@@ -811,33 +819,67 @@ impl TermPierApp {
                 reference,
                 result,
             } => {
-                // Results are bound to the exact active CredentialDelete
-                // record/request id. A stale reply for an already-cancelled,
-                // closed or otherwise finished delete is ignored entirely.
-                let Some(operation) = self
-                    .credential_operation(BackgroundOperationKind::CredentialDelete, request_id)
-                else {
-                    return;
-                };
-                if !operation.is_active() {
-                    return;
-                }
+                // Match the exact capture (request id plus config target and
+                // reference) stored when the delete was sent. Ownership is the
+                // pending record's workspace/generation, never the active tab.
+                let pending_index =
+                    self.real_ssh
+                        .pending_credential_deletes
+                        .iter()
+                        .position(|pending| {
+                            pending.request_id == request_id
+                                && pending.config_host_id == host_id
+                                && pending.credential_ref == reference
+                        });
                 let mismatched_pending =
                     self.real_ssh
                         .pending_credential_deletes
                         .iter()
                         .any(|pending| {
                             pending.request_id == request_id
-                                && (pending.host_id != host_id
+                                && (pending.config_host_id != host_id
                                     || pending.credential_ref != reference)
                         });
                 if mismatched_pending {
-                    let _ = self
-                        .runtime
-                        .operation_ledger_mut()
-                        .finish(&operation.operation_id, false);
+                    if let Some(operation) = self
+                        .credential_operation(BackgroundOperationKind::CredentialDelete, request_id)
+                    {
+                        if operation.is_active() {
+                            let _ = self
+                                .runtime
+                                .operation_ledger_mut()
+                                .finish(&operation.operation_id, false);
+                        }
+                    }
                     return;
                 }
+                let operation = self
+                    .credential_operation(BackgroundOperationKind::CredentialDelete, request_id);
+                // A matching result that arrives after the owning workspace's
+                // connection failed/cancelled/closed (ledger record inactive or
+                // removed) must still settle the pending wait exactly once, as
+                // an unknown outcome — never as a successful deletion.
+                let inactive = match operation.as_ref() {
+                    Some(operation) => !operation.is_active(),
+                    None => true,
+                };
+                if inactive {
+                    if let Some(index) = pending_index {
+                        let pending = self.real_ssh.pending_credential_deletes.remove(index);
+                        let _ = self
+                            .submission_gate
+                            .settle_failure(&pending.operation_id, ErrorCategory::OutcomeUnknown);
+                        self.set_notice(
+                            NoticeKind::Warn,
+                            "连接已中断或凭据删除任务已失效：迟到的删除回执按结果未知处理，请核对系统凭据库；未将其视为删除成功。"
+                                .to_string(),
+                        );
+                    }
+                    return;
+                }
+                let Some(operation) = operation else {
+                    return;
+                };
                 if !self
                     .runtime
                     .operation_ledger_mut()
@@ -845,15 +887,7 @@ impl TermPierApp {
                 {
                     return;
                 }
-                let pending_delete = self
-                    .real_ssh
-                    .pending_credential_deletes
-                    .iter()
-                    .position(|p| {
-                        p.request_id == request_id
-                            && p.host_id == host_id
-                            && p.credential_ref == reference
-                    })
+                let pending_delete = pending_index
                     .map(|index| self.real_ssh.pending_credential_deletes.remove(index));
                 if let Some(pending) = pending_delete {
                     if result.is_ok() {
@@ -1525,6 +1559,26 @@ impl TermPierApp {
         self.runtime.operation_ledger()
     }
 
+    /// M1-T11: read-only diagnostic of the SFTP projection state generation
+    /// for one real workspace (None when no state exists). Used by ownership
+    /// tests to prove late Connected events cannot rebuild closed state.
+    pub fn background_sftp_generation(&self, host_id: &str) -> Option<u64> {
+        self.real_ssh
+            .sftp
+            .get(host_id)
+            .map(|state| state.generation)
+    }
+
+    /// M1-T11: request ids of credential deletions still awaiting a terminal
+    /// result. Diagnostics for one-time gate/pending settlement tests.
+    pub fn pending_credential_delete_request_ids(&self) -> Vec<u64> {
+        self.real_ssh
+            .pending_credential_deletes
+            .iter()
+            .map(|pending| pending.request_id)
+            .collect()
+    }
+
     /// M1-T11: deterministic event entry using the exact same handler as
     /// `poll_real_ssh`. Owned/late-event tests use it to prove that a stale
     /// generation or request id cannot update another or a reopened workspace.
@@ -1573,6 +1627,7 @@ impl TermPierApp {
         };
         let terminal_ids: Vec<String> = ws.terminal_requests.keys().cloned().collect();
         let display_name = ws.display_name.clone();
+        let config_host_id = ws.config_host_id.clone();
         let active_ids: Vec<OperationId> = self
             .runtime
             .operation_ledger()
@@ -1721,7 +1776,8 @@ impl TermPierApp {
         // happened, so the gate records OutcomeUnknown, never success).
         let mut index = 0;
         while index < self.real_ssh.pending_credential_deletes.len() {
-            if self.real_ssh.pending_credential_deletes[index].host_id == host_id {
+            let pending = &self.real_ssh.pending_credential_deletes[index];
+            if pending.workspace_id == host_id && pending.generation == generation {
                 let pending = self.real_ssh.pending_credential_deletes.remove(index);
                 let _ = self
                     .submission_gate
@@ -1746,9 +1802,7 @@ impl TermPierApp {
             .real_ssh
             .old_credential_delete
             .as_ref()
-            .is_some_and(|dialog| {
-                dialog.workspace_id == host_id || dialog.config_host_id == host_id
-            })
+            .is_some_and(|dialog| dialog.workspace_id == host_id && dialog.generation == generation)
         {
             if let Some(dialog) = self.real_ssh.old_credential_delete.take() {
                 if let Some(token) = &dialog.confirmation {
@@ -1774,6 +1828,12 @@ impl TermPierApp {
         if self.active_host.as_deref() == Some(host_id) {
             let next = self.runtime.workspace_ids().first().cloned();
             self.active_host = next;
+            if self.active_host.is_none() {
+                // No other live workspace remains: return to the owning config
+                // host card (never onboarding / "no hosts") using the config id
+                // resolved from the closed workspace, including independent ones.
+                self.selected_ssh_host = Some(config_host_id);
+            }
             self.pending_focus_terminal = false;
         }
         self.set_notice(
@@ -1816,6 +1876,12 @@ impl TermPierApp {
                 generation,
                 status,
             } => {
+                // A status for a closed or unknown workspace generation must
+                // have no side effects at all: no ledger settlement, no SFTP
+                // state rebuild and no last-used config write.
+                if !self.real_workspace_generation_matches(&host_id, generation) {
+                    return;
+                }
                 let mut notice = None;
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
                     if ws.generation != generation {
@@ -2568,6 +2634,30 @@ impl TermPierApp {
         })
     }
 
+    /// Real (non-demo) terminal rendering reads `real_ssh.focus`, not the
+    /// generic `pending_focus_terminal` flag. After a modal/background click
+    /// cleared that focus, explicitly restore the original target workspace's
+    /// active terminal input and let input events reach it again.
+    fn restore_real_terminal_focus_for(&mut self, host_id: &str) {
+        let terminal_id = self
+            .runtime
+            .workspace(host_id)
+            .and_then(|ws| ws.active_terminal.clone());
+        if let Some(terminal_id) = terminal_id {
+            if self
+                .real_ssh
+                .workspaces
+                .get(host_id)
+                .is_some_and(|ws| ws.terminal_requests.contains_key(&terminal_id))
+            {
+                self.real_ssh.focus = Some((host_id.to_string(), terminal_id));
+                self.pending_focus_terminal = true;
+                return;
+            }
+        }
+        self.pending_focus_terminal = true;
+    }
+
     /// Pasting is explicit (Ctrl+Shift+V / Cmd+V) and normalizes newlines to CR
     /// for the remote line discipline.
     pub(super) fn real_ssh_paste(&mut self, text: &str) -> bool {
@@ -2634,7 +2724,7 @@ impl TermPierApp {
             if let Some(token) = &dialog.confirmation {
                 self.confirm_gate.cancel(token);
             }
-            self.pending_focus_terminal = true;
+            self.restore_real_terminal_focus_for(&dialog.workspace_id);
             self.set_notice(
                 NoticeKind::Info,
                 "已保留旧凭据；未删除任何系统凭据库条目。".to_string(),
@@ -2701,7 +2791,11 @@ impl TermPierApp {
                 NoticeKind::Warn,
                 "当前主机已切换：旧凭据删除确认已失效，未删除任何凭据。".to_string(),
             );
-            self.pending_focus_terminal = true;
+            if let Some(active) = self.active_host.clone() {
+                self.restore_real_terminal_focus_for(&active);
+            } else {
+                self.pending_focus_terminal = true;
+            }
         }
         if let Some(mut dialog) = self.real_ssh.old_credential_delete.take() {
             let mut cancel = false;
@@ -2737,19 +2831,25 @@ impl TermPierApp {
                 if let Some(token) = &dialog.confirmation {
                     self.confirm_gate.cancel(token);
                 }
-                self.pending_focus_terminal = true;
+                self.restore_real_terminal_focus_for(&dialog.workspace_id);
                 self.set_notice(
                     NoticeKind::Info,
                     "已保留旧凭据；未删除任何系统凭据库条目。".to_string(),
                 );
             } else if confirm {
+                // Re-read the latest persisted config at confirm time. Another
+                // Store commit may have advanced the revision without this app
+                // syncing its in-memory snapshot yet; such a stale confirmation
+                // must fail closed and send no delete.
+                let persisted = self.store.load_config().ok();
                 let current_ok = self.active_host.as_deref() == Some(dialog.workspace_id.as_str())
-                    && self.config.revision() as u64 == dialog.config_revision
-                    && self
-                        .config
-                        .host(&dialog.config_host_id)
-                        .and_then(|host| host.credential_ref.as_deref())
-                        == Some(dialog.new_credential_ref.as_str())
+                    && persisted.as_ref().is_some_and(|persisted| {
+                        persisted.revision() as u64 == dialog.config_revision
+                            && persisted
+                                .host(&dialog.config_host_id)
+                                .and_then(|host| host.credential_ref.as_deref())
+                                == Some(dialog.new_credential_ref.as_str())
+                    })
                     && self
                         .real_ssh
                         .workspaces
@@ -2791,7 +2891,9 @@ impl TermPierApp {
                                     self.confirm_gate.cancel(&token);
                                     self.real_ssh.pending_credential_deletes.push(
                                         PendingCredentialDeleteUi {
-                                            host_id: dialog.config_host_id.clone(),
+                                            workspace_id: dialog.workspace_id.clone(),
+                                            generation: dialog.generation,
+                                            config_host_id: dialog.config_host_id.clone(),
                                             credential_ref: dialog.old_credential_ref.clone(),
                                             operation_id,
                                             request_id,
@@ -2801,7 +2903,7 @@ impl TermPierApp {
                                         NoticeKind::Info,
                                         "正在后台删除旧凭据条目…".to_string(),
                                     );
-                                    self.pending_focus_terminal = true;
+                                    self.restore_real_terminal_focus_for(&dialog.workspace_id);
                                     keep_dialog = false;
                                 } else {
                                     let _ = self
@@ -2969,7 +3071,9 @@ impl TermPierApp {
                                     self.confirm_gate.cancel(&token);
                                     self.real_ssh.pending_credential_deletes.push(
                                         PendingCredentialDeleteUi {
-                                            host_id: dialog.host_id.clone(),
+                                            workspace_id: dialog.host_id.clone(),
+                                            generation: target_generation,
+                                            config_host_id: dialog.host_id.clone(),
                                             credential_ref: dialog.credential_ref.clone(),
                                             operation_id,
                                             request_id,
@@ -3698,11 +3802,13 @@ impl TermPierApp {
                                         ui.label(
                                             RichText::new(format!(
                                                 "导入：{} → {}@{}:{}  {}",
-                                                item.name,
-                                                item.username,
-                                                item.address,
+                                                sanitize_text(&item.name),
+                                                sanitize_text(&item.username),
+                                                sanitize_text(&item.address),
                                                 item.port,
-                                                item.identity_file.as_deref().unwrap_or("")
+                                                sanitize_text(
+                                                    item.identity_file.as_deref().unwrap_or("")
+                                                )
                                             ))
                                             .font(font_mono(11.6))
                                             .color(p.ok),
@@ -3715,8 +3821,8 @@ impl TermPierApp {
                                                 skip.line
                                                     .map(|line| format!("（第 {line} 行）"))
                                                     .unwrap_or_default(),
-                                                skip.label,
-                                                skip.reason
+                                                sanitize_text(&skip.label),
+                                                sanitize_text(&skip.reason)
                                             ))
                                             .font(font_ui(11.6))
                                             .color(p.warn),

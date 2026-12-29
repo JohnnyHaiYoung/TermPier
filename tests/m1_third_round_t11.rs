@@ -9,6 +9,7 @@
 
 mod b02_support;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use termpier::credentials::{
     CredentialWorker,
 };
 use termpier::m1::actions::{ActionResultKind, ActionTrigger};
+use termpier::m1::errors::OperationState;
 use termpier::m1::ids::{ConnectionGeneration, OperationId, RequestId, WorkspaceId};
 use termpier::m1::lifecycle::TaskState;
 use termpier::m1::task_ownership::{
@@ -33,7 +35,7 @@ use termpier::m1::task_ownership::{
 use termpier::model::{EnvTag, SshHostDraft};
 use termpier::monitor::{MonitorFastData, MonitorUpdateState};
 use termpier::shortcuts::action_ids;
-use termpier::ssh::SshEvent;
+use termpier::ssh::{SshEvent, SshStatus};
 use termpier::store::{Profile, Store};
 use zeroize::Zeroizing;
 
@@ -295,19 +297,25 @@ struct Ui {
     t: f64,
     labels: Vec<(String, Pos2)>,
     run: RunConfig,
-    _dir: TempDir,
+    _dir: Option<TempDir>,
 }
 
 impl Ui {
-    fn new() -> Self {
-        Self::new_with_hosts(&[])
-    }
-
+    /// Build a temporary-dir Ui with the given test hosts already in its store.
     fn new_with_hosts(hosts: &[(&str, u16)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let mut ui = Self::new_with_hosts_at(dir.path(), hosts);
+        ui._dir = Some(dir);
+        ui
+    }
+
+    /// Build a Ui over an existing data directory. The caller keeps the temp
+    /// dir alive, so dropping the app/Ui and reconstructing another one against
+    /// the same store is a real same-config restart.
+    fn new_with_hosts_at(dir: &Path, hosts: &[(&str, u16)]) -> Self {
         let run = RunConfig::from_options(&CliOptions {
             demo: false,
-            data_dir: Some(dir.path().into()),
+            data_dir: Some(dir.to_path_buf()),
             ..Default::default()
         });
         if !hosts.is_empty() {
@@ -342,10 +350,15 @@ impl Ui {
             t: 1.0,
             labels: vec![],
             run,
-            _dir: dir,
+            _dir: None,
         };
         ui.settle();
         ui
+    }
+
+    /// Reconstruct the app over the same data directory (not a fresh store).
+    fn new_at(dir: &Path) -> Self {
+        Self::new_with_hosts_at(dir, &[])
     }
 
     fn new_with_saved_host(name: &str, port: u16, secret: &str) -> (Self, String, String) {
@@ -389,7 +402,7 @@ impl Ui {
             t: 1.0,
             labels: vec![],
             run,
-            _dir: dir,
+            _dir: Some(dir),
         };
         ui.settle();
         (ui, host_id, reference)
@@ -525,6 +538,23 @@ impl Ui {
 impl Ui {
     fn has(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label.contains(text))
+    }
+
+    /// Click once without the extra settle frames, so tests can inspect the
+    /// state created in that same UI update before polling a fast worker result.
+    fn click_no_settle(&mut self, pos: Pos2, button: Btn) {
+        self.tick(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.tick(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Mods::default(),
+                },
+            ]);
+        }
     }
 
     fn click_tree_host(&mut self, name: &str) {
@@ -722,7 +752,11 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         ..Default::default()
     });
     let secret = "test-secret";
-    let mut u = Ui::new_with_hosts(&[("t11-a", server_a.port), ("t11-b", server_b.port)]);
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut u = Ui::new_with_hosts_at(
+        data_dir.path(),
+        &[("t11-a", server_a.port), ("t11-b", server_b.port)],
+    );
 
     // Open A through the real dialogs; its workspace owns Connect, the initial
     // terminal, the long-lived TerminalStream and the app-global credential probe.
@@ -741,6 +775,17 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         .background_operation_ledger()
         .iter()
         .any(|op| op.kind == BackgroundOperationKind::CredentialProbe));
+    u.settle();
+    assert!(
+        u.visible("已连接"),
+        "connected topbar/status bar must show the live status: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(u.labels.iter().any(|(text, _)| {
+        text.contains("t11-a") && text.contains('▾') && !text.contains("未连接")
+    }));
+    assert!(u.visible("dev@t11-a"));
+    assert!(u.has("· 已连接"));
 
     // Open B on its own server, then return to A to start a delayed refresh.
     u.click_tree_host("t11-b");
@@ -760,6 +805,12 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
             .count()
             == 2
     });
+    u.settle();
+    assert!(u.visible("dev@t11-b"));
+    assert!(u.has("· 已连接"));
+    assert!(u.labels.iter().any(|(text, _)| {
+        text.contains("t11-b") && text.contains('▾') && !text.contains("未连接")
+    }));
     let b_stream = u
         .app
         .background_operation_ledger()
@@ -889,6 +940,38 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         TaskState::Running
     );
 
+    // Closed A has no SFTP projection state. A late Connected for its old
+    // generation must have NO side effects: no SFTP state rebuild, no ledger
+    // change, and B (which keeps its own live SftpUiState) is unaffected.
+    assert_eq!(u.app.background_sftp_generation(&a_id), None);
+    let b_sftp_before = u.app.background_sftp_generation(&b_id);
+    assert!(b_sftp_before.is_some());
+    u.app.apply_ssh_event(
+        &ctx,
+        SshEvent::Status {
+            host_id: a_id.clone(),
+            generation: 1,
+            status: SshStatus::Connected,
+        },
+    );
+    assert_eq!(
+        u.app.background_sftp_generation(&a_id),
+        None,
+        "late Connected must not rebuild SFTP state for closed A"
+    );
+    assert_eq!(u.app.background_sftp_generation(&b_id), b_sftp_before);
+    assert!(u
+        .app
+        .background_operation_ledger()
+        .operations_for_workspace(&a)
+        .is_empty());
+    assert_eq!(
+        state(u.app.background_operation_ledger(), &b_stream.operation_id),
+        TaskState::Running
+    );
+    u.tick(vec![]);
+    assert_eq!(u.app.background_sftp_generation(&a_id), None);
+
     // Reopen A: the generation watermark makes it generation 2, never reusing 1.
     fixture_a.slow_stat.store(false, Ordering::SeqCst);
     u.click_tree_host("t11-a");
@@ -916,6 +999,11 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         .expect("reopened A terminal stream");
     let reopened_generation = new_stream.generation.get();
     assert!(reopened_generation > old_refresh.generation.get());
+    assert_eq!(
+        u.app.background_sftp_generation(&a_id),
+        Some(reopened_generation),
+        "the reopened generation has its own fresh SFTP state"
+    );
     u.pump(8, |ui| ui.has("实时 Linux 监控") && ui.visible("刷新采样"));
 
     // The same old-generation event is also rejected after A was reopened.
@@ -1066,14 +1154,82 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     assert_eq!(server_b.snapshot().shell_requests, 1);
 
     // Explicit exit shutdown closes B and clears the app-global probe record;
-    // it is idempotent. A fresh app has no old operations to replay.
+    // it is idempotent.
     u.app.shutdown_real_background_work();
     assert!(u.app.background_operation_ledger().is_empty());
     u.app.shutdown_real_background_work();
     assert!(u.app.background_operation_ledger().is_empty());
+    // Closing the last real workspace falls back to its config host card, not
+    // the onboarding/"no hosts" empty state, in the top/status bar and main area.
+    u.tick(vec![]);
+    assert!(u.visible("连接…"));
+    assert!(!u.has("连接你的第一台服务器"));
+    assert!(!u.has("尚未添加主机"));
+    assert!(u.labels.iter().any(|(text, _)| {
+        (text.contains("t11-a") || text.contains("t11-b"))
+            && text.contains("未连接")
+            && text.contains('▾')
+    }));
+    assert!(u.visible("未连接"));
+    assert!(u.has("· 未连接"));
+    assert!(
+        u.labels
+            .iter()
+            .any(|(text, _)| text.starts_with("dev@127.0.0.1:")),
+        "status bar must fall back to the configured host: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
     drop(u);
-    let fresh = Ui::new();
-    assert!(fresh.app.background_operation_ledger().is_empty());
+
+    // Same data directory restart: drop the whole App/Ui, let the worker and
+    // test-server teardown settle, then reconstruct against the SAME store
+    // (never a fresh database). Drive several frames and assert nothing old is
+    // re-registered and no automatic remote request is issued.
+    std::thread::sleep(Duration::from_millis(120));
+    let activity_a = |s: &TestSshServer| {
+        let snap = s.snapshot();
+        (
+            snap.auth_attempts,
+            snap.auth_successes,
+            snap.channel_opens,
+            snap.pty_requests,
+            snap.shell_requests,
+            snap.exec_requests,
+        )
+    };
+    let before_a = activity_a(&server_a);
+    let before_b = activity_a(&server_b);
+    let mut restarted = Ui::new_at(data_dir.path());
+    for _ in 0..40 {
+        restarted.tick(vec![]);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    restarted.settle();
+    assert!(
+        restarted.app.background_operation_ledger().is_empty(),
+        "same-dir restart must not re-register old tasks: {:?}",
+        restarted
+            .app
+            .background_operation_ledger()
+            .iter()
+            .map(|op| (op.kind, op.workspace_id.clone(), op.state))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        activity_a(&server_a),
+        before_a,
+        "same-dir restart must not auto-issue any remote request to A"
+    );
+    assert_eq!(
+        activity_a(&server_b),
+        before_b,
+        "same-dir restart must not auto-issue any remote request to B"
+    );
+    assert!(restarted
+        .app
+        .background_operation_ledger()
+        .iter()
+        .all(|op| op.state != TaskState::Running));
 }
 
 #[test]
@@ -1174,4 +1330,372 @@ fn stale_credential_load_result_cannot_settle_the_active_load_or_fill_wrong_targ
         TaskState::Succeeded
     );
     delete_secret(&reference).ok();
+}
+
+#[test]
+fn interrupted_credential_delete_late_worker_receipt_settles_once_without_success() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestSshServer::start(ServerConfig::default());
+    let mut u = Ui::new_with_hosts(&[("t11-del", server.port)]);
+    u.click_tree_host("t11-del");
+    u.pump(5, |ui| ui.visible("连接…"));
+    login_host(&mut u, &server, "test-secret");
+    let host = host_id(&u, "t11-del");
+    let old_ref = credential_ref("normal", &host, "public_key");
+    let new_ref = credential_ref("normal", &host, "password");
+
+    // Seed the old reference in the same store, reload the app config, then feed
+    // the exact CredentialSaved event shape. It opens the real independent
+    // old-credential delete confirmation bound to this workspace/generation.
+    {
+        let mut store = Store::open(&u.run.db_path, Profile::Normal).unwrap();
+        let mut config = store.load_config().unwrap();
+        let saved = config
+            .ssh_hosts
+            .iter_mut()
+            .find(|candidate| candidate.id == host)
+            .expect("seeded host");
+        saved.credential_ref = Some(old_ref.clone());
+        store.save_config(&config).unwrap();
+    }
+    u.app
+        .sync_config_from_store()
+        .expect("reload seeded old ref");
+    let ctx = u.ctx.clone();
+    u.app.apply_ssh_event(
+        &ctx,
+        SshEvent::CredentialSaved {
+            host_id: host.clone(),
+            generation: 1,
+            credential_ref: new_ref.clone(),
+        },
+    );
+    u.pump(4, |ui| ui.visible("旧凭据独立删除确认"));
+    let binding = u
+        .app
+        .pending_old_credential_binding()
+        .expect("old credential delete binding");
+    let confirm_pos = u.find("确认删除旧凭据");
+    // Confirm in one update only: the real CredentialWorker command is sent,
+    // the pending wait + active ledger record exist, but its result has not
+    // been polled/applied yet.
+    u.click_no_settle(confirm_pos, Btn::Primary);
+    let delete_record = u
+        .app
+        .background_operation_ledger()
+        .iter()
+        .find(|op| {
+            op.kind == BackgroundOperationKind::CredentialDelete && op.state == TaskState::Running
+        })
+        .cloned()
+        .expect("credential delete must have an active ownership record");
+    let request_id = delete_record.request_id.expect("request id").get();
+    assert_eq!(
+        delete_record.workspace_id,
+        wid(&host),
+        "the pending delete belongs to the real workspace id"
+    );
+    assert_eq!(delete_record.generation, gen(1));
+    assert_eq!(
+        u.app.pending_credential_delete_request_ids(),
+        vec![request_id]
+    );
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Running {
+            past_cancel_boundary: false
+        })
+    );
+
+    // Interrupt the connection before any poll consumes the worker result. The
+    // ledger record for this generation becomes Failed.
+    u.app.apply_ssh_event(
+        &ctx,
+        SshEvent::Status {
+            host_id: host.clone(),
+            generation: 1,
+            status: SshStatus::Interrupted {
+                reason: "test interruption before credential delete receipt".to_string(),
+            },
+        },
+    );
+    assert_eq!(
+        state(
+            u.app.background_operation_ledger(),
+            &delete_record.operation_id
+        ),
+        TaskState::Failed
+    );
+
+    // Next polls receive the real CredentialWorker Deleted result carrying the
+    // matching request id. The inactive/failed record must still settle the
+    // pending wait exactly once, as Unknown (never success).
+    u.pump(8, |ui| {
+        ui.app
+            .old_credential_submission_state(&binding)
+            .is_some_and(|state| state.is_finished())
+    });
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Unknown),
+        "a late matching receipt after interruption is OutcomeUnknown, not success"
+    );
+    assert!(
+        u.app.pending_credential_delete_request_ids().is_empty(),
+        "the pending credential delete must be cleared"
+    );
+    assert_ne!(
+        state(
+            u.app.background_operation_ledger(),
+            &delete_record.operation_id
+        ),
+        TaskState::Succeeded
+    );
+    assert!(
+        !u.labels
+            .iter()
+            .any(|(text, _)| text.contains("已从系统凭据库删除保存的凭据")),
+        "the late receipt must not show a deletion-success notice: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(
+        u.has("结果未知") || u.has("核对系统凭据库"),
+        "a truthful unknown-outcome notice should be shown: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+
+    // The same matching receipt delivered again is a no-op: pending stays empty
+    // and the gate stays at the same terminal state.
+    u.app.apply_credential_result(
+        &ctx,
+        CredentialResult::Deleted {
+            request_id,
+            host_id: host.clone(),
+            reference: old_ref.clone(),
+            result: Ok(()),
+        },
+    );
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Unknown)
+    );
+    assert!(u.app.pending_credential_delete_request_ids().is_empty());
+
+    // Normal UI operations still work after the interrupted deletion: the real
+    // reconnect entry opens its login prompt (does not stay wedged on the gate).
+    u.pump(6, |ui| ui.visible("重连 / 重新登录"));
+    u.left("重连 / 重新登录");
+    u.pump(6, |ui| ui.has("SSH 登录"));
+}
+
+#[test]
+fn independent_workspace_pending_delete_and_close_are_isolated_from_original_connection() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestSshServer::start(ServerConfig {
+        max_sessions: 1,
+        ..Default::default()
+    });
+    let mut u = Ui::new_with_hosts(&[("t11-ind", server.port)]);
+    u.click_tree_host("t11-ind");
+    u.pump(5, |ui| ui.visible("连接…"));
+    login_host(&mut u, &server, "test-secret");
+    let config_host = host_id(&u, "t11-ind");
+    let original = wid(&config_host);
+    let auth_before = server.snapshot().auth_successes;
+    assert_eq!(auth_before, 1);
+
+    // The real session-limit rejection exposes the explicit independent entry.
+    u.left("＋");
+    u.pump_server(6, || server.snapshot().channel_rejections >= 1);
+    u.pump(5, |ui| ui.visible("另开独立连接…"));
+    u.left("另开独立连接…");
+    u.pump(6, |ui| ui.has("独立连接 1"));
+    u.pump(6, |ui| ui.visible("输入 SSH 口令"));
+    u.left("输入 SSH 口令");
+    u.text("test-secret");
+    u.left("连接");
+    u.pump_server(8, || server.snapshot().auth_successes == auth_before + 1);
+    let independent_id = format!("{}#independent-1", config_host);
+    let independent = wid(&independent_id);
+    u.pump(8, |ui| {
+        ui.app.background_operation_ledger().iter().any(|op| {
+            &op.workspace_id == &independent
+                && op.kind == BackgroundOperationKind::TerminalStream
+                && op.state == TaskState::Running
+        })
+    });
+    let (original_stream, independent_stream) = {
+        let ledger = u.app.background_operation_ledger();
+        let find = |workspace: &WorkspaceId| {
+            ledger
+                .iter()
+                .find(|op| {
+                    &op.workspace_id == workspace
+                        && op.kind == BackgroundOperationKind::TerminalStream
+                        && op.state == TaskState::Running
+                })
+                .cloned()
+                .expect("running terminal stream")
+        };
+        (find(&original), find(&independent))
+    };
+    assert_ne!(
+        original_stream.operation_id,
+        independent_stream.operation_id
+    );
+    assert_eq!(original_stream.generation, gen(1));
+    assert_eq!(independent_stream.generation, gen(1));
+
+    // Topbar resolves the independent runtime id back to its config host name
+    // and shows the live Connected status, never "未连接"/"尚未添加主机".
+    u.settle();
+    assert!(
+        u.visible("已连接"),
+        "topbar/status should show 已连接: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(
+        u.labels.iter().any(|(text, _)| text.contains("t11-ind")
+            && text.contains('▾')
+            && !text.contains("未连接")),
+        "topbar must resolve independent workspace to its config host",
+    );
+    assert!(!u.has("尚未添加主机"));
+    assert!(u.has("dev@t11-ind · 独立连接 1"));
+    assert!(u.has("· 已连接"));
+
+    // Open the real old-credential delete confirmation for the INDEPENDENT workspace.
+    let old_ref = credential_ref("normal", &config_host, "public_key");
+    let new_ref = credential_ref("normal", &config_host, "password");
+    {
+        let mut store = Store::open(&u.run.db_path, Profile::Normal).unwrap();
+        let mut config = store.load_config().unwrap();
+        let saved = config
+            .ssh_hosts
+            .iter_mut()
+            .find(|candidate| candidate.id == config_host)
+            .expect("seeded host");
+        saved.credential_ref = Some(old_ref.clone());
+        store.save_config(&config).unwrap();
+    }
+    u.app
+        .sync_config_from_store()
+        .expect("reload seeded old ref");
+    let ctx = u.ctx.clone();
+    u.app.apply_ssh_event(
+        &ctx,
+        SshEvent::CredentialSaved {
+            host_id: independent_id.clone(),
+            generation: 1,
+            credential_ref: new_ref.clone(),
+        },
+    );
+    u.pump(4, |ui| ui.visible("旧凭据独立删除确认"));
+    let binding = u
+        .app
+        .pending_old_credential_binding()
+        .expect("independent old credential binding");
+    u.click_no_settle(u.find("确认删除旧凭据"), Btn::Primary);
+    let delete_record = u
+        .app
+        .background_operation_ledger()
+        .iter()
+        .find(|op| {
+            op.kind == BackgroundOperationKind::CredentialDelete && op.state == TaskState::Running
+        })
+        .cloned()
+        .expect("independent credential delete record");
+    let request_id = delete_record.request_id.expect("request id").get();
+    assert_eq!(
+        delete_record.workspace_id, independent,
+        "the ledger record is owned by the independent workspace id"
+    );
+    assert_eq!(delete_record.generation, gen(1));
+    assert_eq!(
+        u.app.pending_credential_delete_request_ids(),
+        vec![request_id]
+    );
+
+    // Close the ORIGINAL workspace first. Its own ledger records go; the
+    // independent workspace's pending wait, gate and ledger stay untouched.
+    assert!(u.app.close_real_workspace_for_generation(&config_host, 1));
+    {
+        let ledger = u.app.background_operation_ledger();
+        assert!(ledger.operations_for_workspace(&original).is_empty());
+        assert!(ledger
+            .operations_for_workspace(&independent)
+            .iter()
+            .any(|op| { op.operation_id == delete_record.operation_id && op.is_active() }));
+        assert!(ledger
+            .operations_for_workspace(&independent)
+            .iter()
+            .any(|op| { op.operation_id == independent_stream.operation_id && op.is_active() }));
+    }
+    assert_eq!(
+        u.app.pending_credential_delete_request_ids(),
+        vec![request_id],
+        "closing the original connection must not clear the independent pending delete"
+    );
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Running {
+            past_cancel_boundary: false
+        }),
+        "the independent delete gate must still be running after closing the original"
+    );
+
+    // Now close the INDEPENDENT workspace: only its own pending/ledger records
+    // are released and the gate settles once as outcome-unknown, not success.
+    assert!(u
+        .app
+        .close_real_workspace_for_generation(&independent_id, 1));
+    assert!(u
+        .app
+        .background_operation_ledger()
+        .operations_for_workspace(&independent)
+        .is_empty());
+    assert!(u.app.pending_credential_delete_request_ids().is_empty());
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Unknown)
+    );
+    u.pump(6, |ui| {
+        ui.app.old_credential_submission_state(&binding) == Some(OperationState::Unknown)
+    });
+    assert_eq!(
+        u.app.old_credential_submission_state(&binding),
+        Some(OperationState::Unknown),
+        "the late worker receipt must not turn closed pending into success"
+    );
+    assert!(u
+        .app
+        .background_operation_ledger()
+        .iter()
+        .all(|op| op.state != TaskState::Running));
+    assert!(!u
+        .labels
+        .iter()
+        .any(|(text, _)| text.contains("已从系统凭据库删除保存的凭据")));
+
+    // No live workspace remains: topbar/statusbar fall back to the owning CONFIG
+    // host (name + 未连接), main area is the host card (连接…), not onboarding.
+    u.pump(6, |ui| ui.visible("连接…"));
+    assert!(!u.has("连接你的第一台服务器"));
+    assert!(!u.has("尚未添加主机"));
+    assert!(
+        u.labels.iter().any(|(text, _)| {
+            text.contains("t11-ind") && text.contains("未连接") && text.contains('▾')
+        }),
+        "topbar should show the config host and 未连接: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
+    assert!(u.visible("未连接"));
+    assert!(u.has("· 未连接"));
+    assert!(
+        u.labels
+            .iter()
+            .any(|(text, _)| text.starts_with("dev@127.0.0.1:")),
+        "status bar should fall back to the selected config host: {:?}",
+        u.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
 }

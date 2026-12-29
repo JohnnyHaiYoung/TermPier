@@ -562,7 +562,8 @@ impl TermPierApp {
                             if stderr {
                                 log.text.push_str("[stderr] ");
                             }
-                            log.text.push_str(&text);
+                            let safe_text = sanitize_text(&text);
+                            log.text.push_str(&safe_text);
                             log.lines += text.matches('\n').count();
                         }
                     }
@@ -1120,7 +1121,7 @@ fn render_monitor_log(
                     let text = if log.text.is_empty() {
                         "（等待日志输出…）".to_string()
                     } else {
-                        log.text.clone()
+                        sanitize_text(&log.text)
                     };
                     ui.add(
                         egui::Label::new(RichText::new(text).font(font_mono(9.8)).color(p.text))
@@ -1546,8 +1547,12 @@ fn render_monitor_docker(
         }
         if let Some(msg) = &data.message {
             ui.add(
-                egui::Label::new(RichText::new(msg).font(font_ui(10.2)).color(p.text_muted))
-                    .wrap_mode(egui::TextWrapMode::Wrap),
+                egui::Label::new(
+                    RichText::new(sanitize_text(msg))
+                        .font(font_ui(10.2))
+                        .color(p.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
             );
         }
     }
@@ -1625,8 +1630,12 @@ fn render_monitor_services(
     }
     if let Some(msg) = &services.message {
         ui.add(
-            egui::Label::new(RichText::new(msg).font(font_ui(10.2)).color(p.text_muted))
-                .wrap_mode(egui::TextWrapMode::Wrap),
+            egui::Label::new(
+                RichText::new(sanitize_text(msg))
+                    .font(font_ui(10.2))
+                    .color(p.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
         );
     }
     if let Some(log) = &view.log {

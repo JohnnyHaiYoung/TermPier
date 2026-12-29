@@ -526,6 +526,7 @@ fn config_revision_change_invalidates_old_credential_confirmation_without_delete
     let mut s = setup_switched("t18-stale");
     let u = &mut s.u;
     let binding = u.app.pending_old_credential_binding().expect("binding");
+    let in_memory_revision = u.app.config_revision();
     {
         let mut peer = Store::open(&u.run.db_path, Profile::Normal).unwrap();
         let mut cfg = peer.load_config().unwrap();
@@ -533,8 +534,9 @@ fn config_revision_change_invalidates_old_credential_confirmation_without_delete
             .unwrap();
         peer.save_config(&cfg).unwrap();
     }
-    u.app.sync_config_from_store().unwrap();
-    u.settle();
+    // Deliberately do NOT call sync_config_from_store: the confirmation must
+    // re-read the latest persisted revision at confirm time and fail closed.
+    assert_eq!(u.app.config_revision(), in_memory_revision);
     u.left("确认删除旧凭据");
     u.pump(4, |ui| {
         ui.has("旧凭据删除确认已失效") || ui.has("旧凭据引用或当前配置已变化")
@@ -657,7 +659,28 @@ fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_u
             .map(String::as_str),
         Some(s.old_secret.as_str())
     );
-    // The dedicated close test above asserts egui focus restoration to the
-    // terminal input after a normal close; the blocked switcher click here is
-    // an extra inactive attempt and must not change the bound target.
+    // Directly after closing (without clicking the terminal first) the real
+    // terminal input must regain keyboard focus and actually deliver input.
+    u.pump(4, |ui| ui.app.terminal_input_has_focus());
+    assert!(
+        u.app.terminal_input_has_focus(),
+        "closing after a blocked background click must restore real terminal focus"
+    );
+    u.text("T18-FOCUS-INPUT");
+    u.key(egui::Key::Enter, Mods::default());
+    u.pump(6, |_| {
+        s.server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains("T18-FOCUS-INPUT"))
+    });
+    assert!(
+        s.server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|bytes| String::from_utf8_lossy(bytes).contains("T18-FOCUS-INPUT")),
+        "restored terminal input must deliver keys to the SSH worker"
+    );
 }
