@@ -6,6 +6,7 @@ use egui::{vec2, Context, Event, Id, Key, Modifiers as Mods, PointerButton as Bt
 use rusqlite::Connection;
 use std::path::Path;
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::errors::{
@@ -162,6 +163,12 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    fn click_recorded(&mut self, key: &str) {
+        let rect =
+            recorded_rect(&self.ctx, key).unwrap_or_else(|| panic!("missing recorded rect {key}"));
+        self.click(rect.center(), Btn::Primary);
+    }
+
     /// Two press/release pairs in one egui pass, so Response::clicked() is a
     /// single boolean but any naive per-event handler would run twice.
     fn rapid_double_click_exact(&mut self, label: &str) {
@@ -212,7 +219,9 @@ impl Ui {
     }
 
     fn create_group(&mut self, name: &str) {
-        self.left_exact("新建分组");
+        // H5 group header plus icon: the tooltip/access name is still 新建分组,
+        // but it is now a recorded icon button rather than a text label.
+        self.click_recorded("新建分组");
         self.text(name);
         self.left_exact("创建分组");
     }

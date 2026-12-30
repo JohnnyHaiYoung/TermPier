@@ -5,6 +5,7 @@ mod database;
 mod database_workspace;
 mod dialogs;
 mod files;
+pub mod icons;
 mod overlays;
 #[cfg(test)]
 mod r2_tests;
@@ -21,7 +22,7 @@ mod ssh;
 mod system;
 mod terminal;
 mod tree;
-mod widgets;
+pub mod widgets;
 
 use self::database_workspace::DatabaseUi;
 use self::dialogs::*;
@@ -1201,7 +1202,7 @@ impl TermPierApp {
         match self.store.save_layout(host_id, &LayoutPrefs::default()) {
             Ok(()) => self.set_notice(
                 NoticeKind::Success,
-                "已恢复此主机的默认布局：左侧 256、右侧 280，两侧展开。",
+                "已恢复此主机的默认布局：左侧 288、右侧 317，两侧展开。",
             ),
             Err(e) => self.set_app_error_notice(app_error_from_store(&e)),
         }
@@ -2816,7 +2817,7 @@ impl eframe::App for TermPierApp {
 
         let top_frame = egui::Frame::NONE.fill(palette.panel);
         egui::TopBottomPanel::top("tp_top_bar")
-            .exact_height(48.0)
+            .exact_height(56.0)
             .frame(top_frame)
             .show(ctx, |ui| {
                 // Real-SSH modals (including the old-credential confirmation)
@@ -2829,9 +2830,9 @@ impl eframe::App for TermPierApp {
                 self.top_bar(ui, &palette);
             });
 
-        let status_frame = egui::Frame::NONE.fill(palette.panel);
+        let status_frame = egui::Frame::NONE.fill(palette.strip);
         egui::TopBottomPanel::bottom("tp_status_bar")
-            .exact_height(28.0)
+            .exact_height(31.0)
             .frame(status_frame)
             .show(ctx, |ui| {
                 if self.real_ssh.has_modal() || self.database_ui.has_modal() {

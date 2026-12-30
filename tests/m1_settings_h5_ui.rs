@@ -4,6 +4,7 @@
 use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::app::{default_application_shortcuts, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::actions::{ActionId, ActionResultKind, ActionTrigger};
@@ -116,9 +117,31 @@ impl Ui {
         self.settle();
     }
 
-    fn left_exact(&mut self, name: &str) {
-        let pos = self.find_exact(name);
+    /// H5 controls are located by their real recorded widget rect. Icon-only
+    /// buttons (gear, plus, x, dialog close) have no painted text to click.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
         self.click(pos);
+    }
+
+    fn open_settings(&mut self) {
+        self.click_recorded("设置");
+        assert!(
+            self.app.settings_draft().is_some(),
+            "top-bar settings gear must open the settings modal"
+        );
     }
 
     fn key(&mut self, key: Key, modifiers: Mods) {
@@ -137,45 +160,15 @@ impl Ui {
         self.settle();
     }
 
-    /// Click the control on the same H5 shortcut row as its Chinese action name.
-    fn click_row_control(&mut self, row_label: &str, control: &str) {
-        let row = self.find_exact(row_label);
-        let pos = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, pos)| text == control && (pos.y - row.y).abs() < 18.0 && pos.x > row.x)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing row control {control} for {row_label}; visible: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(pos);
+    /// Click the 32x32 frameless vector `+` ic on an action row via its
+    /// explicit gate record (no text glyph is involved anymore).
+    fn click_add_shortcut(&mut self, action_label: &str) {
+        self.click_recorded(&format!("gate.settings.shortcut.add.{action_label}"));
     }
 
-    /// Click the inline × immediately to the right of a binding capsule.
+    /// Click the inline 14px vector x via the accessible control record.
     fn click_delete_for_binding(&mut self, binding: &str) {
-        let key = self.find_exact(binding);
-        let pos = self
-            .labels
-            .iter()
-            .filter(|(text, pos)| text == "×" && (pos.y - key.y).abs() < 16.0 && pos.x > key.x)
-            .min_by(|(_, a), (_, b)| {
-                (a.x - key.x)
-                    .abs()
-                    .partial_cmp(&(b.x - key.x).abs())
-                    .unwrap()
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing inline × for binding {binding}; visible: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(pos);
+        self.click_recorded(&format!("删除绑定 {binding}"));
     }
 }
 
@@ -237,7 +230,7 @@ fn h5_categories_show_only_real_controls_and_preserve_one_draft_across_switches(
     let run = normal_run(&dir);
     let defaults = default_application_shortcuts(Platform::current());
     let mut u = Ui::new(run.clone());
-    u.left_exact("设置");
+    u.open_settings();
 
     // H5 shell: exactly the five categories that have real controls.
     for category in ["外观", "终端", "布局与窗口", "SSH 与文件", "快捷键"] {
@@ -262,34 +255,34 @@ fn h5_categories_show_only_real_controls_and_preserve_one_draft_across_switches(
     // Only Appearance is rendered in the right panel; other categories stay out.
     assert!(u.visible("深色"));
     assert!(u.visible("浅色"));
-    assert!(u.visible("跟随系统"));
+    assert!(u.visible("跟随系统外观"));
     assert!(!u.visible("14 pt"));
     assert!(!u.visible("显示隐藏文件（点文件）"));
     assert!(!u.visible("恢复默认布局"));
     assert!(!u.visible("打开设置"));
 
     // Edit Appearance.
-    u.left_exact("深色");
-    u.left_exact("终端");
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
     assert!(u.visible("14 pt"));
     assert!(!u.visible("深色"));
     assert!(!u.has("上方预览跟随"));
-    u.left_exact("＋");
+    u.click_recorded("＋");
     assert!(u.visible("15 pt"));
 
     // Edit SSH/files.
-    u.left_exact("SSH 与文件");
+    u.click_recorded("gate.settings.nav.ssh_files");
     assert!(u.visible("显示隐藏文件（点文件）"));
     assert!(u.visible("SSH 保活间隔"));
-    u.left_exact("显示隐藏文件（点文件）");
-    u.left_exact("30 秒");
+    u.click_recorded("显示隐藏文件（点文件）");
+    u.click_recorded("gate.settings.ssh.keepalive");
     u.tick(vec![Event::Text("45".into())]);
     u.key(Key::Enter, Mods::default());
     assert!(u.visible("45 秒"));
 
     // Layout page owns only the independent immediate layout reset; the
     // restore-default-settings entry stays fixed in the sidebar.
-    u.left_exact("布局与窗口");
+    u.click_recorded("gate.settings.nav.layout");
     assert!(u.visible("恢复默认布局"));
     assert!(u.visible("恢复默认设置…"));
     assert!(!u.visible("深色"));
@@ -297,30 +290,30 @@ fn h5_categories_show_only_real_controls_and_preserve_one_draft_across_switches(
 
     // Edit Shortcuts via a real capture, then verify every previous category
     // still retains its input in the one shared SettingsDraft.
-    u.left_exact("快捷键");
+    u.click_recorded("gate.settings.nav.shortcuts");
     assert!(u.visible("打开设置"));
     for binding in &defaults.bindings {
         assert!(!u.has(&binding.action_id));
     }
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     assert!(u.visible("按下新快捷键… Esc 取消"));
     u.key(Key::K, ctrl_shift_command());
     assert!(u.visible("Ctrl+Shift+K"));
 
-    u.left_exact("外观");
+    u.click_recorded("gate.settings.nav.appearance");
     assert!(u.visible("深色"));
     assert!(!u.visible("打开设置"));
-    u.left_exact("终端");
+    u.click_recorded("gate.settings.nav.terminal");
     assert!(
         u.visible("15 pt"),
         "Terminal font survived category switches"
     );
-    u.left_exact("SSH 与文件");
+    u.click_recorded("gate.settings.nav.ssh_files");
     assert!(
         u.visible("45 秒"),
         "keepalive draft value survived switches"
     );
-    u.left_exact("快捷键");
+    u.click_recorded("gate.settings.nav.shortcuts");
     assert!(u.visible("Ctrl+Shift+K"));
     {
         let draft = u.app.settings_draft().unwrap();
@@ -342,7 +335,7 @@ fn h5_categories_show_only_real_controls_and_preserve_one_draft_across_switches(
     assert_eq!(persisted_shortcuts(&run), None);
     assert!(u.app.last_settings_saved().is_none());
 
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let expected = Settings {
         theme: ThemeSetting::Dark,
         terminal_font_size: 15,
@@ -368,11 +361,11 @@ fn h5_shortcut_capture_escape_only_cancels_capture_without_changing_binding_or_c
     let run = normal_run(&dir);
     let defaults = default_application_shortcuts(Platform::current());
     let mut u = Ui::new(run.clone());
-    u.left_exact("设置");
-    u.left_exact("快捷键");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
     let revision_before = u.app.settings_draft().unwrap().edit_revision();
 
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     assert!(u.visible("按下新快捷键… Esc 取消"));
     u.key(Key::Escape, Mods::default());
 
@@ -410,22 +403,22 @@ fn h5_shortcut_capture_inline_delete_cancel_reopen_and_new_key_save_route() {
     let mut u = Ui::new(run.clone());
     let settings_id = action_id("settings.open");
 
-    u.left_exact("设置");
-    u.left_exact("快捷键");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
 
     // Inline × edits only the draft. Cross-category theme input remains in the
     // same draft while the shortcut capsule is added via real capture.
     u.click_delete_for_binding("Ctrl+,");
     assert!(!u.visible("Ctrl+,"));
     assert!(u.visible("未设置"));
-    u.left_exact("外观");
-    u.left_exact("浅色");
-    u.left_exact("快捷键");
+    u.click_recorded("gate.settings.nav.appearance");
+    u.click_recorded("gate.settings.theme.light");
+    u.click_recorded("gate.settings.nav.shortcuts");
     assert!(
         !u.visible("Ctrl+,"),
         "deleted capsule must survive category switches"
     );
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     assert!(u.visible("按下新快捷键… Esc 取消"));
     u.key(Key::K, ctrl_shift_command());
     assert!(u.visible("Ctrl+Shift+K"));
@@ -451,7 +444,7 @@ fn h5_shortcut_capture_inline_delete_cancel_reopen_and_new_key_save_route() {
     // Cancel discards the whole shared draft. Ctrl+, (the still-saved binding)
     // reopens the modal and restores the saved default capsule, not the
     // cancelled Ctrl+Shift+K or the Light theme.
-    u.left_exact("取消");
+    u.click_recorded("取消");
     assert!(u.app.settings_draft().is_none());
     assert_eq!(u.app.effective_settings(), &Settings::default());
     assert_eq!(u.app.effective_shortcut_settings(), &defaults);
@@ -463,18 +456,18 @@ fn h5_shortcut_capture_inline_delete_cancel_reopen_and_new_key_save_route() {
         u.app.settings_draft().unwrap().draft().appearance.theme,
         ThemeSetting::System
     );
-    u.left_exact("快捷键");
+    u.click_recorded("gate.settings.nav.shortcuts");
     assert!(u.visible("Ctrl+,"));
     assert!(!u.visible("Ctrl+Shift+K"));
 
     // Make the same edit again and save it. The new key becomes the real route;
     // the removed Ctrl+, no longer opens settings.
     u.click_delete_for_binding("Ctrl+,");
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     u.key(Key::K, ctrl_shift_command());
     assert!(u.visible("Ctrl+Shift+K"));
     assert!(!u.visible("Ctrl+,"));
-    u.left_exact("保存");
+    u.click_recorded("保存");
     assert!(u.app.settings_draft().is_none());
     let saved = u.app.effective_shortcut_settings().clone();
     assert_eq!(persisted_shortcuts(&run), Some(saved.clone()));
@@ -504,12 +497,12 @@ fn h5_shortcut_capture_rejects_conflicts_platform_illegal_keys_and_a_fifth_bindi
     let run = normal_run(&dir);
     let defaults = default_application_shortcuts(Platform::current());
     let mut u = Ui::new(run.clone());
-    u.left_exact("设置");
-    u.left_exact("快捷键");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
 
     // Conflict with another enabled action is rejected at capture time and
     // names only the Chinese action label.
-    u.click_row_control("复制终端所选文本", "+");
+    u.click_add_shortcut("复制终端所选文本");
     u.key(Key::T, ctrl_shift_command());
     assert!(u.has("已分配给“同主机新终端（复制终端）”"));
     assert_eq!(u.count_exact("Ctrl+Shift+T"), 1);
@@ -523,7 +516,7 @@ fn h5_shortcut_capture_rejects_conflicts_platform_illegal_keys_and_a_fifth_bindi
     }
 
     // Plain Q fails the same platform rule the registry enforces on save.
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     u.key(Key::K, Mods::default());
     assert!(u.has("不符合当前平台规则"));
     assert!(u.has("Ctrl／Alt"));
@@ -556,7 +549,7 @@ fn h5_shortcut_capture_rejects_conflicts_platform_illegal_keys_and_a_fifth_bindi
     }
     u.settle();
     assert!(u.visible("Ctrl+Alt+3"));
-    u.click_row_control("打开设置", "+");
+    u.click_add_shortcut("打开设置");
     u.key(Key::Num4, ctrl_alt_command());
     assert!(u.has("每个动作最多设置 4 个快捷键"));
     assert!(!u.visible("Ctrl+Alt+4"));
@@ -591,11 +584,13 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
         .unwrap()
         .keys
         .clone();
-    u.left_exact("设置");
-    u.left_exact("快捷键");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
 
     // Clicking a capsule opens its compact editor popup (not inline TextEdit).
-    u.left_exact(&terminal_new_key);
+    u.click_recorded(&format!(
+        "gate.settings.shortcut.pill.同主机新终端（复制终端）.{terminal_new_key}"
+    ));
     assert!(u.visible("编辑快捷键绑定"));
     assert!(u.visible("当前：已启用"));
     assert!(u.visible("停用绑定"));
@@ -604,7 +599,7 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
     assert!(!u.has("terminal.new"));
     assert!(!u.has("添加绑定"));
 
-    u.left_exact("停用绑定");
+    u.click_recorded("停用绑定");
     assert!(u.visible("当前：已停用"));
     assert!(u.visible("启用绑定"));
     {
@@ -622,10 +617,10 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
     assert_eq!(u.app.effective_shortcut_settings(), &defaults);
     assert_eq!(persisted_shortcuts(&run), None);
 
-    u.left_exact("完成");
+    u.click_recorded("完成");
     assert!(!u.visible("编辑快捷键绑定"));
     assert!(u.visible(&terminal_new_key));
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let saved_disabled = u.app.effective_shortcut_settings().clone();
     assert!(
         !saved_disabled
@@ -645,10 +640,12 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
     // the binding is still draft-only until the explicit save.
     u.key(Key::Comma, ctrl_command());
     assert!(u.visible("保存"));
-    u.left_exact("快捷键");
-    u.left_exact(&terminal_new_key);
+    u.click_recorded("gate.settings.nav.shortcuts");
+    u.click_recorded(&format!(
+        "gate.settings.shortcut.pill.同主机新终端（复制终端）.{terminal_new_key}"
+    ));
     assert!(u.visible("当前：已停用"));
-    u.left_exact("删除绑定");
+    u.click_recorded("删除绑定");
     assert!(!u.visible("编辑快捷键绑定"));
     assert!(!u.visible(&terminal_new_key));
     assert!(u
@@ -666,7 +663,7 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
         .bindings
         .iter()
         .all(|binding| binding.action_id != "terminal.new"));
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let saved_deleted = u.app.effective_shortcut_settings().clone();
     assert!(saved_deleted
         .bindings
@@ -675,68 +672,103 @@ fn h5_binding_capsule_popup_disables_and_deletes_in_draft_then_save_applies() {
     assert_eq!(persisted_shortcuts(&run), Some(saved_deleted.clone()));
 }
 
-/// H5 compact shortcut rows: the capsule background hugs the key text plus
-/// its inline ×. The trailing + follows the last capsule instead of being
-/// pinned to the far edge across a stretched full-width frame.
+/// H5 compact shortcut rows: the 28px capsule hugs the mono key text plus
+/// its 14px inline x. The trailing 32px frameless + follows the last capsule
+/// at the row's 8px control gap instead of being pinned across a stretched
+/// full-width Frame.
 #[test]
 fn h5_shortcut_capsules_are_content_sized_compact_and_plus_immediately_follows() {
     let dir = tempfile::tempdir().unwrap();
     let run = normal_run(&dir);
     let mut u = Ui::new(run);
-    u.left_exact("设置");
-    u.left_exact("快捷键");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
 
-    let same_row_xs = |u: &Ui, row_label: &str, text: &str| -> Vec<f32> {
-        let y = u.find_exact(row_label).y;
-        let mut xs: Vec<f32> = u
-            .labels
-            .iter()
-            .filter(|(label, pos)| label == text && (pos.y - y).abs() < 16.0)
-            .map(|(_, pos)| pos.x)
-            .collect();
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        xs
-    };
-
-    // One binding: key text -> inline × -> + are tight neighbours. The old
-    // stretched Frame put + hundreds of pixels away from the key and ×.
+    let row = u.rect("gate.settings.shortcut.row.打开设置");
+    let pill = u.rect("gate.settings.shortcut.pill.打开设置.Ctrl+,");
+    let remove = u.rect("删除绑定 Ctrl+,");
+    let plus = u.rect("gate.settings.shortcut.add.打开设置");
     let key = u.find_exact("Ctrl+,");
-    let crosses = same_row_xs(&u, "打开设置", "×");
-    let pluses = same_row_xs(&u, "打开设置", "+");
-    assert_eq!(crosses.len(), 1);
-    assert_eq!(pluses.len(), 1);
-    let cross = crosses[0];
-    let plus = pluses[0];
-    assert!(cross > key.x, "inline × must sit after the key text");
     assert!(
-        cross - key.x < 60.0,
-        "capsule should hug key + × only (key={}, cross={})",
-        key.x,
-        cross
+        pill.contains(key),
+        "the shortcut key text must live inside its capsule: pill={pill:?}, key={key:?}"
     );
     assert!(
-        plus > cross && plus - cross < 60.0,
-        "plus must immediately follow the compact capsule (cross={cross}, plus={plus})"
+        pill.contains(remove.center()),
+        "the inline x hit rect must live inside the capsule: pill={pill:?}, remove={remove:?}"
     );
     assert!(
-        plus - key.x < 110.0,
-        "capsule must not stretch across the row (key={}, plus={})",
-        key.x,
-        plus
+        remove.center().x > key.x,
+        "inline x must sit after the key text"
+    );
+    assert!(
+        remove.center().x - key.x < 60.0,
+        "capsule hugs key + x without inter-control stretch: key={key:?}, remove={remove:?}"
+    );
+    assert_eq!(
+        recorded_rects(&u.ctx, "删除绑定 Ctrl+,").len(),
+        1,
+        "open-settings row has one inline x"
+    );
+    assert_eq!(
+        recorded_rects(&u.ctx, "gate.settings.shortcut.add.打开设置").len(),
+        1,
+        "open-settings row has one plus ic"
+    );
+    assert!(remove.width() <= 24.0 && remove.height() <= 24.0);
+    assert!(
+        (pill.height() - 28.0).abs() <= 0.5,
+        "capsule must be 26-28px high (28px design): {pill:?}"
+    );
+    assert!(
+        pill.width() < 120.0,
+        "capsule must hug mono12 key + 14px x, not stretch to row width: {pill:?}"
+    );
+    assert!(
+        (plus.left() - pill.right() - 8.0).abs() <= 1.0,
+        "plus must immediately follow the compact capsule at the 8px gap: pill={pill:?}, plus={plus:?}"
+    );
+    assert!(
+        ((plus.width() - 32.0).abs() <= 0.5 && (plus.height() - 32.0).abs() <= 0.5),
+        "plus is the frameless 32x32 ic target: {plus:?}"
+    );
+    assert!(
+        plus.left() - pill.left() < 110.0,
+        "capsule + plus must not be pushed hundreds of pixels apart"
+    );
+    assert!(
+        plus.center().x - key.x < 110.0,
+        "plus center must stay within 110px of the key center: key={key:?}, plus={plus:?}"
+    );
+    assert!(
+        row.contains(pill.center()) && row.contains(plus.center()),
+        "both controls belong to the same 44px action row: {row:?}"
     );
 
-    // Multiple bindings stay adjacent to each other, followed by +.
-    let crosses = same_row_xs(&u, "关闭当前页签", "×");
-    let pluses = same_row_xs(&u, "关闭当前页签", "+");
-    assert_eq!(crosses.len(), 2, "close-tab row has two default capsules");
-    assert_eq!(pluses.len(), 1);
+    // Multiple bindings stay tightly adjacent to each other, followed by +.
+    let first = u.rect("gate.settings.shortcut.pill.关闭当前页签.Ctrl+Shift+W");
+    let second = u.rect("gate.settings.shortcut.pill.关闭当前页签.Ctrl+W");
+    let plus = u.rect("gate.settings.shortcut.add.关闭当前页签");
     assert!(
-        crosses[1] - crosses[0] < 115.0,
-        "two capsules should be tightly adjacent: {crosses:?}"
+        first.left() < second.left(),
+        "two default capsules must be distinct"
     );
     assert!(
-        pluses[0] > crosses[1] && pluses[0] - crosses[1] < 60.0,
-        "plus should follow the last capsule: crosses={crosses:?}, plus={}",
-        pluses[0]
+        (second.left() - first.right() - 8.0).abs() <= 1.0,
+        "two capsules should be tightly adjacent at 8px: first={first:?}, second={second:?}"
     );
+    assert!(
+        (plus.left() - second.right() - 8.0).abs() <= 1.0,
+        "plus should follow the last capsule at 8px: second={second:?}, plus={plus:?}"
+    );
+    for capsule in [first, second] {
+        assert!(
+            (capsule.height() - 28.0).abs() <= 0.5,
+            "each binding capsule is 28px high: {capsule:?}"
+        );
+        assert!(
+            capsule.width() < 160.0,
+            "capsules stay content-sized: {capsule:?}"
+        );
+    }
 }

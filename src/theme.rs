@@ -6,8 +6,8 @@
 
 use crate::model::ThemeSetting;
 use egui::{
-    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
-    TextStyle, ThemePreference, Visuals,
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
+    Stroke, TextStyle, ThemePreference, Visuals,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,12 +45,75 @@ impl FontInstall {
     }
 }
 
-/// Design tokens for one theme.
-#[derive(Clone, Copy, Debug)]
+/// Design tokens for one theme, aligned with the H5 prototype (GATE-UI-H5-PRE).
+///
+/// H5 tokens live in the first block of fields. The second block keeps every
+/// pre-GATE field name as an alias so existing callers keep compiling; the
+/// mapping is recorded here (light value / dark value):
+///
+/// | H5 token | value (light / dark) | legacy alias |
+/// | --- | --- | --- |
+/// | bg | #f4f7fb / #0e131b | bg |
+/// | panel | #ffffff / #121922 | panel, elevated, input_bg |
+/// | strip | #f7f9fc / #161e29 | surface, button, terminal_bar |
+/// | hover | #edf2f9 / #202c3b | button_hover |
+/// | line | #d7dfeb / #283342 | border, border_strong, terminal_border |
+/// | soft | #e7ecf3 / #202b39 | surface2 |
+/// | text | #1c2b42 / #e0e8f2 | text, terminal_text |
+/// | muted | #415470 / #b1bfd1 | text_muted, terminal_muted |
+/// | faint | #55677f / #92a3b9 | text_faint, terminal_faint |
+/// | blue | #1a5fbe / #76afff | accent_text, terminal_blue |
+/// | accent / accent-hover | #2468c9 / #1d59ad (light), #2869d4 / #3478e5 (dark) | accent, accent_hover |
+/// | selected | #e0edff / #1c3555 | accent_soft |
+/// | green / amber / red / purple | #007653 / #965300 / #bc2940 / #7341bb (light), #51d8aa / #f3bd72 / #ff878e / #b39aff (dark) | ok, warn, danger, - |
+/// | terminal-bg | #fcfdff / #0b1017 | terminal_bg |
+/// | terminal-fg | #1c2b42 / #e0e8f2 | terminal_text |
+/// | accent-border | #1f5db4 / #4a87e8 | accent_border |
+/// | focus | #1766c8 / #74acff | focus |
+/// | scrim | #02081393 | scrim |
+///
+/// Derived values (not separate H5 tokens): softer semantic tints are the
+/// semantic color mixed 12% over panel; accent_soft_strong is selected mixed
+/// with 22% accent; terminal_prompt/system/banner map to terminal green /
+/// yellow / blue. danger_solid / danger_hover are the H5 button.negative
+/// colors (#b52d3e / #cc384a, identical in both themes); danger itself is the
+/// semantic red token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub dark: bool,
+    // ---- H5 token fields ----
     pub bg: Color32,
     pub panel: Color32,
+    pub above: Color32,
+    pub strip: Color32,
+    pub hover: Color32,
+    pub line: Color32,
+    pub soft: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub faint: Color32,
+    pub blue: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_border: Color32,
+    pub on_accent: Color32,
+    pub selected: Color32,
+    pub green: Color32,
+    pub mint: Color32,
+    pub amber: Color32,
+    pub yellow: Color32,
+    pub red: Color32,
+    pub purple: Color32,
+    pub focus: Color32,
+    pub green_soft: Color32,
+    pub amber_soft: Color32,
+    pub red_soft: Color32,
+    pub purple_soft: Color32,
+    pub scrim: Color32,
+    pub danger_solid: Color32,
+    pub danger_hover: Color32,
+    pub dialog_shadow: Shadow,
+    // ---- legacy field aliases (kept for pre-GATE callers) ----
     pub surface: Color32,
     pub surface2: Color32,
     pub button: Color32,
@@ -58,11 +121,8 @@ pub struct Palette {
     pub elevated: Color32,
     pub border: Color32,
     pub border_strong: Color32,
-    pub text: Color32,
     pub text_muted: Color32,
     pub text_faint: Color32,
-    pub accent: Color32,
-    pub accent_hover: Color32,
     pub accent_soft: Color32,
     pub accent_soft_strong: Color32,
     pub accent_text: Color32,
@@ -82,9 +142,16 @@ pub struct Palette {
     pub terminal_system: Color32,
     pub terminal_banner: Color32,
     pub terminal_border: Color32,
+    pub terminal_faint: Color32,
+    pub terminal_blue: Color32,
+    pub terminal_green: Color32,
+    pub terminal_mint: Color32,
+    pub terminal_amber: Color32,
+    pub terminal_yellow: Color32,
+    pub terminal_red: Color32,
+    pub terminal_purple: Color32,
     pub demo: Color32,
     pub demo_soft: Color32,
-    pub scrim: Color32,
 }
 
 fn rgb(hex: u32) -> Color32 {
@@ -95,91 +162,245 @@ fn rgb(hex: u32) -> Color32 {
     )
 }
 
+/// Linear mix of two opaque colors: 0.0 returns `bg`, 1.0 returns `fg`.
+pub fn blend(fg: Color32, bg: Color32, amount: f32) -> Color32 {
+    let t = amount.clamp(0.0, 1.0);
+    let ch = |a: u8, b: u8| -> u8 { (b as f32 + (a as f32 - b as f32) * t).round() as u8 };
+    Color32::from_rgb(ch(fg.r(), bg.r()), ch(fg.g(), bg.g()), ch(fg.b(), bg.b()))
+}
+
+/// WCAG relative luminance (sRGB).
+pub fn relative_luminance(c: Color32) -> f32 {
+    fn channel(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+
+/// WCAG contrast ratio between two opaque colors.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 impl Palette {
     pub fn dark() -> Self {
+        let bg = rgb(0x0E131B);
+        let panel = rgb(0x121922);
+        let strip = rgb(0x161E29);
+        let hover = rgb(0x202C3B);
+        let line = rgb(0x283342);
+        let soft = rgb(0x202B39);
+        let text = rgb(0xE0E8F2);
+        let muted = rgb(0xB1BFD1);
+        let faint = rgb(0x92A3B9);
+        let blue = rgb(0x76AFFF);
+        let accent = rgb(0x2869D4);
+        let accent_hover = rgb(0x3478E5);
+        let accent_border = rgb(0x4A87E8);
+        let selected = rgb(0x1C3555);
+        let green = rgb(0x51D8AA);
+        let mint = rgb(0x68DACB);
+        let amber = rgb(0xF3BD72);
+        let yellow = rgb(0xF2D14E);
+        let red = rgb(0xFF878E);
+        let purple = rgb(0xB39AFF);
+        let focus = rgb(0x74ACFF);
+        let green_soft = blend(green, panel, 0.12);
+        let amber_soft = blend(amber, panel, 0.12);
+        let red_soft = blend(red, panel, 0.12);
+        let purple_soft = blend(purple, panel, 0.12);
+        let accent_soft_strong = blend(accent, selected, 0.22);
+        let terminal_bg = rgb(0x0B1017);
         Self {
             dark: true,
-            bg: rgb(0x0B0F14),
-            panel: rgb(0x10151D),
-            surface: rgb(0x151C26),
-            surface2: rgb(0x1B2431),
-            button: rgb(0x1A2330),
-            button_hover: rgb(0x253244),
-            elevated: rgb(0x19212D),
-            border: rgb(0x263244),
-            border_strong: rgb(0x374A63),
-            text: rgb(0xE8EEF6),
-            text_muted: rgb(0xACBACD),
-            text_faint: rgb(0x8C9FB7),
-            accent: rgb(0x5B9DFF),
-            accent_hover: rgb(0x7AB0FF),
-            accent_soft: rgb(0x1B2F4C),
-            accent_soft_strong: rgb(0x26456E),
-            accent_text: rgb(0x9EC5FF),
-            ok: rgb(0x3DDC97),
-            ok_soft: rgb(0x123528),
-            warn: rgb(0xF5B84B),
-            warn_soft: rgb(0x3A2D14),
-            danger: rgb(0xFF7373),
-            danger_soft: rgb(0x3D1F23),
-            input_bg: rgb(0x0D131B),
-            terminal_bg: rgb(0x080C11),
-            terminal_bar: rgb(0x0E141C),
-            terminal_text: rgb(0xD9E3F0),
-            terminal_muted: rgb(0x8091A8),
-            terminal_prompt: rgb(0x61D2B8),
-            terminal_error: rgb(0xFF8A8A),
-            terminal_system: rgb(0xF4C36A),
-            terminal_banner: rgb(0x82B7FF),
-            terminal_border: rgb(0x1D2A3B),
-            demo: rgb(0xF5B84B),
-            demo_soft: rgb(0x332812),
-            scrim: Color32::from_black_alpha(150),
+            bg,
+            panel,
+            above: rgb(0x1C2633),
+            strip,
+            hover,
+            line,
+            soft,
+            text,
+            muted,
+            faint,
+            blue,
+            accent,
+            accent_hover,
+            accent_border,
+            on_accent: Color32::WHITE,
+            selected,
+            green,
+            mint,
+            amber,
+            yellow,
+            red,
+            purple,
+            focus,
+            green_soft,
+            amber_soft,
+            red_soft,
+            purple_soft,
+            scrim: Color32::from_rgba_unmultiplied(2, 8, 19, 147),
+            danger_solid: rgb(0xB52D3E),
+            danger_hover: rgb(0xCC384A),
+            dialog_shadow: Shadow {
+                offset: [0, 16],
+                blur: 48,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 0x07),
+            },
+            surface: strip,
+            surface2: soft,
+            button: strip,
+            button_hover: hover,
+            elevated: panel,
+            border: line,
+            border_strong: line,
+            text_muted: muted,
+            text_faint: faint,
+            accent_soft: selected,
+            accent_soft_strong,
+            accent_text: blue,
+            ok: green,
+            ok_soft: green_soft,
+            warn: amber,
+            warn_soft: amber_soft,
+            danger: red,
+            danger_soft: red_soft,
+            input_bg: panel,
+            terminal_bg,
+            terminal_bar: strip,
+            terminal_text: text,
+            terminal_muted: muted,
+            terminal_prompt: green,
+            terminal_error: red,
+            terminal_system: yellow,
+            terminal_banner: blue,
+            terminal_border: line,
+            terminal_faint: faint,
+            terminal_blue: blue,
+            terminal_green: green,
+            terminal_mint: mint,
+            terminal_amber: amber,
+            terminal_yellow: yellow,
+            terminal_red: red,
+            terminal_purple: purple,
+            demo: amber,
+            demo_soft: amber_soft,
         }
     }
 
     pub fn light() -> Self {
+        let bg = rgb(0xF4F7FB);
+        let panel = Color32::WHITE;
+        let strip = rgb(0xF7F9FC);
+        let hover = rgb(0xEDF2F9);
+        let line = rgb(0xD7DFEB);
+        let soft = rgb(0xE7ECF3);
+        let text = rgb(0x1C2B42);
+        let muted = rgb(0x415470);
+        let faint = rgb(0x55677F);
+        let blue = rgb(0x1A5FBE);
+        let accent = rgb(0x2468C9);
+        let accent_hover = rgb(0x1D59AD);
+        let accent_border = rgb(0x1F5DB4);
+        let selected = rgb(0xE0EDFF);
+        let green = rgb(0x007653);
+        let mint = rgb(0x006F70);
+        let amber = rgb(0x965300);
+        let yellow = rgb(0x8A6D00);
+        let red = rgb(0xBC2940);
+        let purple = rgb(0x7341BB);
+        let focus = rgb(0x1766C8);
+        let green_soft = blend(green, panel, 0.12);
+        let amber_soft = blend(amber, panel, 0.12);
+        let red_soft = blend(red, panel, 0.12);
+        let purple_soft = blend(purple, panel, 0.12);
+        let accent_soft_strong = blend(accent, selected, 0.22);
+        let terminal_bg = rgb(0xFCFDFF);
         Self {
             dark: false,
-            bg: rgb(0xEDF1F6),
-            panel: rgb(0xFFFFFF),
-            surface: rgb(0xF5F7FA),
-            surface2: rgb(0xEBF0F6),
-            button: rgb(0xF0F3F8),
-            button_hover: rgb(0xE3EAF3),
-            elevated: rgb(0xFFFFFF),
-            border: rgb(0xD8E0EA),
-            border_strong: rgb(0xBAC7D7),
-            text: rgb(0x17212B),
-            text_muted: rgb(0x485B70),
-            text_faint: rgb(0x57697E),
-            accent: rgb(0x2563EB),
-            accent_hover: rgb(0x1D4FD7),
-            accent_soft: rgb(0xE1ECFF),
-            accent_soft_strong: rgb(0xC8DCFF),
-            accent_text: rgb(0x1D4ED8),
-            ok: rgb(0x076C4E),
-            ok_soft: rgb(0xDAF4E8),
-            warn: rgb(0x884C04),
-            warn_soft: rgb(0xFFEFD2),
-            danger: rgb(0xB92E40),
-            danger_soft: rgb(0xFDE3E3),
-            input_bg: rgb(0xFFFFFF),
-            // H5 default: the light application chrome wraps a dark, high-
-            // contrast terminal surface (the terminal is a separate visual
-            // layer, not an inverted light form).
-            terminal_bg: rgb(0x0B1220),
-            terminal_bar: rgb(0x111A2B),
-            terminal_text: rgb(0xE6EDF7),
-            terminal_muted: rgb(0x9FB2C8),
-            terminal_prompt: rgb(0x67E8C7),
-            terminal_error: rgb(0xFF9A9A),
-            terminal_system: rgb(0xF6CC7A),
-            terminal_banner: rgb(0x8FC5FF),
-            terminal_border: rgb(0x2A3A52),
-            demo: rgb(0x884C04),
-            demo_soft: rgb(0xFFEFD2),
-            scrim: Color32::from_black_alpha(110),
+            bg,
+            panel,
+            above: Color32::WHITE,
+            strip,
+            hover,
+            line,
+            soft,
+            text,
+            muted,
+            faint,
+            blue,
+            accent,
+            accent_hover,
+            accent_border,
+            on_accent: Color32::WHITE,
+            selected,
+            green,
+            mint,
+            amber,
+            yellow,
+            red,
+            purple,
+            focus,
+            green_soft,
+            amber_soft,
+            red_soft,
+            purple_soft,
+            scrim: Color32::from_rgba_unmultiplied(2, 8, 19, 147),
+            danger_solid: rgb(0xB52D3E),
+            danger_hover: rgb(0xCC384A),
+            dialog_shadow: Shadow {
+                offset: [0, 16],
+                blur: 48,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0x14, 0x29, 0x41, 0x2B),
+            },
+            surface: strip,
+            surface2: soft,
+            button: strip,
+            button_hover: hover,
+            elevated: panel,
+            border: line,
+            border_strong: line,
+            text_muted: muted,
+            text_faint: faint,
+            accent_soft: selected,
+            accent_soft_strong,
+            accent_text: blue,
+            ok: green,
+            ok_soft: green_soft,
+            warn: amber,
+            warn_soft: amber_soft,
+            danger: red,
+            danger_soft: red_soft,
+            input_bg: panel,
+            terminal_bg,
+            terminal_bar: strip,
+            terminal_text: text,
+            terminal_muted: muted,
+            terminal_prompt: green,
+            terminal_error: red,
+            terminal_system: yellow,
+            terminal_banner: blue,
+            terminal_border: line,
+            terminal_faint: faint,
+            terminal_blue: blue,
+            terminal_green: green,
+            terminal_mint: mint,
+            terminal_amber: amber,
+            terminal_yellow: yellow,
+            terminal_red: red,
+            terminal_purple: purple,
+            demo: amber,
+            demo_soft: amber_soft,
         }
     }
 
@@ -206,48 +427,34 @@ impl Palette {
         v.dark_mode = self.dark;
         v.override_text_color = None;
         v.panel_fill = self.bg;
-        v.window_fill = self.elevated;
-        v.window_stroke = Stroke::new(1.0, self.border);
-        v.window_corner_radius = CornerRadius::same(12);
+        v.window_fill = self.panel;
+        v.window_stroke = Stroke::new(1.0, self.line);
+        v.window_corner_radius = CornerRadius::same(10);
+        v.window_shadow = self.dialog_shadow;
         v.menu_corner_radius = CornerRadius::same(10);
         v.extreme_bg_color = self.input_bg;
-        v.faint_bg_color = self.surface;
+        v.faint_bg_color = self.strip;
         v.code_bg_color = self.terminal_bg;
-        v.hyperlink_color = self.accent;
-        v.warn_fg_color = self.warn;
-        v.error_fg_color = self.danger;
-        v.selection.bg_fill = self.accent_soft_strong;
+        v.hyperlink_color = self.blue;
+        v.warn_fg_color = self.amber;
+        v.error_fg_color = self.red;
+        v.selection.bg_fill = self.selected;
         v.selection.stroke = Stroke::new(1.0, self.accent);
         v.text_cursor.stroke = Stroke::new(1.6, self.accent);
 
         let radius = CornerRadius::same(6);
         v.widgets.noninteractive.bg_fill = self.panel;
         v.widgets.noninteractive.weak_bg_fill = self.surface;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.line);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text);
         v.widgets.noninteractive.corner_radius = radius;
         v.widgets.noninteractive.expansion = 0.0;
 
         for (w, bg, stroke, fg) in [
-            (&mut v.widgets.inactive, self.button, self.border, self.text),
-            (
-                &mut v.widgets.hovered,
-                self.button_hover,
-                self.border_strong,
-                self.text,
-            ),
-            (
-                &mut v.widgets.active,
-                self.accent_soft_strong,
-                self.accent,
-                self.text,
-            ),
-            (
-                &mut v.widgets.open,
-                self.button_hover,
-                self.border_strong,
-                self.text,
-            ),
+            (&mut v.widgets.inactive, self.strip, self.line, self.text),
+            (&mut v.widgets.hovered, self.hover, self.line, self.text),
+            (&mut v.widgets.active, self.selected, self.accent, self.text),
+            (&mut v.widgets.open, self.hover, self.line, self.text),
         ] {
             w.bg_fill = bg;
             w.weak_bg_fill = bg;
@@ -496,15 +703,15 @@ pub fn apply(ctx: &Context, setting: ThemeSetting) -> Palette {
     ctx.style_mut(|style| {
         style.visuals = visuals;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.menu_margin = Margin::same(8);
         style.spacing.window_margin = Margin::same(16);
-        style.spacing.interact_size = egui::vec2(38.0, 28.0);
+        style.spacing.interact_size = egui::vec2(38.0, 32.0);
         style.spacing.combo_width = 120.0;
         style.spacing.scroll.floating = false;
         style.animation_time = 0.10;
-        style.text_styles.insert(TextStyle::Small, font_ui(11.0));
-        style.text_styles.insert(TextStyle::Body, font_ui(13.2));
+        style.text_styles.insert(TextStyle::Small, font_ui(12.0));
+        style.text_styles.insert(TextStyle::Body, font_ui(13.0));
         style.text_styles.insert(TextStyle::Button, font_ui(13.0));
         style
             .text_styles
@@ -537,44 +744,32 @@ mod tests {
             let visual = p.visuals();
             assert_eq!(visual.panel_fill, p.bg);
             assert_eq!(visual.dark_mode, p.dark);
-            assert_eq!(visual.selection.bg_fill, p.accent_soft_strong);
+            assert_eq!(visual.selection.bg_fill, p.selected);
+            assert_eq!(visual.selection.bg_fill, p.accent_soft);
+            assert_eq!(visual.panel_fill, p.bg);
+            assert_eq!(visual.window_fill, p.panel);
+            assert_eq!(p.surface, p.strip);
+            assert_eq!(p.button, p.strip);
+            assert_eq!(p.button_hover, p.hover);
+            assert_eq!(p.border, p.line);
+            assert_eq!(p.border_strong, p.line);
+            assert_eq!(p.accent_text, p.blue);
+            assert_eq!(p.ok, p.green);
+            assert_eq!(p.warn, p.amber);
+            assert_eq!(p.danger, p.red);
+            assert_eq!(p.terminal_text, p.text);
         }
-    }
-
-    fn relative_luminance(c: Color32) -> f32 {
-        fn channel(v: u8) -> f32 {
-            let s = v as f32 / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    }
-
-    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
     #[test]
-    fn light_theme_keeps_h5_dark_terminal_surface_with_high_contrast_tokens() {
+    fn h5_light_terminal_uses_light_surface_with_seven_to_one_text_contrast() {
         let p = Palette::light();
         assert!(!p.dark, "application chrome remains the light theme");
-        assert!(
-            relative_luminance(p.terminal_bg) < 0.02,
-            "light theme terminal surface must stay dark"
-        );
-        assert!(
-            relative_luminance(p.terminal_bar) < 0.03,
-            "terminal toolbar stays in the dark terminal layer"
-        );
-        assert!(
-            contrast_ratio(p.terminal_text, p.terminal_bg) >= 12.0,
-            "terminal main text needs H5-level contrast"
-        );
+        assert_eq!(p.terminal_bg, Color32::from_rgb(0xfc, 0xfd, 0xff));
+        assert_eq!(p.terminal_text, Color32::from_rgb(0x1c, 0x2b, 0x42));
+        assert!(relative_luminance(p.terminal_bg) > 0.9);
+        let ratio = contrast_ratio(p.terminal_text, p.terminal_bg);
+        assert!(ratio >= 7.0, "light terminal text contrast {ratio:.2}");
         for (name, fg) in [
             ("terminal_text", p.terminal_text),
             ("terminal_muted", p.terminal_muted),
@@ -584,10 +779,18 @@ mod tests {
             ("terminal_banner", p.terminal_banner),
         ] {
             let on_bg = contrast_ratio(fg, p.terminal_bg);
-            let on_bar = contrast_ratio(fg, p.terminal_bar);
-            assert!(on_bg >= 7.0, "{name} on terminal_bg contrast {on_bg:.2}");
-            assert!(on_bar >= 7.0, "{name} on terminal_bar contrast {on_bar:.2}");
+            assert!(on_bg >= 4.5, "{name} on terminal_bg contrast {on_bg:.2}");
         }
+    }
+
+    #[test]
+    fn h5_dark_terminal_uses_dark_surface_with_high_contrast_text() {
+        let p = Palette::dark();
+        assert!(p.dark);
+        assert_eq!(p.terminal_bg, Color32::from_rgb(0x0b, 0x10, 0x17));
+        assert_eq!(p.terminal_text, Color32::from_rgb(0xe0, 0xe8, 0xf2));
+        let ratio = contrast_ratio(p.terminal_text, p.terminal_bg);
+        assert!(ratio >= 7.0, "dark terminal text contrast {ratio:.2}");
     }
     #[test]
     fn font_family_helpers_return_requested_sizes() {

@@ -4,7 +4,7 @@
 //! The UI test drives the real egui `TermPierApp::update` loop against two
 //! in-process SSH test servers. It opens A and B, starts an in-flight monitor
 //! refresh on A, switches to B, and closes A from A's host-row menu (or the
-//! active workspace header). It then reopens/reconnects A and proves that a
+//! active workspace terminal-tabs menu). It then reopens/reconnects A and proves that a
 //! stale generation can never update B or a reopened A.
 
 mod b02_support;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
-use termpier::app::TermPierApp;
+use termpier::app::{widgets, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
 use termpier::credentials::{
@@ -540,6 +540,24 @@ impl Ui {
         self.labels.iter().any(|(label, _)| label.contains(text))
     }
 
+    fn rect(&self, key: &str) -> Rect {
+        widgets::recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded rect {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(25).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn has_rect(&self, key: &str) -> bool {
+        widgets::recorded_rect(&self.ctx, key).is_some()
+    }
+
+    fn click_key(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
     /// Click once without the extra settle frames, so tests can inspect the
     /// state created in that same UI update before polling a fast worker result.
     fn click_no_settle(&mut self, pos: Pos2, button: Btn) {
@@ -557,123 +575,142 @@ impl Ui {
         }
     }
 
+    /// H5 catalog => click the named host's real 连接 button (the old host
+    /// card's "连接…" button is gone); connected workspace => use the topbar
+    /// hostSwitcher Area. When the switcher selects an unconnected config host,
+    /// H5 lands on the server overview, so this also clicks that row's 连接
+    /// to preserve the old "select host, then start its real login" flow.
     fn click_tree_host(&mut self, name: &str) {
-        if let Some(pos) = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, pos)| text == name && pos.x < 340.0)
-            .map(|(_, pos)| *pos)
-        {
+        if widgets::recorded_rect(&self.ctx, "hostSwitcher").is_some() {
+            // A no-op host-menu action can leave the H5 switcher overlay open.
+            // Do not toggle it closed; its header identifies the open overlay.
+            let switcher_open = self.visible("SSH 主机与分组");
+            if !switcher_open {
+                let switcher = self.rect("hostSwitcher");
+                self.click(switcher.center(), Btn::Primary);
+                self.tick(vec![]);
+            }
+            let pos = self.find(name);
             self.click(pos, Btn::Primary);
             self.settle();
-            return;
+            if widgets::recorded_rect(&self.ctx, "hostSwitcher").is_none() {
+                self.connect_host_button(name);
+            }
+        } else {
+            self.connect_host_button(name);
         }
-        // While a workspace is active the left panel shows its files instead of
-        // the host tree; choose the target through the real top host switcher.
-        let switcher = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, _)| text.contains('▾'))
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing host switcher; visible: {:?}",
-                    self.labels.iter().rev().take(25).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(switcher, Btn::Primary);
-        self.tick(vec![]);
-        let pos = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, _)| text == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing switcher host label {name}; visible: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1;
+    }
+
+    fn connect_host_button(&mut self, name: &str) {
+        let id = host_id(self, name);
+        let key = format!("ssh.host.connect:{id}");
+        let pos = self.rect(&key).center();
         self.click(pos, Btn::Primary);
         self.settle();
     }
 
+    /// While a workspace is active there is no persistent left host tree in
+    /// H5; open the topbar hostSwitcher and right-click the tree row there. It
+    /// opens the same SshHostRow menu (including 关闭工作区) as before.
     fn right_click_tree_host(&mut self, name: &str) {
-        let pos = match self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, pos)| text == name && pos.x < 340.0)
-            .map(|(_, pos)| *pos)
-        {
-            Some(pos) => pos,
-            None => {
-                // Open the host switcher (it host the same ui_ssh_tree rows and
-                // their right-click / ⋯ SshHostRow management menu).
-                let switcher = self
-                    .labels
-                    .iter()
-                    .rev()
-                    .find(|(text, _)| text.contains('▾'))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "missing host switcher; visible: {:?}",
-                            self.labels.iter().rev().take(25).collect::<Vec<_>>()
-                        )
-                    })
-                    .1;
-                self.click(switcher, Btn::Primary);
-                self.tick(vec![]);
-                self.labels
-                    .iter()
-                    .rev()
-                    .find(|(text, _)| text == name)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "missing switcher host label {name}; visible: {:?}",
-                            self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                        )
-                    })
-                    .1
-            }
-        };
+        let switcher = self.rect("hostSwitcher");
+        self.click(switcher.center(), Btn::Primary);
+        self.tick(vec![]);
+        let pos = self.find(name);
         self.click(pos, Btn::Secondary);
         self.tick(vec![]);
     }
 
     fn menu_item(&mut self, label: &str) {
-        let pos = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, pos)| text == label && pos.x < 600.0)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing left-side menu label {label}; visible tail: {:?}",
-                    self.labels.iter().rev().take(25).collect::<Vec<_>>()
-                )
-            })
-            .1;
+        let pos = self.find(label);
         self.click(pos, Btn::Primary);
     }
 
-    fn header_button(&mut self, label: &str) {
-        let pos = self
+    /// Connected-workspace H5 chrome: topbar switcher is exactly
+    /// user@host.name (host.name), footer owns 已连接 + user@address:port +
+    /// UTF-8, and the topbar has no legacy state/address chip.
+    fn assert_connected_chrome(&self, host_name: &str, port: u16) {
+        assert!(
+            self.visible("已连接"),
+            "connected footer state text missing: {:?}",
+            self.labels.iter().rev().take(30).collect::<Vec<_>>()
+        );
+        assert!(self.has_rect("hostSwitcher.connected"));
+        assert!(self.has_rect("statusbar.connected"));
+        assert!(self.has_rect("statusbar.state"));
+        assert!(self.has_rect("topbar.seg.ssh"));
+        assert!(self.has_rect("hostSwitcher"));
+        let identity = format!("dev@{host_name}");
+        assert_eq!(
+            self.labels
+                .iter()
+                .filter(|(text, pos)| text == &identity && pos.y < 80.0)
+                .count(),
+            1,
+            "H5 topbar switcher must be exactly {identity}: {:?}",
+            self.labels
+                .iter()
+                .filter(|(_, pos)| pos.y < 80.0)
+                .collect::<Vec<_>>()
+        );
+        let status = format!("dev@127.0.0.1:{port}");
+        assert!(
+            self.labels
+                .iter()
+                .any(|(text, pos)| text == &status && pos.y > self.h - 40.0),
+            "footer statusbar must own address:port identity {status}"
+        );
+        assert!(self
             .labels
             .iter()
-            .rev()
-            .find(|(text, pos)| text == label && pos.x > 600.0)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing header button {label}; visible tail: {:?}",
-                    self.labels.iter().rev().take(25).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(pos, Btn::Primary);
+            .any(|(text, pos)| text == "UTF-8" && pos.y > self.h - 40.0));
+        assert!(
+            !self.labels.iter().any(|(text, pos)| pos.y < 80.0
+                && (text == "已连接"
+                    || text == "未连接"
+                    || text.contains("· 已连接")
+                    || text.contains("127.0.0.1"))),
+            "H5 topbar uses the switcher dot, not legacy state/address chips"
+        );
+    }
+
+    /// Closing the last workspace now returns to the real H5 server overview
+    /// (not onboarding). H5 catalog topbar intentionally has no hostSwitcher.
+    fn assert_server_overview_after_close(&self, total: usize) {
+        assert!(
+            self.visible("SSH 服务器"),
+            "closing the last workspace must return to the server overview"
+        );
+        assert!(
+            self.visible(&format!("显示 {total} / {total} 台")),
+            "overview footer must show all {total} configured hosts"
+        );
+        assert!(self.visible("新建 SSH 连接"));
+        assert!(self.has_rect("搜索 SSH 主机"));
+        assert!(self.visible("全部服务器"));
+        assert!(!self.visible("还没有 SSH 主机"));
+        assert!(!self.has("连接你的第一台服务器"));
+        assert!(!self.has("尚未添加主机"));
+        assert!(
+            !self.has("连接…"),
+            "old host-card connect entry must be gone"
+        );
+        assert!(
+            !self.has_rect("hostSwitcher"),
+            "H5 catalog topbar intentionally has no hostSwitcher"
+        );
+        assert!(self.has_rect("statusbar.disconnected"));
+        assert!(self.has_rect("statusbar.state"));
+        assert!(self.has_rect("topbar.seg.ssh"));
+        assert!(self.visible("未连接"));
+        assert!(self
+            .labels
+            .iter()
+            .any(|(text, pos)| { text.starts_with("dev@127.0.0.1:") && pos.y > self.h - 40.0 }));
+        assert!(self
+            .labels
+            .iter()
+            .any(|(text, pos)| text == "UTF-8" && pos.y > self.h - 40.0));
     }
 }
 
@@ -708,7 +745,6 @@ fn monitor_fixture_responder(fixture: Arc<MonitorFixture>) -> ExecResponder {
 
 fn login_host(u: &mut Ui, server: &TestSshServer, secret: &str) {
     let shells_before = server.snapshot().shell_requests;
-    u.left("连接…");
     u.pump(6, |ui| ui.has("SSH 登录"));
     u.pump(6, |ui| ui.visible("输入 SSH 口令"));
     u.left("输入 SSH 口令");
@@ -761,7 +797,6 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     // Open A through the real dialogs; its workspace owns Connect, the initial
     // terminal, the long-lived TerminalStream and the app-global credential probe.
     u.click_tree_host("t11-a");
-    u.pump(5, |ui| ui.visible("连接…"));
     login_host(&mut u, &server_a, secret);
     let a_id = host_id(&u, "t11-a");
     let a = wid(&a_id);
@@ -776,20 +811,10 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         .iter()
         .any(|op| op.kind == BackgroundOperationKind::CredentialProbe));
     u.settle();
-    assert!(
-        u.visible("已连接"),
-        "connected topbar/status bar must show the live status: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
-    assert!(u.labels.iter().any(|(text, _)| {
-        text.contains("t11-a") && text.contains('▾') && !text.contains("未连接")
-    }));
-    assert!(u.visible("dev@t11-a"));
-    assert!(u.has("· 已连接"));
+    u.assert_connected_chrome("t11-a", server_a.port);
 
     // Open B on its own server, then return to A to start a delayed refresh.
     u.click_tree_host("t11-b");
-    u.pump(5, |ui| ui.visible("连接…"));
     login_host(&mut u, &server_b, secret);
     let b_id = host_id(&u, "t11-b");
     let b = wid(&b_id);
@@ -806,11 +831,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
             == 2
     });
     u.settle();
-    assert!(u.visible("dev@t11-b"));
-    assert!(u.has("· 已连接"));
-    assert!(u.labels.iter().any(|(text, _)| {
-        text.contains("t11-b") && text.contains('▾') && !text.contains("未连接")
-    }));
+    u.assert_connected_chrome("t11-b", server_b.port);
     let b_stream = u
         .app
         .background_operation_ledger()
@@ -824,9 +845,9 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         .expect("B terminal stream record");
 
     u.click_tree_host("t11-a");
-    u.pump(8, |ui| ui.has("实时 Linux 监控") && ui.visible("刷新采样"));
+    u.pump(8, |ui| ui.has_rect("刷新采样") && ui.visible("概览"));
     fixture_a.slow_stat.store(true, Ordering::SeqCst);
-    u.left("刷新采样");
+    u.click_key("刷新采样");
     u.pump(5, |ui| {
         ui.app.background_operation_ledger().iter().any(|op| {
             &op.workspace_id == &a
@@ -858,11 +879,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     // Close A from A's host-row menu while B is the active workspace. This is a
     // real user click through context_menu.open -> workspace.close -> close lifecycle.
     u.right_click_tree_host("t11-a");
-    u.pump(4, |ui| {
-        ui.labels
-            .iter()
-            .any(|(text, pos)| text == "关闭工作区" && pos.x < 340.0)
-    });
+    u.pump(4, |ui| ui.visible("关闭工作区"));
     u.menu_item("关闭工作区");
     u.pump(6, |ui| {
         ui.app
@@ -890,11 +907,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     // Repeating close from the same host-row menu is a harmless no-op with an
     // explicit notice: it never touches B or resurrects A records.
     u.right_click_tree_host("t11-a");
-    u.pump(4, |ui| {
-        ui.labels
-            .iter()
-            .any(|(text, pos)| text == "关闭工作区" && pos.x < 340.0)
-    });
+    u.pump(4, |ui| ui.visible("关闭工作区"));
     u.menu_item("关闭工作区");
     u.pump(3, |ui| ui.has("无需关闭"));
     assert!(u
@@ -975,7 +988,6 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     // Reopen A: the generation watermark makes it generation 2, never reusing 1.
     fixture_a.slow_stat.store(false, Ordering::SeqCst);
     u.click_tree_host("t11-a");
-    u.pump(6, |ui| ui.visible("连接…"));
     login_host(&mut u, &server_a, secret);
     assert_eq!(server_a.snapshot().shell_requests, 2);
     u.pump(8, |ui| {
@@ -1004,7 +1016,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
         Some(reopened_generation),
         "the reopened generation has its own fresh SFTP state"
     );
-    u.pump(8, |ui| ui.has("实时 Linux 监控") && ui.visible("刷新采样"));
+    u.pump(8, |ui| ui.has_rect("刷新采样") && ui.visible("概览"));
 
     // The same old-generation event is also rejected after A was reopened.
     u.app.apply_ssh_event(&ctx, stale_fast.clone());
@@ -1033,7 +1045,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
 
     // A fresh refresh on the reopened generation is registered and its real
     // monitor result settles that exact OperationId.
-    u.left("刷新采样");
+    u.click_key("刷新采样");
     u.pump(5, |ui| {
         ui.app.background_operation_ledger().iter().any(|op| {
             &op.workspace_id == &a
@@ -1064,7 +1076,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     // Make another refresh pending, then lose A's connection. The pending old-
     // generation record fails; B (on its separate server) stays untouched.
     fixture_a.slow_stat.store(true, Ordering::SeqCst);
-    u.left("刷新采样");
+    u.click_key("刷新采样");
     u.pump(5, |ui| {
         ui.app.background_operation_ledger().iter().any(|op| {
             &op.workspace_id == &a
@@ -1129,9 +1141,15 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     }
     assert_eq!(server_b.snapshot().shell_requests, 1);
 
-    // Active A now offers the header button. It dispatches action workspace.close
-    // with the captured generation and releases all of A's records.
-    u.header_button("关闭工作区");
+    // H5 removed the workspace-header 关闭工作区 button; the active workspace's
+    // terminal-tabs menu now owns the real workspace.close entry.
+    assert!(
+        !u.visible("关闭工作区"),
+        "old header button text must be gone before opening the tabs menu"
+    );
+    u.click_key("terminal.tabs.menu");
+    u.pump(4, |ui| ui.visible("关闭工作区"));
+    u.menu_item("关闭工作区");
     u.pump(6, |ui| {
         ui.app
             .background_operation_ledger()
@@ -1141,7 +1159,7 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     {
         let last = u.app.action_dispatch_log().last().expect("dispatch log");
         assert_eq!(last.action.as_str(), action_ids::WORKSPACE_CLOSE);
-        assert_eq!(last.trigger, ActionTrigger::Button);
+        assert_eq!(last.trigger, ActionTrigger::Menu);
         assert_eq!(last.result, ActionResultKind::Executed);
     }
     assert!(
@@ -1159,26 +1177,10 @@ fn ui_close_a_while_b_active_then_reopen_and_reconnect_never_crosses_generations
     assert!(u.app.background_operation_ledger().is_empty());
     u.app.shutdown_real_background_work();
     assert!(u.app.background_operation_ledger().is_empty());
-    // Closing the last real workspace falls back to its config host card, not
-    // the onboarding/"no hosts" empty state, in the top/status bar and main area.
+    // Closing the last real workspace returns to the H5 server overview
+    // (not onboarding); the H5 catalog topbar intentionally has no hostSwitcher.
     u.tick(vec![]);
-    assert!(u.visible("连接…"));
-    assert!(!u.has("连接你的第一台服务器"));
-    assert!(!u.has("尚未添加主机"));
-    assert!(u.labels.iter().any(|(text, _)| {
-        (text.contains("t11-a") || text.contains("t11-b"))
-            && text.contains('▾')
-            && !text.contains("未连接")
-    }));
-    assert!(u.visible("未连接"));
-    assert!(u.has("· 未连接"));
-    assert!(
-        u.labels
-            .iter()
-            .any(|(text, _)| text.starts_with("dev@127.0.0.1:")),
-        "status bar must fall back to the configured host: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
+    u.assert_server_overview_after_close(2);
     drop(u);
 
     // Same data directory restart: drop the whole App/Ui, let the worker and
@@ -1241,9 +1243,10 @@ fn stale_credential_load_result_cannot_settle_the_active_load_or_fill_wrong_targ
         ..Default::default()
     });
     let (mut u, host_id, reference) = Ui::new_with_saved_host("t11-cred", server.port, secret);
-    u.click_tree_host("t11-cred");
-    u.pump(5, |ui| ui.visible("连接…"));
-    let pos = u.find("连接…");
+    // H5 server-overview row has the real 连接 action directly. Click that
+    // recorded button once, without settling, so this test can inspect the
+    // owned CredentialLoad before poll_real_ssh applies the worker result.
+    let pos = u.rect(&format!("ssh.host.connect:{host_id}")).center();
     // Click once and inspect before the next poll_real_ssh: the real Load result
     // is already queued by the worker but not yet applied by the app.
     u.tick(vec![Event::PointerMoved(pos)]);
@@ -1338,7 +1341,6 @@ fn interrupted_credential_delete_late_worker_receipt_settles_once_without_succes
     let server = TestSshServer::start(ServerConfig::default());
     let mut u = Ui::new_with_hosts(&[("t11-del", server.port)]);
     u.click_tree_host("t11-del");
-    u.pump(5, |ui| ui.visible("连接…"));
     login_host(&mut u, &server, "test-secret");
     let host = host_id(&u, "t11-del");
     let old_ref = credential_ref("normal", &host, "public_key");
@@ -1497,7 +1499,6 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
     });
     let mut u = Ui::new_with_hosts(&[("t11-ind", server.port)]);
     u.click_tree_host("t11-ind");
-    u.pump(5, |ui| ui.visible("连接…"));
     login_host(&mut u, &server, "test-secret");
     let config_host = host_id(&u, "t11-ind");
     let original = wid(&config_host);
@@ -1505,7 +1506,7 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
     assert_eq!(auth_before, 1);
 
     // The real session-limit rejection exposes the explicit independent entry.
-    u.left("＋");
+    u.click_key("terminal.tab.new");
     u.pump_server(6, || server.snapshot().channel_rejections >= 1);
     u.pump(5, |ui| ui.visible("另开独立连接…"));
     u.left("另开独立连接…");
@@ -1546,23 +1547,12 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
     assert_eq!(original_stream.generation, gen(1));
     assert_eq!(independent_stream.generation, gen(1));
 
-    // Topbar resolves the independent runtime id back to its config host name
-    // and shows the live Connected status, never "未连接"/"尚未添加主机".
+    // Topbar resolves the independent runtime id back to its config host NAME
+    // (H5 switcher is exactly dev@t11-ind); footer owns the live connected
+    // state + address:port status, never the legacy suffix or state chip.
     u.settle();
-    assert!(
-        u.visible("已连接"),
-        "topbar/status should show 已连接: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
-    assert!(
-        u.labels.iter().any(|(text, _)| text.contains("t11-ind")
-            && text.contains('▾')
-            && !text.contains("未连接")),
-        "topbar must resolve independent workspace to its config host",
-    );
+    u.assert_connected_chrome("t11-ind", server.port);
     assert!(!u.has("尚未添加主机"));
-    assert!(u.has("dev@t11-ind · 独立连接 1"));
-    assert!(u.has("· 已连接"));
 
     // Open the real old-credential delete confirmation for the INDEPENDENT workspace.
     let old_ref = credential_ref("normal", &config_host, "public_key");
@@ -1677,25 +1667,11 @@ fn independent_workspace_pending_delete_and_close_are_isolated_from_original_con
         .iter()
         .any(|(text, _)| text.contains("已从系统凭据库删除保存的凭据")));
 
-    // No live workspace remains: topbar/statusbar fall back to the owning CONFIG
-    // host (name + 未连接), main area is the host card (连接…), not onboarding.
-    u.pump(6, |ui| ui.visible("连接…"));
-    assert!(!u.has("连接你的第一台服务器"));
-    assert!(!u.has("尚未添加主机"));
-    assert!(
-        u.labels.iter().any(|(text, _)| {
-            text.contains("t11-ind") && text.contains('▾') && !text.contains("未连接")
-        }),
-        "topbar should show the config host and 未连接: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
-    assert!(u.visible("未连接"));
-    assert!(u.has("· 未连接"));
-    assert!(
-        u.labels
-            .iter()
-            .any(|(text, _)| text.starts_with("dev@127.0.0.1:")),
-        "status bar should fall back to the selected config host: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
+    // No live workspace remains: H5 returns to the server overview (not the old
+    // host card / onboarding). Catalog topbar intentionally has no hostSwitcher;
+    // the footer still owns disconnected state + selected config address:port.
+    u.pump(6, |ui| {
+        ui.visible("SSH 服务器") && ui.visible("显示 1 / 1 台")
+    });
+    u.assert_server_overview_after_close(1);
 }

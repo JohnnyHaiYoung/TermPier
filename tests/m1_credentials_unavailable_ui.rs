@@ -183,14 +183,15 @@ fn with_keyring_disabled<T>(body: impl FnOnce() -> T) -> T {
 }
 
 fn add_host_without_connecting(u: &mut Ui, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.left("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    // H5 host row action is now `连接`; the add dialog is closed once it renders.
+    u.pump(5, |ui| ui.visible("连接") && !ui.has("保存主机"));
 }
 
 #[test]
@@ -232,7 +233,9 @@ fn unavailable_credential_store_shows_recovery_notice_without_save_option_or_pla
         let secret = "M1-UI-ONLY-THIS-TIME-SECRET-9a7b";
         let mut u = Ui::new();
         add_host_without_connecting(&mut u, "m1-offline-creds");
-        u.left("连接…");
+        // Host row action is `连接`; inside the modal the submit has the same
+        // label, so the reverse label lookup picks the foreground modal button.
+        u.left("连接");
         // The real login modal opens and its background keyring probe reports
         // the unavailable store with an explicit only-this-time recovery path.
         u.pump(8, |ui| {

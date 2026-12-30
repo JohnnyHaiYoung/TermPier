@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 
@@ -58,6 +59,27 @@ impl Ui {
             .ctx
             .run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.labels.clear();
+        // Recorded interaction rects let the migrated icon buttons be found by
+        // their accessible label (there is no painted text to search anymore).
+        for record in ui_rects(&self.ctx) {
+            // Skip internal layout keys (e.g. sftp.hidden.*, sftp.row:*) so
+            // substring probes such as has(".hidden") stay about painted text.
+            let internal = [
+                "topbar",
+                "hostSwitcher",
+                "statusbar",
+                "monitor.",
+                "sftp.",
+                "terminal.",
+                "ssh.",
+                "gate.",
+            ]
+            .iter()
+            .any(|prefix| record.key.starts_with(prefix));
+            if !internal {
+                self.labels.push((record.key, record.rect.center()));
+            }
+        }
         for cs in out.shapes {
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
@@ -113,6 +135,13 @@ impl Ui {
     }
     fn left(&mut self, name: &str) {
         let pos = self.find(name);
+        self.click(pos, Btn::Primary);
+    }
+    #[allow(dead_code)]
+    fn left_rect(&mut self, key: &str) {
+        let pos = recorded_rect(&self.ctx, key)
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
         self.click(pos, Btn::Primary);
     }
     fn text(&mut self, text: &str) {
@@ -192,7 +221,7 @@ impl Ui {
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.left("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -202,17 +231,17 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn open_sftp_browser(u: &mut Ui) {
-    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
-    u.left("打开 SFTP 浏览（只读）");
+    u.pump(6, |ui| ui.visible("打开 SFTP 浏览"));
+    u.left("打开 SFTP 浏览");
 }
 
 fn login_host(u: &mut Ui, server: &TestSshServer, secret: &str) {
     let shells_before = server.snapshot().shell_requests;
-    u.left("连接…");
+    u.left("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     // Wait for the background keyring probe to settle; default auth is password.
     u.pump(6, |ui| ui.visible("输入 SSH 口令"));

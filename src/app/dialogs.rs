@@ -12,8 +12,8 @@ use crate::m1::ids::{ConnectionGeneration, OperationId};
 use crate::model::*;
 use crate::theme::*;
 use egui::{
-    Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, ScrollArea,
-    Sense, Shadow, Stroke, TextWrapMode, Ui, Vec2,
+    Align, Align2, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextWrapMode, Ui, UiBuilder, Vec2,
 };
 
 #[derive(Clone, Debug)]
@@ -628,25 +628,15 @@ impl TermPierApp {
     pub(super) fn show_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let scrim = ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::new("tp_modal_scrim")));
         scrim.rect_filled(ctx.screen_rect(), 0.0, p.scrim);
-        let shadow = Shadow {
-            offset: [0, 14],
-            blur: 40,
-            spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 170 } else { 55 }),
-        };
         if self.dialog.is_some() {
-            self.show_dialog_modal(ctx, p, shadow);
+            self.show_dialog_modal(ctx, p);
         } else if self.settings_open {
             egui::Area::new(Id::new("tp_settings_modal"))
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .movable(false)
                 .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(CornerRadius::same(14))
-                        .shadow(shadow)
+                    dialog_frame(p)
                         .inner_margin(Margin::same(20))
                         .show(ui, |ui| {
                             self.settings_ui(ui, p);
@@ -655,7 +645,7 @@ impl TermPierApp {
         }
     }
 
-    fn show_dialog_modal(&mut self, ctx: &egui::Context, p: &Palette, shadow: Shadow) {
+    fn show_dialog_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
@@ -677,24 +667,10 @@ impl TermPierApp {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .movable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(p.elevated)
-                    .stroke(Stroke::new(1.0, p.border_strong))
-                    .corner_radius(CornerRadius::same(14))
-                    .shadow(shadow)
-                    .inner_margin(Margin::same(20))
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        self.render_dialog(
-                            ui,
-                            p,
-                            &mut dialog,
-                            width,
-                            screen_h,
-                            &mut needs_focus,
-                            &mut close,
-                        );
-                    });
+                dialog_frame(p).show(ui, |ui| {
+                    ui.set_width(width);
+                    self.render_dialog(ui, p, &mut dialog, screen_h, &mut needs_focus, &mut close);
+                });
             });
         if close {
             self.close_dialog();
@@ -709,56 +685,51 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         dialog: &mut Dialog,
-        width: f32,
         screen_h: f32,
         needs_focus: &mut bool,
         close: &mut bool,
     ) {
         match dialog {
-            Dialog::SshHost(d) => {
-                self.render_ssh_dialog(ui, p, d, width, screen_h, needs_focus, close)
-            }
-            Dialog::DbConfig(d) => {
-                self.render_db_dialog(ui, p, d, width, screen_h, needs_focus, close)
-            }
+            Dialog::SshHost(d) => self.render_ssh_dialog(ui, p, d, screen_h, needs_focus, close),
+            Dialog::DbConfig(d) => self.render_db_dialog(ui, p, d, screen_h, needs_focus, close),
             Dialog::GroupName(d) => {
-                self.render_group_dialog(ui, p, d, width, screen_h, needs_focus, close)
+                self.render_group_dialog(ui, p, d, screen_h, needs_focus, close)
             }
-            Dialog::Move(d) => self.render_move_dialog(ui, p, d, width, close),
-            Dialog::Confirm(d) => self.render_confirm_dialog(ui, p, d, width, close),
-            Dialog::RenameTerminal(d) => {
-                self.render_rename_dialog(ui, p, d, width, needs_focus, close)
-            }
-            Dialog::FilePreview(d) => self.render_preview_dialog(ui, p, d, width, screen_h, close),
+            Dialog::Move(d) => self.render_move_dialog(ui, p, d, close),
+            Dialog::Confirm(d) => self.render_confirm_dialog(ui, p, d, close),
+            Dialog::RenameTerminal(d) => self.render_rename_dialog(ui, p, d, needs_focus, close),
+            Dialog::FilePreview(d) => self.render_preview_dialog(ui, p, d, screen_h, close),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_ssh_dialog(
         &mut self,
         ui: &mut Ui,
         p: &Palette,
         d: &mut SshDialog,
-        width: f32,
         screen_h: f32,
         needs_focus: &mut bool,
         close: &mut bool,
     ) {
         let is_edit = d.editing.is_some();
-        dialog_header(
+        let close_x = dialog_title_bar(
             ui,
             p,
-            if is_edit { "编辑 SSH 主机" } else { "添加 SSH 主机" },
-            "只保存非敏感连接信息；密码、私钥正文、口令不会写入配置。认证偏好、备注、ProxyJump 与连接级覆盖仅保存，保存不会连接或测试。",
-            width,
+            if is_edit {
+                "编辑 SSH 主机"
+            } else {
+                "添加 SSH 主机"
+            },
         );
         let scroll_h = (screen_h - 300.0).clamp(180.0, 470.0);
-        ScrollArea::vertical()
-            .id_salt("tp_ssh_dialog_scroll")
-            .auto_shrink([false, false])
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_width(width - 12.0);
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "仅保存非敏感连接信息，不会连接或测试。");
+            ScrollArea::vertical()
+                .id_salt("tp_ssh_dialog_scroll")
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                 form_label(ui, p, "名称");
                 form_input(ui, p, &mut d.name, "例如：api-01", needs_focus);
                 form_label(ui, p, "主机地址");
@@ -866,17 +837,10 @@ impl TermPierApp {
                     "可选，例如：40",
                     needs_focus,
                 );
-            });
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, save) = dialog_footer(
+                });
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, save) = dialog_footer_with_status(
             ui,
             p,
             if is_edit {
@@ -885,8 +849,9 @@ impl TermPierApp {
                 "保存主机"
             },
             false,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        if cancel {
+        if footer_cancel || close_x {
             *close = true;
         }
         if save {
@@ -997,26 +962,29 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut DbDialog,
-        width: f32,
         screen_h: f32,
         needs_focus: &mut bool,
         close: &mut bool,
     ) {
         let is_edit = d.editing.is_some();
-        dialog_header(
+        let close_x = dialog_title_bar(
             ui,
             p,
-            if is_edit { "编辑数据库连接" } else { "添加数据库连接" },
-            "手动添加非敏感连接配置。不收集密码、令牌或私钥；保存后只显示配置并标记为未连接，不连接、不测试。",
-            width,
+            if is_edit {
+                "编辑数据库连接"
+            } else {
+                "添加数据库连接"
+            },
         );
         let scroll_h = (screen_h - 300.0).clamp(190.0, 480.0);
-        ScrollArea::vertical()
-            .id_salt("tp_db_dialog_scroll")
-            .auto_shrink([false, false])
-            .max_height(scroll_h)
-            .show(ui, |ui| {
-                ui.set_width(width - 12.0);
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "仅保存非敏感连接配置，不会连接或测试。");
+            ScrollArea::vertical()
+                .id_salt("tp_db_dialog_scroll")
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                 form_label(ui, p, "连接名称");
                 form_input(ui, p, &mut d.name, "例如：orders-postgres", needs_focus);
                 form_label(ui, p, "数据库类型（仅在此表单与配置标签中出现）");
@@ -1084,17 +1052,10 @@ impl TermPierApp {
                 group_combo(ui, p, "tp_db_dialog_group", &options, &mut d.group_id);
                 ui.add_space(6.0);
                 note_box(ui, p, "保存后的状态固定为「未连接」。B06 仅接通本地 SQLite：保存不会扫描、不会自动连接、也不会占用 SSH 会话；其他引擎留待 B07/B08。");
-            });
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, save) = dialog_footer(
+                });
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, save) = dialog_footer_with_status(
             ui,
             p,
             if is_edit {
@@ -1103,8 +1064,9 @@ impl TermPierApp {
                 "保存连接"
             },
             false,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        if cancel {
+        if footer_cancel || close_x {
             *close = true;
         }
         if save {
@@ -1165,14 +1127,13 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut GroupDialog,
-        width: f32,
         screen_h: f32,
         needs_focus: &mut bool,
         close: &mut bool,
     ) {
         let _ = screen_h;
         let is_edit = d.editing.is_some();
-        dialog_header(
+        let close_x = dialog_title_bar(
             ui,
             p,
             if is_edit {
@@ -1180,51 +1141,38 @@ impl TermPierApp {
             } else {
                 "新建分组"
             },
-            "SSH 分组与数据库分组互不影响；同一级下不能重名。删除分组只移动成员，不删除连接。",
-            width,
         );
-        form_label(ui, p, "分组名称");
-        let resp = form_input(ui, p, &mut d.name, "例如：测试环境", needs_focus);
-        let _ = resp;
-        if !is_edit {
-            ui.add_space(4.0);
-            form_label(ui, p, "上级分组");
-            let options: Vec<(String, String)> = self
-                .config
-                .groups_of(d.kind)
-                .iter()
-                .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
-                .collect();
-            group_combo(ui, p, "tp_group_dialog_parent", &options, &mut d.parent_id);
-        } else {
-            ui.add_space(4.0);
-            let path = d
-                .parent_id
-                .as_deref()
-                .map(|id| self.config.group_path(id))
-                .unwrap_or_else(|| "顶层（未分组）".to_string());
-            ui.label(
-                RichText::new(format!("当前上级：{path}"))
-                    .font(font_ui(11.8))
-                    .color(p.text_muted),
-            );
-        }
-        ui.add_space(6.0);
-        note_box(
-            ui,
-            p,
-            "分组只用于组织配置；移动或重命名分组不会改变连接的环境标记、身份或工作区。",
-        );
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, save) = dialog_footer(
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "同一级下不能重名；分组仅用于组织配置。");
+            form_label(ui, p, "分组名称");
+            let resp = form_input(ui, p, &mut d.name, "例如：测试环境", needs_focus);
+            let _ = resp;
+            if !is_edit {
+                ui.add_space(4.0);
+                form_label(ui, p, "上级分组");
+                let options: Vec<(String, String)> = self
+                    .config
+                    .groups_of(d.kind)
+                    .iter()
+                    .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
+                    .collect();
+                group_combo(ui, p, "tp_group_dialog_parent", &options, &mut d.parent_id);
+            } else {
+                ui.add_space(4.0);
+                let path = d
+                    .parent_id
+                    .as_deref()
+                    .map(|id| self.config.group_path(id))
+                    .unwrap_or_else(|| "顶层（未分组）".to_string());
+                ui.label(
+                    RichText::new(format!("当前上级：{path}"))
+                        .font(font_ui(11.8))
+                        .color(p.text_muted),
+                );
+            }
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, save) = dialog_footer_with_status(
             ui,
             p,
             if is_edit {
@@ -1233,8 +1181,9 @@ impl TermPierApp {
                 "创建分组"
             },
             false,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        if cancel {
+        if footer_cancel || close_x {
             *close = true;
         }
         if save {
@@ -1273,7 +1222,6 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut MoveDialog,
-        width: f32,
         close: &mut bool,
     ) {
         let (title, object_label, options, note) = match &d.target {
@@ -1290,7 +1238,7 @@ impl TermPierApp {
                     "移动分组".to_string(),
                     label,
                     options,
-                    "移动只改变分组的上级；成员、子组、环境标记和后台工作区保持不变。不能把分组移动到它自己或子分组下。",
+                    "不能移动到自身或子分组下。",
                 )
             }
             MoveItem::SshHost { id } => {
@@ -1305,7 +1253,12 @@ impl TermPierApp {
                     .iter()
                     .map(|g| (g.id.clone(), self.config.group_path(&g.id)))
                     .collect();
-                ("移动 SSH 主机".to_string(), name, options, "移组只改变归属：不改变环境标记、连接 ID、地址或已打开的工作区，也不会重新连接。")
+                (
+                    "移动 SSH 主机".to_string(),
+                    name,
+                    options,
+                    "不改变地址、环境标记或已打开的工作区。",
+                )
             }
             MoveItem::DbConfig { id } => {
                 let name = self
@@ -1323,38 +1276,33 @@ impl TermPierApp {
                     "移动数据库连接".to_string(),
                     name,
                     options,
-                    "移组不改变连接路径、类型或隧道绑定；不会自动连接或重新绑定任何查询。",
+                    "不改变连接类型、隧道绑定或已有查询。",
                 )
             }
         };
-        dialog_header(
+        let close_x = dialog_title_bar(ui, p, &title);
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "移动只改变归属，不改变连接身份或环境标记。");
+            ui.label(
+                RichText::new(format!("对象：{object_label}"))
+                    .font(font_bold(12.6))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            form_label(ui, p, "目标分组");
+            group_combo(ui, p, "tp_move_dialog_dest", &options, &mut d.destination);
+            ui.add_space(6.0);
+            note_box(ui, p, note);
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, save) = dialog_footer_with_status(
             ui,
             p,
-            &title,
-            "移动只改变归属，不改变连接身份、环境标记或后台工作区。",
-            width,
+            "移动",
+            false,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        ui.label(
-            RichText::new(format!("对象：{object_label}"))
-                .font(font_bold(12.6))
-                .color(p.text),
-        );
-        ui.add_space(6.0);
-        form_label(ui, p, "目标分组");
-        group_combo(ui, p, "tp_move_dialog_dest", &options, &mut d.destination);
-        ui.add_space(6.0);
-        note_box(ui, p, note);
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, save) = dialog_footer(ui, p, "移动", false);
-        if cancel {
+        if footer_cancel || close_x {
             *close = true;
         }
         if save {
@@ -1390,37 +1338,32 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut ConfirmDialog,
-        width: f32,
         close: &mut bool,
     ) {
-        dialog_header(
+        let close_x = dialog_title_bar(ui, p, &d.title);
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "请核对目标与影响范围；取消不会修改任何数据。");
+            for line in &d.lines {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.0, p.warn);
+                    ui.add(
+                        egui::Label::new(RichText::new(line).font(font_ui(12.4)).color(p.text))
+                            .wrap_mode(TextWrapMode::Wrap),
+                    );
+                });
+                ui.add_space(2.0);
+            }
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, confirm) = dialog_footer_with_status(
             ui,
             p,
-            &d.title,
-            "请核对目标与影响范围；取消不会修改任何数据。",
-            width,
+            &d.confirm_label,
+            true,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        for line in &d.lines {
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, p.warn);
-                ui.add(
-                    egui::Label::new(RichText::new(line).font(font_ui(12.4)).color(p.text))
-                        .wrap_mode(TextWrapMode::Wrap),
-                );
-            });
-            ui.add_space(2.0);
-        }
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, confirm) = dialog_footer(ui, p, &d.confirm_label, true);
+        let cancel = footer_cancel || close_x;
         if cancel {
             // The dialog is temporarily taken out of self during rendering, so
             // close_dialog() cannot find the token afterwards. Revoke it here
@@ -1732,30 +1675,24 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut RenameDialog,
-        width: f32,
         needs_focus: &mut bool,
         close: &mut bool,
     ) {
-        dialog_header(
+        let close_x = dialog_title_bar(ui, p, "重命名页签");
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "仅影响本次运行中的页签名称。");
+            form_label(ui, p, "页签名称");
+            form_input(ui, p, &mut d.name, "例如：日志", needs_focus);
+        });
+        let status = d.error.as_ref().map(|err| sanitize_text(err));
+        let (footer_cancel, save) = dialog_footer_with_status(
             ui,
             p,
-            "重命名页签",
-            "名称只属于此终端页签，仅在本次运行中保留。",
-            width,
+            "重命名",
+            false,
+            status.as_deref().map(|text| (text, p.danger)),
         );
-        form_label(ui, p, "页签名称");
-        form_input(ui, p, &mut d.name, "例如：日志", needs_focus);
-        if let Some(err) = &d.error {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("⚠ {}", sanitize_text(err)))
-                    .font(font_ui(12.0))
-                    .color(p.danger),
-            );
-        }
-        footer_line(ui, p, width);
-        let (cancel, save) = dialog_footer(ui, p, "重命名", false);
-        if cancel {
+        if footer_cancel || close_x {
             *close = true;
         }
         if save {
@@ -1780,118 +1717,111 @@ impl TermPierApp {
         ui: &mut Ui,
         p: &Palette,
         d: &mut PreviewDialog,
-        width: f32,
         screen_h: f32,
         close: &mut bool,
     ) {
-        dialog_header(
-            ui,
-            p,
-            "只读预览（演示文件）",
-            "来自演示虚拟文件系统，不是真实远端文件。真实主机请使用 SFTP 文件面板打开或预览。",
-            width,
-        );
+        let close_x = dialog_title_bar(ui, p, "只读预览（演示文件）");
         let host_name = self
             .config
             .host(&d.host_id)
             .map(|h| h.name.clone())
             .unwrap_or_else(|| "演示主机".into());
-        Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(width - 22.0);
-                let label = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{host_name}:{}", d.path))
-                            .font(font_mono(12.0))
-                            .color(p.text),
-                    )
-                    .truncate(),
-                );
-                label.on_hover_text(format!("{host_name}:{}", d.path));
-            });
-        ui.add_space(8.0);
         let content_h = (screen_h - 280.0).clamp(180.0, 480.0);
-        Frame::new()
-            .fill(p.terminal_bg)
-            .stroke(Stroke::new(1.0, p.terminal_border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(width - 30.0);
-                ScrollArea::both()
-                    .id_salt("tp_preview_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(content_h)
-                    .show(ui, |ui| match &d.content {
-                        Some(text) => {
-                            for line in text.lines() {
+        dialog_body(ui, |ui| {
+            dialog_note(ui, p, "演示虚拟文件，不会读取或修改真实文件。");
+            Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let label = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{host_name}:{}", d.path))
+                                .font(font_mono(12.0))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                    label.on_hover_text(format!("{host_name}:{}", d.path));
+                });
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(p.terminal_bg)
+                .stroke(Stroke::new(1.0, p.terminal_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::both()
+                        .id_salt("tp_preview_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(content_h)
+                        .show(ui, |ui| match &d.content {
+                            Some(text) => {
+                                for line in text.lines() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(if line.is_empty() { " " } else { line })
+                                                .font(font_mono(12.4))
+                                                .color(p.terminal_text),
+                                        )
+                                        .wrap_mode(TextWrapMode::Extend),
+                                    );
+                                }
+                            }
+                            None => {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(if line.is_empty() { " " } else { line })
-                                            .font(font_mono(12.4))
-                                            .color(p.terminal_text),
+                                        RichText::new("此演示文件只有目录元数据，没有可预览的文本内容；不会读取或修改真实文件。")
+                                            .font(font_ui(12.3))
+                                            .color(p.terminal_muted),
                                     )
-                                    .wrap_mode(TextWrapMode::Extend),
+                                    .wrap_mode(TextWrapMode::Wrap),
                                 );
                             }
-                        }
-                        None => {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("此演示文件只有目录元数据，没有可预览的文本内容；不会读取或修改真实文件。")
-                                        .font(font_ui(12.3))
-                                        .color(p.terminal_muted),
-                                )
-                                .wrap_mode(TextWrapMode::Wrap),
-                            );
-                        }
-                    });
-            });
-        footer_line(ui, p, width);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("只读 · 不会写入或上传")
-                    .font(font_ui(11.0))
-                    .color(p.text_faint),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, p, "关闭").clicked() {
-                    *close = true;
-                }
-            });
+                        });
+                });
         });
+        let footer_close = preview_footer(ui, p, "只读 · 不会写入或上传");
+        if close_x || footer_close {
+            *close = true;
+        }
     }
 }
 
 // -------------------------------------------------------------- shared helpers
 
-fn dialog_header(ui: &mut Ui, p: &Palette, title: &str, subtitle: &str, width: f32) {
-    ui.label(RichText::new(title).font(font_bold(19.0)).color(p.text));
-    ui.add_space(3.0);
+/// H5 dialog body padding: 17px top, 21px sides, 20px bottom.
+fn dialog_body<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .inner_margin(Margin {
+            left: 21,
+            right: 21,
+            top: 17,
+            bottom: 20,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// One short explanatory line inside the dialog body (never a second title).
+fn dialog_note(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add(
-        egui::Label::new(
-            RichText::new(subtitle)
-                .font(font_ui(11.8))
-                .color(p.text_muted),
-        )
-        .wrap_mode(TextWrapMode::Wrap),
+        egui::Label::new(RichText::new(text).font(font_ui(12.0)).color(p.text_muted))
+            .wrap_mode(TextWrapMode::Wrap),
     );
-    ui.add_space(8.0);
-    let _ = width;
-    let y = ui.cursor().top();
-    ui.painter()
-        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
     ui.add_space(8.0);
 }
 
 fn form_label(ui: &mut Ui, p: &Palette, label: &str) {
-    ui.add_space(4.0);
-    ui.label(RichText::new(label).font(font_ui(11.8)).color(p.text_muted));
-    ui.add_space(1.0);
+    ui.add_space(6.0);
+    ui.label(RichText::new(label).font(font_ui(12.0)).color(p.text_muted));
+    ui.add_space(3.0);
 }
 
 fn form_input(
@@ -1907,7 +1837,7 @@ fn form_input(
             .text_color(p.text)
             .background_color(p.input_bg)
             .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(8, 7))
+            .margin(Margin::symmetric(8, 8))
             .hint_text(RichText::new(hint).font(font_ui(12.2)).color(p.text_faint)),
     );
     if *needs_focus {
@@ -1939,7 +1869,7 @@ fn env_selector(ui: &mut Ui, p: &Palette, env: &mut EnvTag) {
                 Stroke::new(1.0, p.border)
             })
             .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 28.0));
+            .min_size(Vec2::new(0.0, CONTROL_HEIGHT));
             if ui.add(button).clicked() {
                 *env = option;
             }
@@ -1963,14 +1893,13 @@ fn group_combo(
                 .map(|(_, path)| path.clone())
         })
         .unwrap_or_else(|| "未分组".to_string());
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(280.0)
-        .selected_text(
-            RichText::new(selected_label)
-                .font(font_ui(12.6))
-                .color(p.text),
-        )
-        .show_ui(ui, |ui| {
+    dropdown(
+        ui,
+        p,
+        id_salt,
+        RichText::new(selected_label).font(font_ui(12.6)),
+        280.0,
+        |ui| {
             ui.selectable_value(
                 selected,
                 None,
@@ -1983,7 +1912,8 @@ fn group_combo(
                     RichText::new(path).font(font_ui(12.4)).color(p.text),
                 );
             }
-        });
+        },
+    );
 }
 
 fn auth_selector(ui: &mut Ui, p: &Palette, auth: &mut AuthMethod) {
@@ -2011,7 +1941,7 @@ fn auth_selector(ui: &mut Ui, p: &Palette, auth: &mut AuthMethod) {
                 Stroke::new(1.0, p.border)
             })
             .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 28.0));
+            .min_size(Vec2::new(0.0, CONTROL_HEIGHT));
             if ui.add(button).clicked() {
                 *auth = option;
             }
@@ -2030,45 +1960,61 @@ fn non_empty_text(raw: &str) -> Option<String> {
 
 fn note_box(ui: &mut Ui, p: &Palette, text: &str) {
     Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
+        .fill(p.strip)
+        .stroke(Stroke::new(1.0, p.line))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(RichText::new(text).font(font_ui(11.3)).color(p.text_muted))
+                egui::Label::new(RichText::new(text).font(font_ui(12.0)).color(p.text_muted))
                     .wrap_mode(TextWrapMode::Wrap),
             );
         });
 }
 
-fn footer_line(ui: &mut Ui, p: &Palette, _width: f32) {
-    ui.add_space(8.0);
-    let y = ui.cursor().top();
-    ui.painter()
-        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
-    ui.add_space(8.0);
-}
-
-fn dialog_footer(ui: &mut Ui, p: &Palette, confirm_label: &str, danger: bool) -> (bool, bool) {
-    let mut cancel = false;
-    let mut confirm = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let r = if danger {
-                danger_button(ui, p, confirm_label)
-            } else {
-                primary_button(ui, p, confirm_label)
-            };
-            if r.clicked() {
-                confirm = true;
+/// Read-only preview dialog has one close action only; keep the shared H5
+/// footer geometry (56px tall, 12/20 padding, 8px gap) without adding a
+/// duplicate Cancel button next to Close.
+fn preview_footer(ui: &mut Ui, p: &Palette, status: &str) -> bool {
+    let width = ui.available_width();
+    let (row_rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, DIALOG_FOOTER_HEIGHT), Sense::hover());
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        row_rect.top() + 0.5,
+        Stroke::new(1.0, p.line),
+    );
+    let inner = Rect::from_min_max(
+        Pos2::new(
+            row_rect.left() + DIALOG_FOOTER_PAD_X,
+            row_rect.top() + DIALOG_FOOTER_PAD_Y,
+        ),
+        Pos2::new(
+            row_rect.right() - DIALOG_FOOTER_PAD_X,
+            row_rect.bottom() - DIALOG_FOOTER_PAD_Y,
+        ),
+    );
+    let max_w = (inner.width() - 140.0).max(1.0);
+    let shown = truncate_to_width(ui, status, font_ui(12.0), max_w);
+    ui.painter().text(
+        Pos2::new(inner.left(), inner.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        font_ui(12.0),
+        p.text_faint,
+    );
+    let mut close = false;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = DIALOG_FOOTER_GAP;
+            if primary_button(ui, p, "关闭").clicked() {
+                close = true;
             }
-            let c = secondary_button(ui, p, "取消");
-            if c.clicked() {
-                cancel = true;
-            }
-        });
-    });
-    (cancel, confirm)
+        },
+    );
+    close
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::errors::OperationState;
@@ -133,6 +134,33 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    /// H5 standard/icon controls are located by their recorded hit rect.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// Foreground dialog footer buttons are recorded after the background row.
+    fn click_recorded_last(&mut self, key: &str) {
+        let pos = recorded_rects(&self.ctx, key)
+            .last()
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
+        self.click(pos, Btn::Primary);
+    }
+
     fn rapid_double_left(&mut self, name: &str) {
         let pos = self.find(name);
         self.tick(vec![Event::PointerMoved(pos)]);
@@ -209,7 +237,7 @@ impl Ui {
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.click_recorded("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -218,8 +246,8 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.replace_text(&server.port.to_string());
     u.left("例如：dev");
     u.text("dev");
-    u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.click_recorded("保存主机");
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn left_contains(u: &mut Ui, needle: &str) {
@@ -258,12 +286,12 @@ fn shared_redaction_covers_password_uri_and_private_key_shapes() {
 }
 
 fn login_for_monitor(u: &mut Ui, server: &TestSshServer) {
-    u.left("连接…");
+    u.click_recorded("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     u.pump(8, |ui| ui.visible("输入 SSH 口令"));
     u.left("输入 SSH 口令");
     u.text("test-secret");
-    u.left("连接");
+    u.click_recorded_last("连接");
     u.pump(8, |ui| ui.visible("首次连接：确认主机密钥"));
     u.left("接受并继续");
     u.pump(8, |_| server.snapshot().shell_requests > 0);
@@ -292,16 +320,25 @@ fn monitor_inline_and_toast_error_surfaces_redact_synthetic_secrets() {
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "t17-monitor-redaction");
     login_for_monitor(&mut u, &server);
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.pump(12, |ui| {
-        ui.has("采样失效") || ui.has("监控刷新未执行") || ui.has("服务器拒绝")
+    u.pump(10, |ui| {
+        recorded_rect(&ui.ctx, "monitor.tab.概览").is_some()
     });
-    // Let toasts and retries render a few frames so direct-drawn errors and
-    // set_notice-backed notices are actually present in visible labels.
+    u.pump(12, |ui| ui.has("采样失败"));
+    // Let retries render a few frames and hover the compact H5 status row: the
+    // sanitized section-error detail is shown from its on_hover_text tooltip.
     for _ in 0..25 {
         u.tick(vec![]);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let status_pos = u
+        .labels
+        .iter()
+        .rev()
+        .find(|(label, _)| label.contains("采样失败"))
+        .expect("monitor failure status must be visible before hovering")
+        .1;
+    u.tick(vec![Event::PointerMoved(status_pos)]);
+    u.pump(3, |ui| ui.has("[REDACTED]"));
     let joined = u
         .labels
         .iter()
@@ -324,7 +361,7 @@ fn monitor_inline_and_toast_error_surfaces_redact_synthetic_secrets() {
         "visible monitor labels still contain secret shapes: {joined}"
     );
     assert!(
-        joined.contains("采样失效"),
+        joined.contains("采样失败"),
         "direct-drawn monitor section error missing: {joined}"
     );
     assert!(
@@ -345,11 +382,11 @@ fn ssh_config_import_preview_redacts_invalid_port_assignment_warning() {
     std::env::set_var("TERMPIER_DISABLE_KEYRING", "1");
     let mut u = Ui::new();
     // Empty host view exposes the real import button.
-    u.left("导入 SSH 配置…");
+    u.click_recorded("导入 OpenSSH");
     u.pump(4, |ui| ui.visible("导入 SSH 配置（先预览，再确认）"));
     u.left("把 ssh_config 文本粘贴到这里（不会自动读文件或执行命令）");
     u.text("Host synth-import\n  HostName 192.0.2.10\n  User dev\n  Port password=T17-SYNTH\n");
-    u.left("解析预览");
+    u.click_recorded("解析预览");
     u.pump(4, |ui| ui.has("解析结果：将导入 0 项，跳过 1 项"));
     // The multiline editor itself necessarily shows the operator's pasted
     // input; assert the preview's generated warning line specifically.
@@ -432,8 +469,10 @@ fn monitor_docker_and_services_error_messages_are_redacted_in_real_ui() {
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "t17-docker-services-redaction");
     login_for_monitor(&mut u, &server);
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.left("Docker");
+    u.pump(10, |ui| {
+        recorded_rect(&ui.ctx, "monitor.tab.概览").is_some()
+    });
+    u.click_recorded("monitor.tab.Docker");
     u.pump(10, |ui| {
         ui.has("Docker 采集错误") && ui.has("Failed to connect to Docker")
     });
@@ -452,7 +491,7 @@ fn monitor_docker_and_services_error_messages_are_redacted_in_real_ui() {
         "Docker labels still secret-shaped: {docker_labels}"
     );
     assert!(docker_labels.contains("[REDACTED]"), "{docker_labels}");
-    u.left("服务");
+    u.click_recorded("monitor.tab.服务");
     u.pump(10, |ui| {
         ui.has("systemd 采集错误") && ui.has("Failed to connect to bus")
     });
@@ -511,8 +550,10 @@ fn monitor_log_stderr_body_is_redacted_in_real_ui() {
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "t17-log-stderr-redaction");
     login_for_monitor(&mut u, &server);
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.left("服务");
+    u.pump(10, |ui| {
+        recorded_rect(&ui.ctx, "monitor.tab.概览").is_some()
+    });
+    u.click_recorded("monitor.tab.服务");
     u.pump(10, |ui| {
         ui.has("ssh.service") && ui.visible("日志：ssh.service")
     });

@@ -9,6 +9,7 @@ use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, P
 use rusqlite::Connection;
 use std::path::Path;
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
@@ -81,19 +82,6 @@ impl Ui {
             self.tick(vec![]);
         }
     }
-    fn find_exact(&self, name: &str) -> Pos2 {
-        self.labels
-            .iter()
-            .rev()
-            .find(|(text, _)| text == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing exact label {name}; visible tail: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1
-    }
     fn has(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label.contains(text))
     }
@@ -115,8 +103,18 @@ impl Ui {
         }
         self.settle();
     }
-    fn left_exact(&mut self, name: &str) {
-        let pos = self.find_exact(name);
+    /// GATE-UI icon buttons are vector shapes (no text), so tests locate them
+    /// through the rectangle recorded by the shared widget layer.
+    fn left_key(&mut self, key: &str) {
+        let pos = recorded_rect(&self.ctx, key)
+            .unwrap_or_else(|| {
+                let mut keys: Vec<String> =
+                    ui_rects(&self.ctx).into_iter().map(|r| r.key).collect();
+                keys.sort();
+                keys.dedup();
+                panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+            })
+            .center();
         self.click(pos, Btn::Primary);
     }
     fn right(&mut self, pos: Pos2) {
@@ -140,13 +138,19 @@ impl Ui {
 }
 
 fn no_database_ui(u: &Ui) -> bool {
-    u.labels.iter().all(|(label, _)| {
+    let labels_ok = u.labels.iter().all(|(label, _)| {
         label != "数据库"
             && !label.contains("添加数据库连接")
             && !label.contains("编辑数据库连接")
             && !label.contains("新建数据库连接")
             && !label.contains("数据库连接…")
-    })
+    });
+    // New icon/segmented controls do not paint text shapes for every entry;
+    // their recorded accessible keys must not name a database surface either.
+    let recorded_ok = ui_rects(&u.ctx)
+        .iter()
+        .all(|r| !r.key.contains("数据库") && !r.key.to_ascii_lowercase().contains("database"));
+    labels_ok && recorded_ok
 }
 
 fn assert_engine_choices_absent(u: &Ui) {
@@ -233,36 +237,49 @@ fn seed_legacy_config(run: &RunConfig, legacy_db_file: &Path) -> ConfigState {
 fn top_level_navigation_and_context_menu_offer_no_database_entry() {
     let dir = tempfile::tempdir().unwrap();
     let mut u = Ui::new(normal_run(&dir));
-    // 一级导航只保留 SSH 终端；数据库入口（含旧“数据库”模式按钮）不再渲染。
+    // GATE-UI：一级导航只剩 H5 的 SSH 分段入口（TermPier logo + `.seg`），
+    // 旧蓝色“SSH 终端”胶囊和任何本地终端假入口都不再渲染。
     assert_eq!(
-        u.labels.iter().filter(|(t, _)| t == "SSH 终端").count(),
+        u.labels.iter().filter(|(t, _)| t == "SSH").count(),
         1,
-        "SSH top-level entry must stay reachable: {:?}",
+        "SSH segmented top-level entry must stay reachable: {:?}",
         u.labels
+    );
+    assert!(
+        !u.has("SSH 终端") && !u.has("本地终端"),
+        "old SSH 终端 pill / fake local terminal must be gone: {:?}",
+        u.labels
+    );
+    assert!(u.has("TermPier"), "logo wordmark must stay visible");
+    assert!(
+        recorded_rect(&u.ctx, "topbar.seg.ssh").is_some(),
+        "the real SSH segment must be the selected H5 .seg entry"
     );
     assert_eq!(u.labels.iter().filter(|(t, _)| t == "数据库").count(), 0);
     assert!(no_database_ui(&u), "visible database entry: {:?}", u.labels);
     assert_engine_choices_absent(&u);
-    // 真实入口仍在。
-    for label in [
-        "设置",
-        "＋ 添加 SSH 主机",
-        "新建分组",
-        "导入 SSH 配置…",
-        "导出安全配置…",
-    ] {
-        assert!(u.visible(label), "real SSH/settings entry missing: {label}");
+    // 真实入口仍在（H5 新文案），图标入口通过 recorded_rect 定位。
+    for label in ["新建 SSH 连接", "导入 OpenSSH", "导出"] {
+        assert!(u.visible(label), "real SSH catalog entry missing: {label}");
     }
-    // 主机切换器（SSH 分组树）只有 SSH：不能出现数据库操作。
-    u.left_exact("尚未添加主机  ▾");
-    assert!(u.visible("SSH 主机与分组"));
+    for key in ["设置", "新建分组", "主题切换"] {
+        assert!(
+            recorded_rect(&u.ctx, key).is_some(),
+            "real icon entry missing recorded rect: {key}"
+        );
+    }
+    // H5 catalog 无 hostSwitcher：旧“尚未添加主机 ▾”切换器与菜单不再渲染。
     assert!(
-        no_database_ui(&u),
-        "switcher must be SSH-only: {:?}",
+        recorded_rect(&u.ctx, "hostSwitcher").is_none(),
+        "catalog must not render the host switcher"
+    );
+    assert!(!u.has("尚未添加主机"));
+    assert!(!u.visible("SSH 主机与分组"));
+    assert!(
+        !u.has("添加主机"),
+        "the retired switcher entry text must stay gone: {:?}",
         u.labels
     );
-    u.key(Key::Escape, Mods::default());
-    assert!(!u.visible("SSH 主机与分组"));
     // 快捷键 Shift+F10 打开的是 SSH 空白区菜单，不含任何数据库操作。
     u.key(
         Key::F10,
@@ -281,8 +298,8 @@ fn top_level_navigation_and_context_menu_offer_no_database_entry() {
     );
     u.key(Key::Escape, Mods::default());
     assert!(!u.visible("SSH 连接与分组"));
-    // 设置入口（按钮与 Ctrl+,）仍可用，且不含数据库入口。
-    u.left_exact("设置");
+    // 设置入口（gear 图标与 Ctrl+,）仍可用，且不含数据库入口。
+    u.left_key("设置");
     assert!(u.visible("恢复默认设置…"));
     assert!(no_database_ui(&u));
     u.key(Key::Escape, Mods::default());
@@ -307,8 +324,25 @@ fn demo_workspace_keeps_real_file_system_entries_but_no_database_navigation() {
         ..Default::default()
     });
     let u = Ui::new(run);
-    for label in ["SSH 终端", "设置", "专注", "系统", "文件"] {
+    assert_eq!(
+        u.labels.iter().filter(|(t, _)| t == "SSH").count(),
+        1,
+        "demo workspace keeps the H5 SSH segmented entry: {:?}",
+        u.labels
+    );
+    assert!(
+        !u.has("SSH 终端"),
+        "demo workspace must not show the retired SSH 终端 pill"
+    );
+    assert!(u.visible("TermPier"), "logo wordmark must stay visible");
+    for label in ["专注", "系统", "文件"] {
         assert!(u.visible(label), "demo workspace entry missing: {label}");
+    }
+    for key in ["设置", "主题切换", "hostSwitcher"] {
+        assert!(
+            recorded_rect(&u.ctx, key).is_some(),
+            "demo workspace icon/switcher entry missing: {key}"
+        );
     }
     assert_eq!(u.labels.iter().filter(|(t, _)| t == "数据库").count(), 0);
     assert!(
@@ -444,9 +478,21 @@ fn cold_start_normal_profile_is_empty_not_demo_and_private_by_default() {
         "normal cold start must not render the demo badge"
     );
     assert!(
-        u.visible("尚未添加主机  ▾"),
-        "new normal profile starts with no hosts"
+        u.visible("还没有 SSH 主机"),
+        "new normal profile starts with the H5 catalog empty state: {:?}",
+        u.labels
     );
+    assert!(
+        recorded_rect(&u.ctx, "hostSwitcher").is_none(),
+        "empty catalog must not render a host switcher"
+    );
+    assert!(!u.has("尚未添加主机"), "retired switcher text must be gone");
+    assert!(
+        u.visible("新建 SSH 连接"),
+        "catalog primary add entry must stay"
+    );
+    assert!(recorded_rect(&u.ctx, "新建分组").is_some());
+    assert!(recorded_rect(&u.ctx, "设置").is_some());
     assert!(no_database_ui(&u), "cold start shows no database entry");
 
     for forbidden_entry in ["登录", "注册", "云端同步", "遥测"] {

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::app::{default_application_action_registry, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
@@ -146,6 +147,35 @@ impl Ui {
 
     fn left_exact(&mut self, name: &str) {
         let pos = self.find_exact(name);
+        self.click(pos, Btn::Primary);
+    }
+
+    /// Locate a real H5 control through the shared `record_rect` log. The
+    /// migrated gear/settings entry and vector controls have no painted text.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// Dialog buttons are recorded after the still-rendered background row.
+    /// Use the last record to preserve the foreground modal click target.
+    fn click_recorded_last(&mut self, key: &str) {
+        let pos = recorded_rects(&self.ctx, key)
+            .last()
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
         self.click(pos, Btn::Primary);
     }
 
@@ -740,17 +770,7 @@ fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
     }
 
     // Open the active terminal menu through the real 页签 button and click 复制终端.
-    let tab_button = ui
-        .labels
-        .iter()
-        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
-        .unwrap_or_else(|| {
-            panic!(
-                "missing terminal tab menu button; visible tail: {:?}",
-                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
-            )
-        })
-        .1;
+    let tab_button = find_tab_menu_button(&ui);
     ui.click(tab_button, Btn::Primary);
     assert!(
         ui.visible("复制终端"),
@@ -784,12 +804,7 @@ fn menu_and_shortcut_use_the_same_registered_action_and_executor() {
 
     // Close two tabs: first through the 页签 menu, then through Ctrl+Shift+W
     // with real terminal focus. Both reach the same terminal.close executor.
-    let tab_button = ui
-        .labels
-        .iter()
-        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
-        .expect("terminal tab menu button vanished")
-        .1;
+    let tab_button = find_tab_menu_button(&ui);
     ui.click(tab_button, Btn::Primary);
     assert!(
         ui.visible("关闭当前页"),
@@ -939,12 +954,72 @@ fn find_menu_entry<'a>(sections: &'a [MenuSection], label: &str) -> &'a MenuEntr
 }
 
 fn find_tab_menu_button(ui: &Ui) -> Pos2 {
+    // H5 real SSH tab bar records this control. The demo terminal still uses
+    // its legacy painted text button; keep the text fallback only for it.
+    if let Some(rect) = recorded_rect(&ui.ctx, "terminal.tabs.menu") {
+        return rect.center();
+    }
     ui.labels
         .iter()
         .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
         .unwrap_or_else(|| {
             panic!(
                 "missing terminal tab menu button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1
+}
+
+/// The terminal body ⋯ is now the shared frameless more_button (vector).
+/// Files/System also draw that control, so keep the old geometry restriction
+/// to the center terminal pane and select its recorded 更多操作 hit rect.
+fn find_terminal_more_button(ui: &Ui) -> Pos2 {
+    if let Some(entry) = ui_rects(&ui.ctx)
+        .into_iter()
+        .filter(|entry| entry.key == "更多操作")
+        .find(|entry| entry.rect.center().x > 300.0 && entry.rect.center().x < 1100.0)
+    {
+        return entry.rect.center();
+    }
+    ui.labels
+        .iter()
+        .find(|(text, pos)| text == "⋯" && pos.x > 300.0 && pos.x < 1100.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal ⋯ button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1
+}
+
+/// Real SSH tabs record terminal.tab.new; the demo tab bar still paints ＋.
+fn find_terminal_tab_new_button(ui: &Ui) -> Pos2 {
+    if let Some(rect) = recorded_rect(&ui.ctx, "terminal.tab.new") {
+        return rect.center();
+    }
+    ui.find_exact("＋")
+}
+
+/// Real SSH tabs record terminal.tab.close:{id}; the demo tab bar still paints
+/// ×. Pick the last tab (the same captured-tab semantics as the old helper).
+fn find_last_terminal_tab_close(ui: &Ui) -> Pos2 {
+    if let Some(rect) = ui_rects(&ui.ctx)
+        .into_iter()
+        .rev()
+        .find(|entry| entry.key.starts_with("terminal.tab.close:"))
+        .map(|entry| entry.rect)
+    {
+        return rect.center();
+    }
+    ui.labels
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "×")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal tab close button; visible tail: {:?}",
                 ui.labels.iter().rev().take(30).collect::<Vec<_>>()
             )
         })
@@ -1032,7 +1107,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
 
     // The real toolbar 设置 button goes through ActionTrigger::Button and the
     // same registered executor as Ctrl+,.
-    ui.left_exact("设置");
+    ui.click_recorded("设置");
     assert!(
         ui.visible("恢复默认设置…"),
         "settings button did not open the window; tail: {:?}",
@@ -1068,7 +1143,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
         Event::Ime(egui::ImeEvent::Preedit("ni".into())),
     ]);
     ui.settle();
-    ui.left_exact("设置");
+    ui.click_recorded("设置");
     assert!(
         !ui.visible("恢复默认设置…"),
         "IME composition must suppress the settings button"
@@ -1082,7 +1157,7 @@ fn settings_button_dispatches_the_same_registered_action_and_respects_the_shared
     }
     ui.tick(vec![Event::Ime(egui::ImeEvent::Disabled)]);
     ui.settle();
-    ui.left_exact("设置");
+    ui.click_recorded("设置");
     assert!(ui.visible("恢复默认设置…"));
     assert_eq!(ui.app.action_executor_runs(&settings), 3);
     assert_eq!(
@@ -1098,7 +1173,7 @@ fn terminal_tab_buttons_dispatch_the_registered_new_and_close_executors() {
     let close_terminal = id(action_ids::TERMINAL_CLOSE);
 
     // Tab-bar "+" button → terminal.new (Button trigger).
-    ui.left_exact("＋");
+    ui.click(find_terminal_tab_new_button(&ui), Btn::Primary);
     assert!(
         ui.has("已复制终端：新建独立页签"),
         "the tab + button did not duplicate a terminal; tail: {:?}",
@@ -1113,7 +1188,7 @@ fn terminal_tab_buttons_dispatch_the_registered_new_and_close_executors() {
     assert_eq!(ui.app.action_executor_runs(&new_terminal), 1);
 
     // Tab "×" button closes the captured tab through terminal.close.
-    ui.left_exact("×");
+    ui.click(find_last_terminal_tab_close(&ui), Btn::Primary);
     assert_eq!(ui.app.action_executor_runs(&close_terminal), 1);
     {
         let last = ui.app.action_dispatch_log().last().unwrap();
@@ -1125,7 +1200,7 @@ fn terminal_tab_buttons_dispatch_the_registered_new_and_close_executors() {
 
     // Closing the last tab empties the workspace and exposes the empty-state
     // "＋ 新建终端" button; it dispatches the same terminal.new action.
-    ui.left_exact("×");
+    ui.click(find_last_terminal_tab_close(&ui), Btn::Primary);
     assert_eq!(ui.app.action_executor_runs(&close_terminal), 2);
     assert!(
         ui.visible("＋ 新建终端"),
@@ -1404,17 +1479,7 @@ fn pointer_context_menu_openers_dispatch_the_registered_action_and_follow_the_im
 
     // The terminal ⋯ button (terminal.rs) used to call open_menu directly; it
     // now dispatches context_menu.open with the captured TerminalBody target.
-    let more = ui
-        .labels
-        .iter()
-        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
-        .unwrap_or_else(|| {
-            panic!(
-                "missing terminal ⋯ button; tail: {:?}",
-                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
-            )
-        })
-        .1;
+    let more = find_terminal_more_button(&ui);
     ui.click(more, Btn::Primary);
     assert!(
         ui.visible("清屏"),
@@ -1480,12 +1545,7 @@ fn pointer_context_menu_openers_dispatch_the_registered_action_and_follow_the_im
     ]);
     ui.settle();
     let log_before = ui.app.action_dispatch_log().len();
-    let more = ui
-        .labels
-        .iter()
-        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
-        .expect("terminal ⋯ button vanished")
-        .1;
+    let more = find_terminal_more_button(&ui);
     ui.click(more, Btn::Primary);
     assert!(
         !ui.visible("清屏"),
@@ -1531,7 +1591,7 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
     let close_action = id(action_ids::TERMINAL_CLOSE);
 
     // Connect a real (in-process test-double) SSH workspace through the real dialogs.
-    ui.left_exact("＋ 添加 SSH 主机");
+    ui.click_recorded("新建 SSH 连接");
     ui.text("qa-real");
     ui.left_exact("例如：192.0.2.10 或 api.internal");
     ui.text("127.0.0.1");
@@ -1540,13 +1600,13 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
     ui.replace_text(&server.port.to_string());
     ui.left_exact("例如：dev");
     ui.text("dev");
-    ui.left_exact("保存主机");
-    ui.pump(5, |ui| ui.visible("连接…"));
-    ui.left_exact("连接…");
+    ui.click_recorded("保存主机");
+    ui.pump(5, |ui| ui.visible("连接"));
+    ui.click_recorded("连接");
     assert!(ui.has("SSH 登录"), "password prompt should open");
     ui.left_exact("输入 SSH 口令");
     ui.text("test-secret");
-    ui.left_exact("连接");
+    ui.click_recorded_last("连接");
     ui.pump(5, |ui| ui.visible("首次连接：确认主机密钥"));
     ui.left_exact("接受并继续");
     ui.pump_server(6, || server.snapshot().shell_requests == 1);
@@ -1561,7 +1621,7 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
 
     // The real SSH tab-bar "＋" button dispatches the registered terminal.new
     // action (Button trigger) and opens exactly one new channel/PTY/shell.
-    ui.left_exact("＋");
+    ui.click(find_terminal_tab_new_button(&ui), Btn::Primary);
     ui.pump_server(6, || server.snapshot().channel_opens == 2);
     ui.pump(5, |ui| ui.visible("终端 2"));
     ui.settle();
@@ -1580,18 +1640,7 @@ fn real_ssh_terminal_buttons_dispatch_registered_actions_and_close_captured_tab(
 
     // The real SSH tab "×" button dispatches terminal.close and closes only the
     // captured terminal (the last rendered tab is 终端 2).
-    let close_pos = ui
-        .labels
-        .iter()
-        .rev()
-        .find(|(text, _)| text == "×")
-        .unwrap_or_else(|| {
-            panic!(
-                "missing real SSH tab close button; tail: {:?}",
-                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
-            )
-        })
-        .1;
+    let close_pos = find_last_terminal_tab_close(&ui);
     ui.click(close_pos, Btn::Primary);
     ui.pump(5, |ui| !ui.visible("终端 2") && ui.visible("终端 1"));
     ui.settle();
@@ -1976,17 +2025,7 @@ fn registered_menu_only_actions_follow_the_registry_ime_gate_and_real_clicks_exe
 
     // Another real menu-only action (terminal.clear from the terminal body ⋯
     // menu) executes through the same registry path.
-    let more = ui
-        .labels
-        .iter()
-        .find(|(text, pos)| text == "⋯" && pos.x > 256.0 && pos.x < 1160.0)
-        .unwrap_or_else(|| {
-            panic!(
-                "missing terminal ⋯ button; tail: {:?}",
-                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
-            )
-        })
-        .1;
+    let more = find_terminal_more_button(&ui);
     ui.click(more, Btn::Primary);
     assert!(ui.visible("清屏"));
     ui.left_exact("清屏");
@@ -2416,7 +2455,7 @@ fn real_menu_click_executes_conditioned_close_other_terminals_with_the_evaluated
     // A second tab makes the target condition hold; clicking the real menu item
     // must carry the same facts into dispatch, otherwise the registry would
     // reject the click for a missing target context.
-    ui.left_exact("＋");
+    ui.click(find_terminal_tab_new_button(&ui), Btn::Primary);
     ui.settle();
     let tab_button = find_tab_menu_button(&ui);
     ui.click(tab_button, Btn::Primary);

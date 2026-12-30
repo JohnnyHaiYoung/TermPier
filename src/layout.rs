@@ -5,16 +5,52 @@
 //! preferences.
 
 use crate::model::{
-    LayoutPrefs, DEFAULT_LEFT_WIDTH, DEFAULT_RIGHT_WIDTH, MAX_LEFT_WIDTH, MAX_RIGHT_WIDTH,
-    MIN_LEFT_WIDTH, MIN_RIGHT_WIDTH,
+    LayoutPrefs, DEFAULT_LEFT_WIDTH as LEGACY_DEFAULT_LEFT_WIDTH,
+    DEFAULT_RIGHT_WIDTH as LEGACY_DEFAULT_RIGHT_WIDTH,
 };
 
 /// Hit area width of the draggable divider, in logical points. The divider is
 /// an overlay centered on the panel boundary, so it does not consume layout
-/// width and the suggested 256 / 904 / 280 split fits a 1440 wide window.
+/// width and the H5 1440 baseline split is 288 / 835 / 317.
 pub const DIVIDER_WIDTH: f32 = 6.0;
 /// Terminal-first target: aim to keep roughly 80 monospace columns visible.
 pub const TARGET_TERMINAL_COLUMNS: f32 = 80.0;
+
+/// H5 §6.1 left panel clamp: `clamp(266px, 20vw, 340px)`.
+pub const H5_LEFT_MIN_WIDTH: f32 = 266.0;
+/// H5 §6.1 left panel width at the 1440px desktop baseline (≈288px).
+pub const H5_LEFT_DEFAULT_WIDTH: f32 = 288.0;
+pub const H5_LEFT_MAX_WIDTH: f32 = 340.0;
+/// H5 §6.1 right panel clamp: `clamp(294px, 22vw, 370px)`.
+pub const H5_RIGHT_MIN_WIDTH: f32 = 294.0;
+/// H5 §6.1 right panel width at the 1440px desktop baseline (≈317px).
+pub const H5_RIGHT_DEFAULT_WIDTH: f32 = 317.0;
+pub const H5_RIGHT_MAX_WIDTH: f32 = 370.0;
+
+fn is_legacy_default(width: f32, legacy: f32) -> bool {
+    (width - legacy).abs() < 0.01
+}
+
+/// Resolve a stored left width for presentation without rewriting the saved
+/// preference. The persisted `model::LayoutPrefs` default is still the legacy
+/// 256/280 pair; that untouched-default sentinel maps to the H5 baseline
+/// 288/317. Explicit user widths are clamped to the H5 266–340 range.
+fn effective_left_width(stored: f32) -> f32 {
+    if !stored.is_finite() || is_legacy_default(stored, LEGACY_DEFAULT_LEFT_WIDTH) {
+        H5_LEFT_DEFAULT_WIDTH
+    } else {
+        stored.clamp(H5_LEFT_MIN_WIDTH, H5_LEFT_MAX_WIDTH)
+    }
+}
+
+/// Right-side counterpart of [`effective_left_width`] (H5 294–370, default 317).
+fn effective_right_width(stored: f32) -> f32 {
+    if !stored.is_finite() || is_legacy_default(stored, LEGACY_DEFAULT_RIGHT_WIDTH) {
+        H5_RIGHT_DEFAULT_WIDTH
+    } else {
+        stored.clamp(H5_RIGHT_MIN_WIDTH, H5_RIGHT_MAX_WIDTH)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
@@ -86,6 +122,8 @@ pub fn compute_layout(
     let prefs = prefs.sanitized();
     let width = window_width.max(0.0);
     let min_term = terminal_min.max(0.0);
+    let left_width = effective_left_width(prefs.left_width);
+    let right_width = effective_right_width(prefs.right_width);
 
     if focus {
         return LayoutPlan {
@@ -94,8 +132,8 @@ pub fn compute_layout(
             right_inline: false,
             left_adaptive_hidden: false,
             right_adaptive_hidden: false,
-            left_width: prefs.left_width,
-            right_width: prefs.right_width,
+            left_width,
+            right_width,
             terminal_width: width,
         };
     }
@@ -103,12 +141,8 @@ pub fn compute_layout(
     let mut right_inline = false;
     let mut right_adaptive_hidden = false;
     if prefs.right_visible {
-        let left_reserve = if prefs.left_visible {
-            prefs.left_width
-        } else {
-            0.0
-        };
-        if width >= left_reserve + prefs.right_width + min_term {
+        let left_reserve = if prefs.left_visible { left_width } else { 0.0 };
+        if width >= left_reserve + right_width + min_term {
             right_inline = true;
         } else {
             right_adaptive_hidden = true;
@@ -118,16 +152,16 @@ pub fn compute_layout(
     let mut left_inline = false;
     let mut left_adaptive_hidden = false;
     if prefs.left_visible {
-        let right_reserve = if right_inline { prefs.right_width } else { 0.0 };
-        if width >= prefs.left_width + right_reserve + min_term {
+        let right_reserve = if right_inline { right_width } else { 0.0 };
+        if width >= left_width + right_reserve + min_term {
             left_inline = true;
         } else {
             left_adaptive_hidden = true;
         }
     }
 
-    let reserved = (if left_inline { prefs.left_width } else { 0.0 })
-        + (if right_inline { prefs.right_width } else { 0.0 });
+    let reserved = (if left_inline { left_width } else { 0.0 })
+        + (if right_inline { right_width } else { 0.0 });
     let terminal_width = (width - reserved).max(0.0);
 
     LayoutPlan {
@@ -136,8 +170,8 @@ pub fn compute_layout(
         right_inline,
         left_adaptive_hidden,
         right_adaptive_hidden,
-        left_width: prefs.left_width,
-        right_width: prefs.right_width,
+        left_width,
+        right_width,
         terminal_width,
     }
 }
@@ -158,24 +192,36 @@ pub fn dragged_width(
     match side {
         Side::Left => {
             let right_reserve = if plan.right_inline {
-                prefs.right_width
+                effective_right_width(prefs.right_width)
             } else {
                 0.0
             };
             let max_by_window = window_width - right_reserve - min_term;
-            let upper = MAX_LEFT_WIDTH.min(max_by_window.max(MIN_LEFT_WIDTH));
-            (start_width + total_delta_x).clamp(MIN_LEFT_WIDTH, upper)
+            let upper = H5_LEFT_MAX_WIDTH.min(max_by_window.max(H5_LEFT_MIN_WIDTH));
+            // A drag that starts from the untouched legacy default must start
+            // from the width actually on screen (the H5 baseline), not 256.
+            let start = if is_legacy_default(start_width, LEGACY_DEFAULT_LEFT_WIDTH) {
+                H5_LEFT_DEFAULT_WIDTH
+            } else {
+                start_width
+            };
+            (start + total_delta_x).clamp(H5_LEFT_MIN_WIDTH, upper)
         }
         Side::Right => {
             let left_reserve = if plan.left_inline {
-                prefs.left_width
+                effective_left_width(prefs.left_width)
             } else {
                 0.0
             };
             let max_by_window = window_width - left_reserve - min_term;
-            let upper = MAX_RIGHT_WIDTH.min(max_by_window.max(MIN_RIGHT_WIDTH));
+            let upper = H5_RIGHT_MAX_WIDTH.min(max_by_window.max(H5_RIGHT_MIN_WIDTH));
+            let start = if is_legacy_default(start_width, LEGACY_DEFAULT_RIGHT_WIDTH) {
+                H5_RIGHT_DEFAULT_WIDTH
+            } else {
+                start_width
+            };
             // The right divider is on the panel's left edge: drag left = wider.
-            (start_width - total_delta_x).clamp(MIN_RIGHT_WIDTH, upper)
+            (start - total_delta_x).clamp(H5_RIGHT_MIN_WIDTH, upper)
         }
     }
 }
@@ -183,8 +229,8 @@ pub fn dragged_width(
 /// Double-click reset value for a divider.
 pub fn default_width(side: Side) -> f32 {
     match side {
-        Side::Left => DEFAULT_LEFT_WIDTH,
-        Side::Right => DEFAULT_RIGHT_WIDTH,
+        Side::Left => H5_LEFT_DEFAULT_WIDTH,
+        Side::Right => H5_RIGHT_DEFAULT_WIDTH,
     }
 }
 
@@ -192,8 +238,16 @@ pub fn default_width(side: Side) -> f32 {
 pub fn drawer_width(side: Side, window_width: f32, prefs: LayoutPrefs) -> f32 {
     let prefs = prefs.sanitized();
     let (pref_width, min_width, max_width) = match side {
-        Side::Left => (prefs.left_width, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH),
-        Side::Right => (prefs.right_width, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH),
+        Side::Left => (
+            effective_left_width(prefs.left_width),
+            H5_LEFT_MIN_WIDTH,
+            H5_LEFT_MAX_WIDTH,
+        ),
+        Side::Right => (
+            effective_right_width(prefs.right_width),
+            H5_RIGHT_MIN_WIDTH,
+            H5_RIGHT_MAX_WIDTH,
+        ),
     };
     let limit = (window_width - 48.0).max(min_width);
     pref_width.clamp(min_width, max_width).min(limit)
@@ -266,13 +320,17 @@ mod tests {
     }
 
     #[test]
-    fn default_widths_at_1440_are_256_904_280() {
+    fn default_widths_at_1440_match_h5_288_835_317() {
         let p = compute_layout(WIDTH, LayoutPrefs::default(), false, TERM_MIN);
         assert!(p.left_inline && p.right_inline);
-        assert_eq!(p.left_width, 256.0);
-        assert_eq!(p.right_width, 280.0);
-        // Suggested 1440 split: 256 / 904 / 280. Divider hit zones are overlays.
-        assert!((p.terminal_width - 904.0).abs() < 0.01);
+        assert_eq!(p.left_width, H5_LEFT_DEFAULT_WIDTH);
+        assert_eq!(p.right_width, H5_RIGHT_DEFAULT_WIDTH);
+        assert_eq!(p.left_width, 288.0);
+        assert_eq!(p.right_width, 317.0);
+        assert!((H5_LEFT_MIN_WIDTH..=H5_LEFT_MAX_WIDTH).contains(&p.left_width));
+        assert!((H5_RIGHT_MIN_WIDTH..=H5_RIGHT_MAX_WIDTH).contains(&p.right_width));
+        // H5 1440 baseline split: 288 / 835 / 317. Divider hit zones are overlays.
+        assert!((p.terminal_width - 835.0).abs() < 0.01);
     }
 
     #[test]
@@ -301,24 +359,24 @@ mod tests {
     #[test]
     fn narrow_window_moves_right_to_drawer_first_then_left() {
         let prefs = LayoutPrefs::default();
-        // Fits: 256 + 280 + 656 = 1192.
-        let at_1192 = compute_layout(1192.0, prefs, false, TERM_MIN);
-        assert!(at_1192.left_inline && at_1192.right_inline);
+        // H5 defaults fit: 288 + 317 + 656 = 1261.
+        let at_1261 = compute_layout(1261.0, prefs, false, TERM_MIN);
+        assert!(at_1261.left_inline && at_1261.right_inline);
 
-        let at_1191 = compute_layout(1191.0, prefs, false, TERM_MIN);
-        assert!(at_1191.left_inline);
-        assert!(!at_1191.right_inline);
-        assert!(at_1191.right_adaptive_hidden);
-        assert!(!at_1191.left_adaptive_hidden);
+        let at_1260 = compute_layout(1260.0, prefs, false, TERM_MIN);
+        assert!(at_1260.left_inline);
+        assert!(!at_1260.right_inline);
+        assert!(at_1260.right_adaptive_hidden);
+        assert!(!at_1260.left_adaptive_hidden);
 
-        // Still fits left inline: 256 + 656 = 912.
-        let at_912 = compute_layout(912.0, prefs, false, TERM_MIN);
-        assert!(at_912.left_inline && at_912.right_adaptive_hidden);
+        // Still fits left inline: 288 + 656 = 944.
+        let at_944 = compute_layout(944.0, prefs, false, TERM_MIN);
+        assert!(at_944.left_inline && at_944.right_adaptive_hidden);
 
-        let at_911 = compute_layout(911.0, prefs, false, TERM_MIN);
-        assert!(!at_911.left_inline && !at_911.right_inline);
-        assert!(at_911.left_adaptive_hidden && at_911.right_adaptive_hidden);
-        assert!((at_911.terminal_width - 911.0).abs() < 0.01);
+        let at_943 = compute_layout(943.0, prefs, false, TERM_MIN);
+        assert!(!at_943.left_inline && !at_943.right_inline);
+        assert!(at_943.left_adaptive_hidden && at_943.right_adaptive_hidden);
+        assert!((at_943.terminal_width - 943.0).abs() < 0.01);
 
         // The manual preference is not rewritten by narrow-window adaptation.
         assert_eq!(prefs, LayoutPrefs::default());
@@ -341,20 +399,22 @@ mod tests {
     fn dragging_left_divider_clamps_for_terminal_min_and_max() {
         let prefs = LayoutPrefs::default();
         let plan = compute_layout(WIDTH, prefs, false, TERM_MIN);
-        // Dragging left divider to the right widens the left panel.
-        let w = dragged_width(Side::Left, &plan, prefs, 256.0, 80.0, WIDTH, TERM_MIN);
-        assert_eq!(w, 336.0);
+        assert_eq!(plan.left_width, H5_LEFT_DEFAULT_WIDTH);
+        // A drag from the untouched legacy default starts at the on-screen H5
+        // width (288), not at the stored sentinel (256).
+        let w = dragged_width(Side::Left, &plan, prefs, 256.0, 20.0, WIDTH, TERM_MIN);
+        assert_eq!(w, 308.0);
         let huge = dragged_width(Side::Left, &plan, prefs, 256.0, 4000.0, WIDTH, TERM_MIN);
-        assert!(huge <= MAX_LEFT_WIDTH);
+        assert_eq!(huge, H5_LEFT_MAX_WIDTH);
         let tiny = dragged_width(Side::Left, &plan, prefs, 256.0, -4000.0, WIDTH, TERM_MIN);
-        assert_eq!(tiny, MIN_LEFT_WIDTH);
+        assert_eq!(tiny, H5_LEFT_MIN_WIDTH);
 
         // At a width that just fits both inline, growing the left side stops
         // before it would squeeze the terminal below its minimum.
-        let tight_w = 1250.0;
+        let tight_w = 1300.0;
         let tight = compute_layout(tight_w, prefs, false, TERM_MIN);
         assert!(tight.left_inline && tight.right_inline);
-        let allowed_max = tight_w - prefs.right_width - TERM_MIN;
+        let allowed_max = tight_w - tight.right_width - TERM_MIN;
         let w = dragged_width(Side::Left, &tight, prefs, 256.0, 1000.0, tight_w, TERM_MIN);
         assert!(
             (w - allowed_max).abs() < 0.01,
@@ -376,14 +436,18 @@ mod tests {
     fn dragging_right_divider_is_inverted_and_clamped() {
         let prefs = LayoutPrefs::default();
         let plan = compute_layout(WIDTH, prefs, false, TERM_MIN);
-        // Dragging the right divider to the left widens the right panel.
-        let w = dragged_width(Side::Right, &plan, prefs, 280.0, -40.0, WIDTH, TERM_MIN);
-        assert_eq!(w, 320.0);
-        let tiny = dragged_width(Side::Right, &plan, prefs, 280.0, 4000.0, WIDTH, TERM_MIN);
-        assert_eq!(tiny, MIN_RIGHT_WIDTH);
-        let tight_w = 1250.0;
+        assert_eq!(plan.right_width, H5_RIGHT_DEFAULT_WIDTH);
+        // Dragging the right divider to the left widens the right panel; a drag
+        // from the legacy default starts at the on-screen H5 width (317).
+        let w = dragged_width(Side::Right, &plan, prefs, 280.0, -20.0, WIDTH, TERM_MIN);
+        assert_eq!(w, 337.0);
+        let huge = dragged_width(Side::Right, &plan, prefs, 280.0, 4000.0, WIDTH, TERM_MIN);
+        assert_eq!(huge, H5_RIGHT_MIN_WIDTH);
+        let widest = dragged_width(Side::Right, &plan, prefs, 280.0, -4000.0, WIDTH, TERM_MIN);
+        assert_eq!(widest, H5_RIGHT_MAX_WIDTH);
+        let tight_w = 1300.0;
         let tight = compute_layout(tight_w, prefs, false, TERM_MIN);
-        let allowed_max = tight_w - prefs.left_width - TERM_MIN;
+        let allowed_max = tight_w - tight.left_width - TERM_MIN;
         let w = dragged_width(
             Side::Right,
             &tight,
@@ -401,8 +465,8 @@ mod tests {
 
     #[test]
     fn double_click_defaults_and_drawer_width_do_not_mutate_prefs() {
-        assert_eq!(default_width(Side::Left), 256.0);
-        assert_eq!(default_width(Side::Right), 280.0);
+        assert_eq!(default_width(Side::Left), 288.0);
+        assert_eq!(default_width(Side::Right), 317.0);
         let prefs = LayoutPrefs {
             left_width: 400.0,
             right_width: 400.0,
@@ -412,11 +476,38 @@ mod tests {
             left_width: default_width(Side::Left),
             ..prefs
         };
-        assert_eq!(after.left_width, 256.0);
+        assert_eq!(after.left_width, 288.0);
         assert_eq!(after.right_width, 400.0);
-        assert_eq!(drawer_width(Side::Left, 800.0, prefs), 400.0);
-        assert_eq!(drawer_width(Side::Left, 400.0, prefs), 352.0);
+        // User widths are clamped to the H5 range without touching the saved prefs.
+        assert_eq!(drawer_width(Side::Left, 800.0, prefs), H5_LEFT_MAX_WIDTH);
+        assert_eq!(drawer_width(Side::Left, 380.0, prefs), 332.0);
         assert_eq!(prefs.left_width, 400.0);
+    }
+
+    #[test]
+    fn h5_width_clamps_and_legacy_default_migration_are_local_to_layout() {
+        let defaults = LayoutPrefs::default();
+        let legacy = compute_layout(WIDTH, defaults, false, TERM_MIN);
+        assert_eq!(legacy.left_width, 288.0);
+        assert_eq!(legacy.right_width, 317.0);
+        assert_eq!(legacy.terminal_width, 835.0);
+
+        let oversized = LayoutPrefs {
+            left_width: 999.0,
+            right_width: 1.0,
+            ..defaults
+        };
+        let clamped = compute_layout(WIDTH, oversized, false, TERM_MIN);
+        assert_eq!(clamped.left_width, H5_LEFT_MAX_WIDTH);
+        assert_eq!(clamped.right_width, H5_RIGHT_MIN_WIDTH);
+        assert!(clamped.left_inline && clamped.right_inline);
+        assert_eq!(clamped.terminal_width, WIDTH - 340.0 - 294.0);
+
+        // Focus keeps the effective widths for recovery but reserves no space.
+        let focused = compute_layout(WIDTH, defaults, true, TERM_MIN);
+        assert_eq!(focused.terminal_width, WIDTH);
+        assert_eq!(focused.left_width, 288.0);
+        assert_eq!(focused.right_width, 317.0);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use std::path::PathBuf;
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::app::{
     app_error_from_config, app_error_from_data_protection, app_error_from_settings_failure,
     app_error_from_store, classify_config_error, classify_data_protection_error,
@@ -162,6 +163,35 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    /// H5 icon controls (gear / new-group plus) are located by their real
+    /// widget record instead of painted text.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// A modal footer is drawn after the background; the last record is the
+    /// foreground button (same click semantics as the old left_exact reverse find).
+    fn click_recorded_last(&mut self, key: &str) {
+        let pos = recorded_rects(&self.ctx, key)
+            .last()
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
+        self.click(pos, Btn::Primary);
+    }
+
     fn right_at(&mut self, pos: Pos2) {
         self.click(pos, Btn::Secondary);
     }
@@ -188,9 +218,9 @@ impl Ui {
     }
 
     fn create_group(&mut self, name: &str) {
-        self.left_exact("新建分组");
+        self.click_recorded("新建分组");
         self.text(name);
-        self.left_exact("创建分组");
+        self.click_recorded("创建分组");
     }
 
     fn open_delete_confirm(&mut self, group_name: &str) {
@@ -381,7 +411,7 @@ fn real_store_data_protection_and_settings_failures_map_to_categories_with_next_
 #[test]
 fn settings_save_failure_uses_unified_presentation_and_redacts_visible_detail() {
     let mut u = Ui::new();
-    u.left_exact("设置");
+    u.click_recorded("设置");
     assert!(u.app.settings_draft().is_some());
     let before = u.app.effective_settings().clone();
 
@@ -399,7 +429,7 @@ fn settings_save_failure_uses_unified_presentation_and_redacts_visible_detail() 
             "password=hunter2-extra",
         ));
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
 
     assert!(
         u.app.settings_draft().is_some(),
@@ -509,7 +539,7 @@ fn delete_group_confirmation_invalidates_on_version_or_target_change_and_cancel_
     );
     u.settle();
 
-    u.left_exact("删除分组");
+    u.click_recorded_last("删除分组");
     let after_stale_click = u.db().load_config().unwrap();
     assert!(
         after_stale_click.groups.iter().any(|g| g.id == group_id),
@@ -531,7 +561,7 @@ fn delete_group_confirmation_invalidates_on_version_or_target_change_and_cancel_
     assert_eq!(rebuilt.version, u64::try_from(rev_after).unwrap());
 
     // The rebuilt confirmation is a new explicit confirmation and works once.
-    u.left_exact("删除分组");
+    u.click_recorded_last("删除分组");
     let after_delete = u.db().load_config().unwrap();
     assert!(!after_delete.groups.iter().any(|g| g.id == group_id));
     assert!(after_delete.groups.iter().any(|g| g.name == "QA-peer"));
@@ -552,7 +582,7 @@ fn delete_group_confirmation_invalidates_on_version_or_target_change_and_cancel_
         .clone();
     u.open_delete_confirm("QA-cancel");
     assert_eq!(u.app.active_confirmation_count(), 1);
-    u.left_exact("取消");
+    u.click_recorded_last("取消");
     let after_cancel = u.db().load_config().unwrap();
     assert!(after_cancel.groups.iter().any(|g| g.id == cancel_id));
     assert_eq!(u.app.active_confirmation_count(), 0);
@@ -592,7 +622,7 @@ fn delete_group_confirmation_invalidates_on_version_or_target_change_and_cancel_
         .sync_config_from_store()
         .expect("reload committed config");
     u.settle();
-    u.left_exact("删除分组");
+    u.click_recorded_last("删除分组");
     let after_target_gone = u.db().load_config().unwrap();
     assert!(!after_target_gone.groups.iter().any(|g| g.id == gone_id));
     assert_eq!(u.app.active_confirmation_count(), 0);

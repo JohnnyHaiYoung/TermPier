@@ -1,14 +1,18 @@
-//! Top bar and status bar rendering.
+//! Top bar and status bar rendering (GATE-UI-H5-PRE §4 / §6.5).
 
+use super::icons::{paint_icon, UiIcon, ICON_BOX, ICON_STROKE};
 use super::widgets::*;
-use super::{static_action_id, TermPierApp, DATABASE_ENTRY_ENABLED};
+use super::{static_action_id, TermPierApp};
 use crate::config::display_host_address;
 use crate::layout::Side;
 use crate::model::*;
 use crate::shortcuts::action_ids;
 use crate::ssh::SshStatus;
 use crate::theme::*;
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    pos2, Align, Align2, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2,
+};
 
 impl TermPierApp {
     pub(super) fn top_bar(&mut self, ui: &mut Ui, p: &Palette) {
@@ -16,446 +20,576 @@ impl TermPierApp {
         if modal_open {
             ui.disable();
         }
-        let full_width = ui.max_rect().width();
-        let compact = full_width < 1240.0;
-        let very_compact = full_width < 1080.0;
         let bar_rect = ui.max_rect();
+        ui.painter().rect_filled(bar_rect, 0.0, p.panel);
         ui.painter().hline(
             bar_rect.x_range(),
             bar_rect.bottom() - 0.5,
-            Stroke::new(1.0, p.border),
+            Stroke::new(1.0, p.line),
         );
+        record_rect(ui, "topbar", bar_rect);
 
-        // Snapshot data needed for labels before interacting with self.
-        let active_host = self.active_host.clone().filter(|_| self.mode == Mode::Ssh);
-        // A real workspace may be an independent connection whose runtime id is
-        // `config_host#independent-N`. Resolve its owning config host and live
-        // status from the workspace itself, never from a selected row guess.
-        let active_real_status = active_host
+        let full_width = bar_rect.width();
+        // The top bar is a workspace surface only when the runtime really has an
+        // active workspace. On the server catalog (no runtime workspace) the host
+        // switcher and the layout group must not render, even if a row is selected.
+        let workspace_id = self.active_workspace_host().map(str::to_string);
+        if workspace_id.is_none() {
+            // Leaving the workspace must also drop a host switcher menu that was
+            // opened from the workspace top bar; the catalog has no switcher.
+            self.host_switcher_open = false;
+            self.switcher_rect = None;
+        }
+        let is_demo_workspace = workspace_id
             .as_deref()
-            .and_then(|id| self.real_ssh.workspaces.get(id))
-            .map(|ws| ws.status.clone());
-        let active_config_host_id = active_host
-            .as_deref()
-            .and_then(|id| self.real_ssh.workspaces.get(id))
-            .map(|ws| ws.config_host_id.clone());
-        let target_host: Option<SshHostConfig> = if self.mode == Mode::Ssh {
-            active_config_host_id
-                .as_deref()
-                .and_then(|id| self.config.host(id).cloned())
-                .or_else(|| {
-                    active_host
-                        .as_deref()
-                        .and_then(|id| self.config.host(id).cloned())
-                })
-                .or_else(|| {
-                    self.selected_ssh_host
-                        .as_deref()
-                        .and_then(|id| self.config.host(id).cloned())
-                })
-        } else {
-            None
-        };
-        let target_group_path = target_host
-            .as_ref()
-            .and_then(|h| h.group_id.as_deref())
-            .map(|id| self.config.group_path(id))
-            .unwrap_or_else(|| "未分组".to_string());
-        let is_demo_workspace = active_host
-            .as_deref()
-            .and_then(demo_host_exists)
+            .map(|id| self.demo && crate::demo::host_info(id).is_some())
             .unwrap_or(false);
-        let workspace_generation = active_host
+        let real_workspace = workspace_id
             .as_deref()
-            .and_then(|id| self.runtime.generation(id));
-        let focus_active = active_host
+            .and_then(|id| self.real_ssh.workspaces.get(id))
+            .map(|ws| {
+                (
+                    ws.status.clone(),
+                    ws.config_host_id.clone(),
+                    ws.username.clone(),
+                    ws.display_name.clone(),
+                    ws.host.clone(),
+                    ws.port,
+                )
+            });
+        let config_host_id = real_workspace
+            .as_ref()
+            .map(|(_, config_host_id, ..)| config_host_id.clone())
+            .or_else(|| workspace_id.clone());
+        let configured_host = config_host_id
+            .as_deref()
+            .and_then(|id| self.config.host(id).cloned());
+        // Host switcher identity is `user@hostName` (config host.name), never the
+        // address:port pair. The full address:port identity lives in the status bar.
+        let switcher_identity = workspace_id.as_ref().map(|id| {
+            let username = real_workspace
+                .as_ref()
+                .map(|(_, _, username, ..)| username.clone())
+                .or_else(|| configured_host.as_ref().map(|h| h.username.clone()))
+                .unwrap_or_else(|| "user".to_string());
+            let host_name = configured_host
+                .as_ref()
+                .map(|h| h.name.clone())
+                .or_else(|| {
+                    real_workspace
+                        .as_ref()
+                        .map(|(_, _, _, display_name, ..)| display_name.clone())
+                })
+                .unwrap_or_else(|| id.clone());
+            format!("{username}@{host_name}")
+        });
+        let connected = match &real_workspace {
+            Some((status, ..)) => matches!(status, SshStatus::Connected),
+            None => is_demo_workspace,
+        };
+        let switcher_env = configured_host
+            .as_ref()
+            .map(|h| h.env)
+            .filter(|env| *env != EnvTag::Unmarked);
+        let switcher_tag = if switcher_env.is_some() {
+            None
+        } else {
+            configured_host
+                .as_ref()
+                .and_then(|h| self.config.host_tag_names(h).into_iter().next())
+        };
+        let focus_active = workspace_id
             .as_deref()
             .map(|h| self.focus_hosts.contains(h))
             .unwrap_or(false);
-        let prefs = active_host
+        let prefs = workspace_id
             .as_deref()
             .map(|h| self.layout_for(h))
             .unwrap_or_default();
         let drawer_left = self.open_drawer == Some(Side::Left);
         let drawer_right = self.open_drawer == Some(Side::Right);
-        let _ = workspace_generation;
+        let plan =
+            crate::layout::compute_layout(full_width, prefs, focus_active, self.terminal_min_width);
         // host switcher rect must be recorded every frame for outside-click dismissal.
         self.switcher_button_rect = None;
 
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-            ui.add_space(10.0);
+        let inner = Rect::from_min_max(
+            pos2(bar_rect.left() + 16.0, bar_rect.top()),
+            pos2(bar_rect.right() - 16.0, bar_rect.bottom()),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
 
-            // The adjacent wordmark provides the accessible name.
-            let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-            egui::Image::new(&self.brand_mark).paint_at(ui, mark_rect);
-            ui.label(
-                RichText::new("TermPier")
-                    .font(font_bold(15.5))
-                    .color(p.text),
-            );
-            if !compact {
-                ui.label(
-                    RichText::new("栈港")
-                        .font(font_ui(11.0))
-                        .color(p.text_faint),
+                // Logo: vector mark + wordmark only (no subtitle, no image asset).
+                let logo_font = font_bold(18.5);
+                let word_w = text_width(ui, "TermPier", logo_font.clone());
+                let (logo_rect, logo_resp) =
+                    ui.allocate_exact_size(Vec2::new(31.0 + 9.0 + word_w, 32.0), Sense::hover());
+                let logo_icon = Rect::from_center_size(
+                    pos2(logo_rect.left() + 15.5, logo_rect.center().y),
+                    Vec2::splat(26.0),
                 );
-            }
-            ui.add_space(4.0);
-            let (line_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
-            ui.painter().rect_filled(line_rect, 0.0, p.border);
-            ui.add_space(2.0);
-
-            // SSH / Database mode switch.
-            // M1-01：数据库入口已退出 1.0 产品界面，一级导航只保留 SSH。
-            // 旧数据库配置数据与内部 Mode::Database 实现继续只读保留。
-            for (mode, label) in [(Mode::Ssh, "SSH 终端"), (Mode::Database, "数据库")] {
-                if mode == Mode::Database && !DATABASE_ENTRY_ENABLED {
-                    continue;
-                }
-                let selected = self.mode == mode;
-                let response = ui.add(
-                    egui::Button::new(
-                        RichText::new(label)
-                            .font(if selected {
-                                font_bold(12.8)
-                            } else {
-                                font_ui(12.8)
-                            })
-                            .color(if selected {
-                                p.accent_text
-                            } else {
-                                p.text_muted
-                            }),
-                    )
-                    .fill(if selected {
-                        p.accent_soft
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(70.0, 30.0)),
+                paint_icon(ui.painter(), logo_icon, UiIcon::Logo, p.text, ICON_STROKE);
+                ui.painter().text(
+                    pos2(logo_rect.left() + 40.0, logo_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "TermPier",
+                    logo_font,
+                    p.text,
                 );
-                if response.clicked() {
-                    self.switch_mode(mode);
-                }
-            }
-            ui.add_space(2.0);
+                logo_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "TermPier")
+                });
+                record_rect(ui, "topbar.logo", logo_rect);
 
-            if self.mode == Mode::Ssh {
-                // Host switcher, which also hosts group management for SSH.
-                let switch_label = match &target_host {
-                    Some(host) => {
-                        if very_compact {
-                            format!("{}  ▾", host.name)
-                        } else {
-                            format!("{} / {}  ▾", target_group_path, host.name)
-                        }
-                    }
-                    None => {
-                        if very_compact {
-                            "添加主机  ▾".to_string()
-                        } else {
-                            "尚未添加主机  ▾".to_string()
-                        }
-                    }
-                };
-                let max_switch = if very_compact {
-                    122.0
-                } else if compact {
-                    170.0
+                // `.seg`: only the real SSH entry exists (local shell is M3).
+                let seg_font = font_ui(13.0);
+                let ssh_w = text_width(ui, "SSH", seg_font.clone());
+                let ssh_button_w = 14.0 * 2.0 + ICON_BOX + 6.0 + ssh_w;
+                let seg_enabled = ui.is_enabled();
+                let seg_sense = if seg_enabled {
+                    Sense::click()
                 } else {
-                    250.0
+                    Sense::hover()
                 };
-                let label = truncate_to_width(ui, &switch_label, font_ui(12.8), max_switch);
-                let switch_resp = ui
-                    .add(
-                        egui::Button::new(RichText::new(label).font(font_ui(12.8)).color(p.text))
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(0.0, 30.0)),
-                    )
-                    .on_hover_text("主机切换器：按分组选择主机；右键或 ⋯ 管理分组与配置");
-                self.switcher_button_rect = Some(switch_resp.rect);
-                if switch_resp.clicked() {
-                    self.close_menu();
-                    self.open_drawer = None;
-                    if self.host_switcher_open {
-                        self.host_switcher_open = false;
-                        self.switcher_rect = None;
-                    } else {
-                        self.host_switcher_open = true;
-                        self.switcher_anchor =
-                            Some([switch_resp.rect.left(), switch_resp.rect.bottom() + 6.0]);
-                        self.switcher_rect = None;
-                    }
+                let (seg_rect, seg_resp) =
+                    ui.allocate_exact_size(Vec2::new(ssh_button_w + 6.0, 34.0), seg_sense);
+                let seg_radius = CornerRadius::same(8);
+                ui.painter().rect_filled(seg_rect, seg_radius, p.bg);
+                ui.painter().rect_stroke(
+                    seg_rect,
+                    seg_radius,
+                    Stroke::new(1.0, p.line),
+                    StrokeKind::Inside,
+                );
+                let ssh_rect = seg_rect.shrink(3.0);
+                ui.painter()
+                    .rect_filled(ssh_rect, CornerRadius::same(6), p.selected);
+                let ssh_icon = Rect::from_center_size(
+                    pos2(ssh_rect.left() + 14.0 + ICON_BOX * 0.5, ssh_rect.center().y),
+                    Vec2::splat(ICON_BOX),
+                );
+                paint_icon(ui.painter(), ssh_icon, UiIcon::Term, p.blue, ICON_STROKE);
+                ui.painter().text(
+                    pos2(ssh_icon.right() + 6.0, ssh_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "SSH",
+                    seg_font,
+                    p.blue,
+                );
+                seg_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "SSH")
+                });
+                record_rect(ui, "topbar.seg", seg_rect);
+                record_rect(ui, "topbar.seg.ssh", ssh_rect);
+                if seg_enabled && seg_resp.clicked() {
+                    // Only the real SSH segment exists; activating it is a no-op in
+                    // the SSH workspace but still uses the real mode entry point.
+                    self.switch_mode(Mode::Ssh);
                 }
 
-                if let Some(host) = &target_host {
-                    env_chip(ui, p, host.env);
-                    if !very_compact {
-                        let identity = format!(
-                            "{}@{}:{}",
-                            host.username,
-                            display_host_address(&host.address),
-                            host.port
-                        );
-                        let identity = truncate_to_width(
-                            ui,
-                            &identity,
-                            font_ui(12.2),
-                            if compact { 150.0 } else { 240.0 },
-                        );
-                        ui.label(
-                            RichText::new(identity)
-                                .font(font_ui(12.2))
-                                .color(p.text_muted),
-                        );
-                        if is_demo_workspace {
-                            chip(ui, p, "演示会话", p.ok, p.ok_soft)
-                                .on_hover_text("演示模式中的模拟登录态；不是真实 SSH 连接");
-                        } else if let Some(status) = &active_real_status {
-                            let (label, fg, bg, hover) = match status {
-                                SshStatus::Connected => {
-                                    ("已连接", p.ok, p.ok_soft, "真实 SSH 工作区已连接")
-                                }
-                                SshStatus::Connecting
-                                | SshStatus::VerifyingHostKey
-                                | SshStatus::Authenticating => (
-                                    "连接中…",
-                                    p.warn,
-                                    p.warn_soft,
-                                    "真实 SSH 工作区正在建立连接",
-                                ),
-                                SshStatus::Interrupted { .. } => {
-                                    ("已中断", p.danger, p.danger_soft, "真实 SSH 连接已中断")
-                                }
-                                SshStatus::Failed { .. } => {
-                                    ("连接失败", p.danger, p.danger_soft, "真实 SSH 连接失败")
-                                }
-                                SshStatus::Closed => (
-                                    "连接已关闭",
-                                    p.warn,
-                                    p.warn_soft,
-                                    "真实 SSH 连接已关闭；可重新登录",
-                                ),
-                            };
-                            chip(ui, p, label, fg, bg).on_hover_text(hover);
+                if let (Some(_), Some(identity)) = (&workspace_id, &switcher_identity) {
+                    topbar_vline(ui, p);
+
+                    // Single host switcher (H5 #hostSwitcher): status dot + user@hostName
+                    // + vector chevron + optional compact env/first-tag badge.
+                    let identity_font = font_ui(14.0);
+                    let max_identity_w = (full_width * 0.34).max(120.0);
+                    let shown_identity =
+                        truncate_to_width(ui, identity, identity_font.clone(), max_identity_w);
+                    let identity_w = text_width(ui, &shown_identity, identity_font.clone());
+                    let badge_text = switcher_env
+                        .map(|env| env.label().to_string())
+                        .or_else(|| switcher_tag.clone());
+                    let badge_font = font_ui(11.0);
+                    let badge_size = badge_text.as_ref().map(|text| {
+                        Vec2::new(text_width(ui, text, badge_font.clone()) + 12.0, 18.0)
+                    });
+                    let mut switcher_w = 10.0 + 8.0 + 8.0 + identity_w + 6.0 + 14.0 + 10.0;
+                    if let Some(size) = badge_size {
+                        switcher_w += 6.0 + size.x;
+                    }
+                    let enabled = ui.is_enabled();
+                    let sense = if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    let (switch_rect, switch_resp) =
+                        ui.allocate_exact_size(Vec2::new(switcher_w, 32.0), sense);
+                    let hovered = enabled && switch_resp.hovered();
+                    let switch_radius = CornerRadius::same(6);
+                    ui.painter().rect_filled(
+                        switch_rect,
+                        switch_radius,
+                        if hovered { p.hover } else { p.strip },
+                    );
+                    ui.painter().rect_stroke(
+                        switch_rect,
+                        switch_radius,
+                        Stroke::new(1.0, p.line),
+                        StrokeKind::Inside,
+                    );
+                    let mut x = switch_rect.left() + 10.0;
+                    let dot_rect = Rect::from_center_size(
+                        pos2(x + 4.0, switch_rect.center().y),
+                        Vec2::splat(8.0),
+                    );
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.0,
+                        if connected { p.green } else { p.faint },
+                    );
+                    record_rect(ui, "hostSwitcher.status_dot", dot_rect);
+                    record_rect(
+                        ui,
+                        if connected {
+                            "hostSwitcher.connected"
                         } else {
-                            chip(ui, p, "未连接", p.warn, p.warn_soft)
-                                .on_hover_text("未连接：在主机卡片点击「连接…」发起 SSH 登录");
+                            "hostSwitcher.disconnected"
+                        },
+                        dot_rect,
+                    );
+                    x += 8.0 + 8.0;
+                    ui.painter().text(
+                        pos2(x, switch_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &shown_identity,
+                        identity_font,
+                        p.text,
+                    );
+                    x += identity_w + 6.0;
+                    let chevron_rect = Rect::from_center_size(
+                        pos2(x + 7.0, switch_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        chevron_rect,
+                        UiIcon::ChevronDown,
+                        p.muted,
+                        ICON_STROKE,
+                    );
+                    x += 14.0;
+                    if let (Some(text), Some(size)) = (badge_text.as_deref(), badge_size) {
+                        x += 6.0;
+                        let badge_rect = Rect::from_min_size(
+                            pos2(x, switch_rect.center().y - size.y * 0.5),
+                            size,
+                        );
+                        let (fg, bg) = if let Some(env) = switcher_env {
+                            env_colors(p, env)
+                        } else {
+                            (p.muted, p.soft)
+                        };
+                        ui.painter()
+                            .rect_filled(badge_rect, CornerRadius::same(4), bg);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            text,
+                            badge_font,
+                            fg,
+                        );
+                        record_rect(ui, "hostSwitcher.badge", badge_rect);
+                    }
+                    let switch_resp = if enabled {
+                        switch_resp
+                            .on_hover_text("主机切换器：按分组选择主机；右键或 ⋯ 管理分组与配置")
+                    } else {
+                        switch_resp
+                    };
+                    switch_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "主机切换器")
+                    });
+                    record_rect(ui, "hostSwitcher", switch_rect);
+                    self.switcher_button_rect = Some(switch_rect);
+                    if enabled && switch_resp.clicked() {
+                        self.close_menu();
+                        self.open_drawer = None;
+                        if self.host_switcher_open {
+                            self.host_switcher_open = false;
+                            self.switcher_rect = None;
+                        } else {
+                            self.host_switcher_open = true;
+                            self.switcher_anchor =
+                                Some([switch_rect.left(), switch_rect.bottom() + 6.0]);
+                            self.switcher_rect = None;
                         }
                     }
                 }
-            } else if DATABASE_ENTRY_ENABLED {
-                let selected_db = self
-                    .selected_db
-                    .as_deref()
-                    .and_then(|id| self.config.db_config(id).cloned());
-                match selected_db {
-                    Some(db) => {
-                        let label = truncate_to_width(
-                            ui,
-                            &db.name,
-                            font_ui(12.8),
-                            if compact { 140.0 } else { 220.0 },
-                        );
-                        ui.label(RichText::new(label).font(font_bold(12.8)).color(p.text));
-                        chip(ui, p, db.engine.label(), p.accent_text, p.accent_soft);
-                        chip(ui, p, "未连接", p.warn, p.warn_soft);
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new("无数据库连接")
-                                .font(font_ui(12.5))
-                                .color(p.text_muted),
-                        );
-                    }
-                }
-            }
 
-            // Right-aligned toolbar.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(10.0);
-                let settings = toggle_chip(ui, p, "设置", self.settings_open, true)
-                    .on_hover_text("设置（主题、终端字号、隐藏文件、布局恢复、快捷键）");
-                if settings.clicked() {
-                    if self.settings_open {
-                        self.close_settings();
-                    } else {
-                        // M1-07: the real settings button dispatches the same
-                        // registered action as Ctrl+, (Button trigger, same gate).
-                        let action = static_action_id(action_ids::SETTINGS_OPEN);
-                        self.dispatch_button_action(&action, None, ui.ctx());
-                    }
-                }
-                let has_workspace = active_host.is_some();
-                if self.mode == Mode::Ssh && has_workspace {
-                    let active_host_id = active_host.clone().unwrap_or_default();
-                    let focus = toggle_chip(ui, p, "专注", focus_active, true).on_hover_text(
-                        "专注模式：临时收起两侧；退出恢复进入前的组合（Esc 也可退出）",
-                    );
-                    if focus.clicked() {
-                        self.toggle_focus(&active_host_id);
-                    }
-                    let plan = crate::layout::compute_layout(
-                        full_width,
-                        prefs,
-                        focus_active,
-                        self.terminal_min_width,
-                    );
-                    let system =
-                        toggle_chip(ui, p, "系统", plan.right_inline || drawer_right, true)
-                            .on_hover_text(if plan.right_adaptive_hidden {
-                                "窗口较窄，点击可打开或收起系统抽屉"
-                            } else {
-                                "系统面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
-                            });
-                    if system.clicked() {
-                        self.on_sidebar_button(Side::Right, ui.ctx());
-                    }
-                    let files = toggle_chip(ui, p, "文件", plan.left_inline || drawer_left, true)
-                        .on_hover_text(if plan.left_adaptive_hidden {
-                            "窗口较窄，点击可打开或收起文件抽屉"
+                // Right-aligned toolbar: [theme vline] [layout] [vline] theme settings.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+                    let settings = ic_button(ui, p, UiIcon::Gear, "设置", false);
+                    if settings.clicked() {
+                        if self.settings_open {
+                            self.close_settings();
                         } else {
-                            "文件面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
-                        });
-                    if files.clicked() {
-                        self.on_sidebar_button(Side::Left, ui.ctx());
+                            // M1-07: the real settings button dispatches the same
+                            // registered action as Ctrl+, (Button trigger, same gate).
+                            let action = static_action_id(action_ids::SETTINGS_OPEN);
+                            self.dispatch_button_action(&action, None, ui.ctx());
+                        }
                     }
-                    // In focus mode the sidebar buttons remain visible recovery entry points.
-                }
-                if self.demo && !very_compact {
-                    let _ = demo_badge(ui, p);
-                }
-            });
-        });
+                    let theme_icon = if p.dark { UiIcon::Sun } else { UiIcon::Moon };
+                    let theme = ic_button(ui, p, theme_icon, "主题切换", false);
+                    if theme.clicked() {
+                        // Reuse the single-setting save pipeline: new draft -> validate ->
+                        // persist -> apply -> emit saved. It refuses while a settings
+                        // draft is open, so the user's unsaved edits are never bypassed.
+                        let target = if p.dark {
+                            ThemeSetting::Light
+                        } else {
+                            ThemeSetting::Dark
+                        };
+                        let _ = self.apply_single_setting_change(ui.ctx(), |snapshot| {
+                            snapshot.appearance.theme = target;
+                        });
+                    }
+                    if workspace_id.is_some() {
+                        // H5 `.catalog-view .vline { display:none }`: the catalog keeps
+                        // only theme + settings; vlines belong to the workspace top bar.
+                        topbar_vline(ui, p);
+                        let focus = toggle_button(ui, p, UiIcon::Focus, "专注", focus_active)
+                            .on_hover_text(
+                                "专注模式：临时收起两侧；退出恢复进入前的组合（Esc 也可退出）",
+                            );
+                        record_toggle_state(ui, "专注", focus_active, focus.rect);
+                        if focus.clicked() {
+                            if let Some(host_id) = workspace_id.clone() {
+                                self.toggle_focus(&host_id);
+                            }
+                        }
+                        // H5 #layout gap is 4px inside the group and 12px to the vline.
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let system_active = plan.right_inline || drawer_right;
+                        let system =
+                            toggle_button(ui, p, UiIcon::PanelRight, "系统", system_active)
+                                .on_hover_text(if plan.right_adaptive_hidden {
+                                    "窗口较窄，点击可打开或收起系统抽屉"
+                                } else {
+                                    "系统面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
+                                });
+                        record_toggle_state(ui, "系统", system_active, system.rect);
+                        if system.clicked() {
+                            self.on_sidebar_button(Side::Right, ui.ctx());
+                        }
+                        let files_active = plan.left_inline || drawer_left;
+                        let files = toggle_button(ui, p, UiIcon::PanelLeft, "文件", files_active)
+                            .on_hover_text(if plan.left_adaptive_hidden {
+                                "窗口较窄，点击可打开或收起文件抽屉"
+                            } else {
+                                "文件面板：显示或隐藏；可拖动分隔线调宽，双击分隔线复位"
+                            });
+                        record_toggle_state(ui, "文件", files_active, files.rect);
+                        if files.clicked() {
+                            self.on_sidebar_button(Side::Left, ui.ctx());
+                        }
+                    }
+                });
+            },
+        );
     }
 
     pub(super) fn status_bar(&mut self, ui: &mut Ui, p: &Palette) {
-        let rect = ui.max_rect();
-        ui.painter()
-            .hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.border));
-        let small = |text: String| RichText::new(text).font(font_ui(11.2)).color(p.text_muted);
+        let bar_rect = ui.max_rect();
+        ui.painter().rect_filled(bar_rect, 0.0, p.strip);
+        ui.painter().hline(
+            bar_rect.x_range(),
+            bar_rect.top() + 0.5,
+            Stroke::new(1.0, p.line),
+        );
+        record_rect(ui, "statusbar", bar_rect);
 
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(9.0, 0.0);
-            ui.add_space(12.0);
-            match self.mode {
-                Mode::Ssh => {
-                    if let Some(host_id) = self.active_workspace_host().map(str::to_string) {
-                        let real_meta = self.real_ssh.workspaces.get(&host_id).cloned();
-                        let host = self.config.host(&host_id).cloned();
-                        let ws = self.runtime.workspace(&host_id);
-                        let (generation, terminal_count, active_cols, active_rows, discarded) =
-                            match ws {
-                                Some(ws) => (
-                                    ws.generation,
-                                    ws.terminals.len(),
-                                    ws.active_terminal().map(|t| t.cols).unwrap_or(0),
-                                    ws.active_terminal().map(|t| t.rows).unwrap_or(0),
-                                    ws.discarded_events,
-                                ),
-                                None => (0, 0, 0, 0, 0),
-                            };
-                        let user = real_meta
-                            .as_ref()
-                            .map(|m| m.username.as_str())
-                            .or(host.as_ref().map(|h| h.username.as_str()))
-                            .unwrap_or("user");
-                        let name = real_meta
-                            .as_ref()
-                            .map(|m| m.display_name.as_str())
-                            .or(host.as_ref().map(|h| h.name.as_str()))
-                            .unwrap_or("host");
-                        ui.label(
-                            RichText::new(format!("{user}@{name}"))
-                                .font(font_ui(11.5))
-                                .color(p.text),
-                        );
-                        if let Some(meta) = &real_meta {
-                            ui.label(small(format!(
-                                "· {}",
-                                super::real_ssh::status_text(&meta.status)
-                            )));
-                        } else {
-                            ui.label(small("· 模拟登录（演示）".to_string()));
-                        }
-                        ui.label(small("·".to_string()));
-                        ui.label(small(format!("代际 {generation}")));
-                        ui.label(small("·".to_string()));
-                        ui.label(small(format!("{terminal_count} 个终端")));
-                        ui.label(small("·".to_string()));
-                        ui.label(small("UTF-8".to_string()));
-                        ui.label(small("·".to_string()));
-                        if terminal_count > 0 {
-                            ui.label(small(format!("{active_cols}×{active_rows}")));
-                        } else {
-                            ui.label(small("无活动页签".to_string()));
-                        }
-                        if discarded > 0 {
-                            ui.label(small("·".to_string()));
-                            ui.label(
-                                RichText::new(format!("已隔离 {discarded} 条旧事件"))
-                                    .font(font_ui(11.2))
-                                    .color(p.warn),
-                            );
-                        }
-                    } else if let Some(host) = self
-                        .selected_ssh_host
-                        .as_deref()
-                        .and_then(|id| self.config.host(id).cloned())
-                    {
-                        ui.label(small(format!(
-                            "{}@{}:{}",
-                            host.username,
-                            display_host_address(&host.address),
-                            host.port
-                        )));
-                        ui.label(small("· 未连接".to_string()));
-                        ui.label(small("· UTF-8".to_string()));
-                        ui.label(small("· —".to_string()));
-                    } else {
-                        ui.label(small("未连接 · 尚无 SSH 主机".to_string()));
-                        ui.label(small(
-                            "· 使用「添加 SSH 主机」创建本机配置（不会联网）".to_string(),
-                        ));
-                    }
-                }
-                Mode::Database if DATABASE_ENTRY_ENABLED => {
-                    let count = self.config.db_configs.len();
-                    if count == 0 {
-                        ui.label(small("数据库 · 暂无连接".to_string()));
-                    } else {
-                        ui.label(small(format!("数据库 · {count} 个配置 · 全部未连接")));
-                    }
-                    ui.label(small("· 本地配置，不启动驱动".to_string()));
-                }
-                // M1-01：数据库入口退出后不再显示数据库状态栏。
-                Mode::Database => {}
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(12.0);
-                if self.demo {
-                    ui.label(
-                        RichText::new("演示模式 · 未联网")
-                            .font(font_bold(11.2))
-                            .color(p.demo),
-                    );
-                    ui.label(small("·".to_string()));
-                }
-                if !self.demo {
-                    ui.label(small(self.profile.label().to_string()));
-                    ui.label(small("·".to_string()));
-                }
-                ui.label(small(format!("TermPier {}", crate::VERSION)));
+        let workspace_id = self.active_workspace_host().map(str::to_string);
+        let real_ws = workspace_id
+            .as_deref()
+            .and_then(|id| self.real_ssh.workspaces.get(id))
+            .map(|ws| {
+                (
+                    ws.status.clone(),
+                    ws.username.clone(),
+                    ws.host.clone(),
+                    ws.port,
+                    ws.config_host_id.clone(),
+                )
             });
-        });
+        let is_demo_workspace = workspace_id
+            .as_deref()
+            .map(|id| self.demo && crate::demo::host_info(id).is_some())
+            .unwrap_or(false);
+        let connected = match &real_ws {
+            Some((status, ..)) => matches!(status, SshStatus::Connected),
+            None => is_demo_workspace,
+        };
+        let mut identity: Option<(String, String, u16)> = real_ws
+            .as_ref()
+            .map(|ws| (ws.1.clone(), display_host_address(&ws.2).to_string(), ws.3));
+        if identity.is_none() && self.mode == Mode::Ssh {
+            let config_id = real_ws
+                .as_ref()
+                .map(|ws| ws.4.clone())
+                .or_else(|| workspace_id.clone())
+                .or_else(|| self.selected_ssh_host.clone());
+            identity = config_id
+                .as_deref()
+                .and_then(|id| self.config.host(id))
+                .map(|h| {
+                    (
+                        h.username.clone(),
+                        display_host_address(&h.address).to_string(),
+                        h.port,
+                    )
+                });
+        }
+        let status_word = if connected { "已连接" } else { "未连接" };
+        let detail = if let Some(ws) = &real_ws {
+            if connected {
+                "真实 SSH 工作区已连接".to_string()
+            } else {
+                super::real_ssh::status_text(&ws.0)
+            }
+        } else if is_demo_workspace {
+            "演示模式中的模拟登录态；不是真实 SSH 连接".to_string()
+        } else if identity.is_some() {
+            "未连接：在服务器总览选择主机发起 SSH 登录".to_string()
+        } else {
+            "当前没有活动工作区".to_string()
+        };
+        let active_size = workspace_id
+            .as_deref()
+            .and_then(|id| self.runtime.workspace(id))
+            .and_then(|ws| ws.active_terminal())
+            .map(|t| (t.cols, t.rows))
+            .filter(|(cols, rows)| *cols > 0 && *rows > 0);
+        let transfer_counts = if self.real_ssh.transfers.is_empty() {
+            None
+        } else {
+            let running = self
+                .real_ssh
+                .transfers
+                .iter()
+                .filter(|t| matches!(t.state, super::real_transfer::TransferTaskState::Running))
+                .count();
+            let active = self
+                .real_ssh
+                .transfers
+                .iter()
+                .filter(|t| is_active_transfer_state(t.state))
+                .count();
+            Some((running, active))
+        };
+
+        let inner = Rect::from_min_max(
+            pos2(bar_rect.left() + 14.0, bar_rect.top()),
+            pos2(bar_rect.right() - 14.0, bar_rect.bottom()),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+                let text_font = font_ui(12.0);
+                let word_w = text_width(ui, status_word, text_font.clone());
+                let (state_rect, state_resp) =
+                    ui.allocate_exact_size(Vec2::new(20.0 + word_w, 20.0), Sense::hover());
+                if connected {
+                    let dot_center = pos2(state_rect.left() + 4.0, state_rect.center().y);
+                    ui.painter().circle_filled(dot_center, 4.0, p.green);
+                } else {
+                    let lock_rect = Rect::from_center_size(
+                        pos2(state_rect.left() + 7.0, state_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    paint_icon(ui.painter(), lock_rect, UiIcon::Lock, p.faint, ICON_STROKE);
+                }
+                ui.painter().text(
+                    pos2(state_rect.left() + 20.0, state_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    status_word,
+                    text_font,
+                    p.faint,
+                );
+                let state_resp = state_resp.on_hover_text(detail);
+                state_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, status_word)
+                });
+                record_rect(ui, "statusbar.state", state_rect);
+                record_rect(
+                    ui,
+                    if connected {
+                        "statusbar.connected"
+                    } else {
+                        "statusbar.disconnected"
+                    },
+                    state_rect,
+                );
+                if let Some((user, host, port)) = &identity {
+                    ui.label(
+                        RichText::new(format!("{user}@{host}:{port}"))
+                            .font(font_mono(12.0))
+                            .color(p.muted),
+                    );
+                }
+                let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                ui.painter().rect_filled(divider, 0.0, p.line);
+                ui.label(RichText::new("UTF-8").font(font_ui(12.0)).color(p.faint));
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
+                    if let Some((running, active)) = transfer_counts {
+                        ui.label(
+                            RichText::new(format!("传输 {running}/{active}"))
+                                .font(font_ui(12.0))
+                                .color(p.faint),
+                        );
+                    }
+                    if let Some((cols, rows)) = active_size {
+                        let size = ui.label(
+                            RichText::new(format!("{cols}×{rows}"))
+                                .font(font_mono(12.0))
+                                .color(p.faint),
+                        );
+                        record_rect(ui, "statusbar.size", size.rect);
+                    }
+                });
+            },
+        );
     }
 }
 
-fn demo_host_exists(host_id: &str) -> Option<bool> {
-    Some(crate::demo::host_info(host_id).is_some())
+fn topbar_vline(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.line);
+    record_rect(ui, "topbar.vline", rect);
+}
+
+fn record_toggle_state(ui: &Ui, label: &str, active: bool, rect: Rect) {
+    record_rect(
+        ui,
+        format!(
+            "topbar.toggle.{label}.{}",
+            if active { "active" } else { "inactive" }
+        ),
+        rect,
+    );
+}
+
+fn is_active_transfer_state(state: super::real_transfer::TransferTaskState) -> bool {
+    use super::real_transfer::TransferTaskState;
+    matches!(
+        state,
+        TransferTaskState::Queued
+            | TransferTaskState::Running
+            | TransferTaskState::Paused
+            | TransferTaskState::Verifying
+            | TransferTaskState::WaitingConflict
+    )
 }

@@ -1,6 +1,7 @@
 //! Settings modal content: appearance, terminal font size, layout restore,
 //! hidden files and platform shortcut hints.
 
+use super::icons::{paint_icon_default, UiIcon, ICON_BOX};
 use super::widgets::*;
 use super::{
     app_error_from_settings_failure, app_error_from_store, NoticeKind, RestoreDefaultsFeedback,
@@ -23,8 +24,8 @@ use crate::shortcuts::{
 use crate::store::Store;
 use crate::theme::*;
 use egui::{
-    Align, Align2, Context, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 /// Bridges the unified `SettingsDraft` save pipeline to TermPier's real
@@ -169,6 +170,26 @@ impl SettingsPane {
             Self::Shortcuts => "tp_settings_scroll_shortcuts",
         }
     }
+
+    const fn icon(self) -> UiIcon {
+        match self {
+            Self::Appearance => UiIcon::Sun,
+            Self::Terminal => UiIcon::Term,
+            Self::Layout => UiIcon::PanelLeft,
+            Self::SshFiles => UiIcon::Server,
+            Self::Shortcuts => UiIcon::Code,
+        }
+    }
+
+    const fn record_id(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::Terminal => "terminal",
+            Self::Layout => "layout",
+            Self::SshFiles => "ssh_files",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
 }
 
 impl Default for SettingsPane {
@@ -193,6 +214,7 @@ struct SettingsWindowMemory {
     shortcut_capture: Option<String>,
     shortcut_error: Option<String>,
     binding_editor: Option<ShortcutBindingEditor>,
+    shortcut_search: String,
 }
 
 const SETTINGS_WINDOW_MEMORY_ID: &str = "tp_settings_window_memory_v2";
@@ -238,43 +260,256 @@ fn action_label(actions: &[(String, String)], action_id: &str) -> String {
 fn settings_nav_button(
     ui: &mut Ui,
     p: &Palette,
-    label: &str,
+    pane: SettingsPane,
     selected: bool,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
     let fill = if selected {
-        p.accent_soft
+        p.selected
     } else if response.hovered() {
-        p.button_hover
+        p.hover
     } else {
-        egui::Color32::TRANSPARENT
+        Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    let text_color = if selected {
-        p.accent_text
-    } else {
-        p.text_muted
-    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 11.0, rect.center().y - 8.5),
+        Vec2::splat(17.0),
+    );
+    let icon_color = if selected { p.blue } else { p.faint };
+    paint_icon_default(ui.painter(), icon_rect, pane.icon(), icon_color);
+    let text_color = if selected { p.blue } else { p.muted };
     let font = if selected {
-        font_bold(12.8)
+        font_bold(13.0)
     } else {
-        font_ui(12.6)
+        font_ui(13.0)
     };
     ui.painter().text(
-        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Pos2::new(icon_rect.right() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        label,
+        pane.label(),
         font,
         text_color,
     );
+    record_rect(ui, format!("gate.settings.nav.{}", pane.record_id()), rect);
+    record_rect(
+        ui,
+        format!("gate.settings.nav.icon.{}", pane.record_id()),
+        icon_rect,
+    );
+    record_rect(ui, pane.label(), rect);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, pane.label())
+    });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn settings_page_heading(ui: &mut Ui, p: &Palette, title: &str) {
-    ui.add_space(2.0);
+    ui.add_space(1.0);
     ui.label(RichText::new(title).font(font_bold(20.0)).color(p.text));
-    ui.add_space(4.0);
+    ui.add_space(16.0);
+}
+
+/// H5 settings-group: a following group gets a 1px line, 25px gap above it
+/// and 22px padding before its 11px faint 600-weight eyebrow.
+fn settings_group_heading(ui: &mut Ui, p: &Palette, title: &str, first: bool) {
+    if !first {
+        ui.add_space(24.0);
+        let (line_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(
+            line_rect.x_range(),
+            line_rect.center().y,
+            Stroke::new(1.0, p.line),
+        );
+        ui.add_space(22.0);
+    }
+    ui.add(egui::Label::new(RichText::new(title).font(font_bold(11.5)).color(p.faint)).truncate());
+    ui.add_space(3.0);
+}
+
+/// H5 setting-row: padded 8px left/right, 44px minimum height, left title
+/// (13px 600) with at most one short muted description line, right control
+/// vertically centered and aligned to the same right edge.
+fn settings_row<R>(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    description: Option<&str>,
+    add_control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let row = ui.horizontal(|ui| {
+        ui.set_min_height(44.0);
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).font(font_bold(13.0)).color(p.text));
+            if let Some(description) = description {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .font(font_ui(12.0))
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            add_control(ui)
+        })
+        .inner
+    });
+    record_rect(ui, format!("gate.settings.row.{title}"), row.response.rect);
+    row.inner
+}
+
+const H5_THEME_DARK_STRIP: Color32 = Color32::from_rgb(0x16, 0x1e, 0x29);
+const H5_THEME_DARK_SIDE: Color32 = Color32::from_rgb(0x12, 0x19, 0x22);
+const H5_THEME_DARK_BG: Color32 = Color32::from_rgb(0x0b, 0x10, 0x17);
+const H5_THEME_DARK_TEXT: Color32 = Color32::from_rgb(0xb1, 0xbf, 0xd1);
+const H5_THEME_LIGHT_STRIP: Color32 = Color32::from_rgb(0xf7, 0xf9, 0xfc);
+const H5_THEME_LIGHT_SIDE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const H5_THEME_LIGHT_BG: Color32 = Color32::from_rgb(0xfc, 0xfd, 0xff);
+const H5_THEME_LIGHT_TEXT: Color32 = Color32::from_rgb(0x41, 0x54, 0x70);
+
+/// H5 theme-card: two-column 74px miniature preview card. Selected state
+/// uses a blue border + 1px outer glow and a right-aligned blue check.
+fn settings_theme_card(
+    ui: &mut Ui,
+    p: &Palette,
+    setting: ThemeSetting,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
+    let height = 118.0_f32;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let card_radius = CornerRadius::same(10);
+    ui.painter().rect_filled(rect, card_radius, p.strip);
+    ui.painter().rect_stroke(
+        rect,
+        card_radius,
+        Stroke::new(1.0, if selected { p.blue } else { p.line }),
+        StrokeKind::Inside,
+    );
+    if selected {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(11),
+            Stroke::new(1.0, p.blue),
+            StrokeKind::Outside,
+        );
+    }
+    let preview = Rect::from_min_size(
+        Pos2::new(rect.left() + 9.0, rect.top() + 9.0),
+        Vec2::new((width - 18.0).max(20.0), 74.0),
+    );
+    let preview_key = match setting {
+        ThemeSetting::Dark => "gate.settings.theme.preview.dark",
+        ThemeSetting::Light => "gate.settings.theme.preview.light",
+        ThemeSetting::System => "gate.settings.theme.preview.system",
+    };
+    record_rect(ui, preview_key, preview);
+    let (strip, side, bg, ink) = match setting {
+        ThemeSetting::Dark => (
+            H5_THEME_DARK_STRIP,
+            H5_THEME_DARK_SIDE,
+            H5_THEME_DARK_BG,
+            H5_THEME_DARK_TEXT,
+        ),
+        ThemeSetting::Light => (
+            H5_THEME_LIGHT_STRIP,
+            H5_THEME_LIGHT_SIDE,
+            H5_THEME_LIGHT_BG,
+            H5_THEME_LIGHT_TEXT,
+        ),
+        ThemeSetting::System => (
+            H5_THEME_LIGHT_STRIP,
+            H5_THEME_LIGHT_SIDE,
+            H5_THEME_LIGHT_BG,
+            H5_THEME_LIGHT_TEXT,
+        ),
+    };
+    ui.painter().rect_filled(preview, CornerRadius::same(5), bg);
+    let strip_rect = Rect::from_min_size(preview.min, Vec2::new(preview.width(), 15.0));
+    ui.painter().rect_filled(
+        strip_rect,
+        CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        },
+        strip,
+    );
+    let side_width = 25.0_f32.min(preview.width());
+    let side_rect = Rect::from_min_max(
+        Pos2::new(preview.left(), strip_rect.bottom()),
+        Pos2::new(preview.left() + side_width, preview.bottom()),
+    );
+    ui.painter().rect_filled(
+        side_rect,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 5,
+            se: 0,
+        },
+        side,
+    );
+    let text_left = preview.left() + side_width + 9.0;
+    let text_max_width = (preview.right() - 9.0 - text_left).max(8.0);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(text_left, preview.top() + 30.0),
+            Vec2::new((text_max_width * 0.52).max(8.0), 4.0),
+        ),
+        CornerRadius::same(2),
+        ink,
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(text_left, preview.top() + 41.0),
+            Vec2::new((text_max_width * 0.34).max(6.0), 4.0),
+        ),
+        CornerRadius::same(2),
+        ink,
+    );
+    let name_y = preview.bottom() + 9.0 + 8.0;
+    ui.painter().text(
+        Pos2::new(rect.left() + 9.0, name_y),
+        Align2::LEFT_CENTER,
+        setting.label(),
+        font_ui(12.0),
+        p.text,
+    );
+    if selected {
+        let check_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 9.0 - ICON_BOX, name_y - ICON_BOX * 0.5),
+            Vec2::splat(ICON_BOX),
+        );
+        paint_icon_default(ui.painter(), check_rect, UiIcon::Check, p.blue);
+    }
+    let key = match setting {
+        ThemeSetting::Dark => "gate.settings.theme.dark",
+        ThemeSetting::Light => "gate.settings.theme.light",
+        ThemeSetting::System => "gate.settings.theme.system",
+    };
+    record_rect(ui, key, rect);
+    record_rect(ui, setting.label(), rect);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            true,
+            selected,
+            setting.label(),
+        )
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// H5 紧凑行捕获后的即时校验。最终保存仍由 SettingsDraft 的通用校验与注册表
@@ -587,6 +822,7 @@ impl TermPierApp {
         let initial_theme = draft.draft().appearance.theme;
         let initial_font_size = draft.draft().terminal.font_size;
         let initial_show_hidden = draft.draft().ssh.show_hidden_files;
+        let initial_hosts_recent_first = draft.draft().ssh.hosts_recent_first;
         let initial_keepalive = draft.draft().connection.keepalive_secs;
         let initial_shortcut_bindings = draft.draft().shortcuts.bindings.clone();
         let mut shortcut_bindings = initial_shortcut_bindings.clone();
@@ -604,21 +840,40 @@ impl TermPierApp {
         let restore_feedback = self.restore_defaults_feedback.clone();
 
         let screen = ctx.screen_rect();
-        let width = (screen.width() - 80.0).clamp(660.0, 900.0);
-        let body_height = (screen.height() - 260.0).clamp(300.0, 540.0);
+        // dialogs::show_modal wraps settings_ui in a 20px inner-margin frame.
+        // Subtract that 40px so the rendered H5 dialog width remains
+        // min(920px, 92vw) while all body/footer geometry stays inside.
+        let outer_width = (screen.width() * 0.92).min(920.0);
+        let width = (outer_width - 40.0).max(520.0);
+        let body_height = (screen.height() - 240.0).clamp(430.0, 600.0);
         let nav_width = 184.0_f32;
-        let nav_inner_width = nav_width - 20.0;
-        let nav_inner_height = body_height - 28.0;
+        let nav_inner_width = nav_width - 24.0;
+        let nav_inner_height = body_height - 36.0;
         let main_width = width - nav_width;
-        let main_inner_width = main_width - 52.0;
-        let main_inner_height = body_height - 28.0;
+        let main_inner_width = main_width - 64.0;
+        let main_inner_height = body_height - 61.0;
+        let window_origin = ui.cursor().min;
+        let window_rect = Rect::from_min_size(
+            window_origin - Vec2::splat(20.0),
+            Vec2::new(
+                width + 40.0,
+                DIALOG_TITLE_BAR_HEIGHT + body_height + DIALOG_FOOTER_HEIGHT + 40.0,
+            ),
+        );
+        let shell_rect = Rect::from_min_size(
+            Pos2::new(window_origin.x, window_origin.y + DIALOG_TITLE_BAR_HEIGHT),
+            Vec2::new(width, body_height),
+        );
 
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        record_rect(ui, "gate.settings.window", window_rect);
+        record_rect(ui, "gate.settings.shell", shell_rect);
 
         let mut theme = initial_theme;
         let mut font_size = initial_font_size;
         let mut show_hidden = initial_show_hidden;
+        let mut hosts_recent_first = initial_hosts_recent_first;
         let mut keepalive = initial_keepalive;
         let mut close_reason: Option<SettingsDismissReason> = None;
         let mut save = false;
@@ -634,47 +889,39 @@ impl TermPierApp {
         let mut close_binding_editor = false;
 
         // ---------------------------------------------------------------- header
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("设置").font(font_bold(21.0)).color(p.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if small_icon_button(ui, p, "关闭", "关闭设置（Esc，不保存草稿）").clicked()
-                {
-                    close_reason = Some(SettingsDismissReason::CloseWindow);
-                }
-            });
-        });
-        ui.add_space(2.0);
-        let divider_y = ui.cursor().top();
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            divider_y,
-            Stroke::new(1.0, p.border),
-        );
-        ui.add_space(2.0);
+        if dialog_title_bar(ui, p, "设置") {
+            close_reason = Some(SettingsDismissReason::CloseWindow);
+        }
 
         // -------------------------------------------------- H5 two-column body
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
 
-            Frame::new()
-                .fill(p.bg)
-                .inner_margin(Margin::symmetric(10, 14))
+            let nav = Frame::new()
+                .fill(p.strip)
+                .inner_margin(Margin::symmetric(12, 18))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                     ui.set_width(nav_inner_width);
                     ui.set_min_height(nav_inner_height);
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
                     let nav_top = ui.cursor().top();
                     let nav_bottom = nav_top + nav_inner_height;
-                    ui.label(
-                        RichText::new("设置分类")
-                            .font(font_bold(10.8))
-                            .color(p.text_faint),
+                    let (eyebrow, _) = ui.allocate_exact_size(
+                        Vec2::new(nav_inner_width, 23.0),
+                        Sense::hover(),
                     );
-                    ui.add_space(2.0);
+                    ui.painter().text(
+                        Pos2::new(eyebrow.left() + 11.0, eyebrow.center().y),
+                        Align2::LEFT_CENTER,
+                        "TERMPIER 1.0",
+                        font_bold(11.0),
+                        p.faint,
+                    );
+                    record_rect(ui, "gate.settings.nav.eyebrow", eyebrow);
                     for pane in SettingsPane::ALL {
                         let selected = window_memory.pane == pane;
-                        if settings_nav_button(ui, p, pane.label(), selected, nav_inner_width)
+                        if settings_nav_button(ui, p, pane, selected, nav_inner_width)
                             .clicked()
                             && !selected
                         {
@@ -693,10 +940,21 @@ impl TermPierApp {
                     });
                     });
                 });
+            ui.painter().vline(
+                nav.response.rect.right() - 0.5,
+                nav.response.rect.y_range(),
+                Stroke::new(1.0, p.line),
+            );
+            record_rect(ui, "gate.settings.nav", nav.response.rect);
 
-            Frame::new()
+            let main = Frame::new()
                 .fill(p.panel)
-                .inner_margin(Margin::symmetric(26, 14))
+                .inner_margin(Margin {
+                    left: 32,
+                    right: 32,
+                    top: 27,
+                    bottom: 34,
+                })
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                     ui.set_width(main_inner_width);
@@ -849,95 +1107,116 @@ impl TermPierApp {
                             match window_memory.pane {
                                 SettingsPane::Appearance => {
                                     settings_page_heading(ui, p, "外观");
-                                    section_heading(ui, p, "界面主题");
-                                    ui.horizontal_wrapped(|ui| {
-                                        for option in ThemeSetting::ALL {
-                                            let selected = theme == option;
-                                            let button = egui::Button::new(
-                                                RichText::new(option.label())
-                                                    .font(if selected {
-                                                        font_bold(12.8)
-                                                    } else {
-                                                        font_ui(12.6)
-                                                    })
-                                                    .color(if selected {
-                                                        p.accent_text
-                                                    } else {
-                                                        p.text_muted
-                                                    }),
-                                            )
-                                            .fill(if selected {
-                                                p.accent_soft
-                                            } else {
-                                                p.surface
-                                            })
-                                            .stroke(if selected {
-                                                Stroke::new(1.0, p.accent)
-                                            } else {
-                                                Stroke::new(1.0, p.border)
-                                            })
-                                            .corner_radius(CornerRadius::same(7))
-                                            .min_size(Vec2::new(128.0, 36.0));
-                                            if ui.add(button).clicked() {
-                                                theme = option;
-                                            }
+                                    settings_group_heading(ui, p, "界面主题", true);
+                                    let system_dark = ctx
+                                        .system_theme()
+                                        .map(|theme| theme == egui::Theme::Dark)
+                                        .unwrap_or(p.dark);
+                                    let resolved_theme = if theme == ThemeSetting::System {
+                                        if system_dark {
+                                            ThemeSetting::Dark
+                                        } else {
+                                            ThemeSetting::Light
                                         }
-                                    });
+                                    } else {
+                                        theme
+                                    };
+                                    let choices_width = content_width.min(660.0);
+                                    let card_width = ((choices_width - 14.0) * 0.5).max(120.0);
+                                    let (dark_clicked, light_clicked) = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 14.0;
+                                            let dark = settings_theme_card(
+                                                ui,
+                                                p,
+                                                ThemeSetting::Dark,
+                                                resolved_theme == ThemeSetting::Dark,
+                                                card_width,
+                                            );
+                                            let light = settings_theme_card(
+                                                ui,
+                                                p,
+                                                ThemeSetting::Light,
+                                                resolved_theme == ThemeSetting::Light,
+                                                card_width,
+                                            );
+                                            (dark.clicked(), light.clicked())
+                                        })
+                                        .inner;
+                                    if dark_clicked {
+                                        theme = ThemeSetting::Dark;
+                                    }
+                                    if light_clicked {
+                                        theme = ThemeSetting::Light;
+                                    }
+                                    ui.add_space(10.0);
+                                    let mut follow_system = theme == ThemeSetting::System;
+                                    let _ = settings_row(
+                                        ui,
+                                        p,
+                                        "跟随系统外观",
+                                        Some("随系统深浅自动切换；关闭后使用上方所选主题。"),
+                                        |ui| {
+                                            let was_follow = follow_system;
+                                            let response = switch_with_label(
+                                                ui,
+                                                p,
+                                                "跟随系统外观",
+                                                &mut follow_system,
+                                            );
+                                            if follow_system != was_follow {
+                                                theme = if follow_system {
+                                                    ThemeSetting::System
+                                                } else if system_dark {
+                                                    ThemeSetting::Dark
+                                                } else {
+                                                    ThemeSetting::Light
+                                                };
+                                            }
+                                            response
+                                        },
+                                    );
                                 }
                                 SettingsPane::Terminal => {
                                     settings_page_heading(ui, p, "终端");
-                                    section_heading(ui, p, "显示");
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new("终端字号")
-                                                    .font(font_bold(13.0))
-                                                    .color(p.text),
+                                    settings_group_heading(ui, p, "显示", true);
+                                    let _ = settings_row(
+                                        ui,
+                                        p,
+                                        "终端字号",
+                                        Some("10–24 pt · 仅影响等宽终端文本"),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let _ = ui.add_enabled_ui(
+                                                font_size < Settings::TERMINAL_FONT_MAX,
+                                                |ui| {
+                                                    if secondary_button(ui, p, "＋").clicked() {
+                                                        font_size = (font_size + 1)
+                                                            .min(Settings::TERMINAL_FONT_MAX);
+                                                    }
+                                                },
                                             );
-                                            ui.label(
-                                                RichText::new("10–24 pt · 仅影响等宽终端文本")
-                                                    .font(font_ui(11.2))
-                                                    .color(p.text_faint),
+                                            ui.add_sized(
+                                                Vec2::new(58.0, 32.0),
+                                                egui::Label::new(
+                                                    RichText::new(format!("{font_size} pt"))
+                                                        .font(font_mono(12.6))
+                                                        .color(p.text),
+                                                ),
                                             );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        font_size < Settings::TERMINAL_FONT_MAX,
-                                                        egui::Button::new("＋")
-                                                            .min_size(Vec2::new(34.0, 30.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    font_size = (font_size + 1)
-                                                        .min(Settings::TERMINAL_FONT_MAX);
-                                                }
-                                                ui.add_sized(
-                                                    Vec2::new(62.0, 30.0),
-                                                    egui::Label::new(
-                                                        RichText::new(format!("{font_size} pt"))
-                                                            .font(font_mono(12.6))
-                                                            .color(p.text),
-                                                    ),
-                                                );
-                                                if ui
-                                                    .add_enabled(
-                                                        font_size > Settings::TERMINAL_FONT_MIN,
-                                                        egui::Button::new("−")
-                                                            .min_size(Vec2::new(34.0, 30.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    font_size = font_size
-                                                        .saturating_sub(1)
-                                                        .max(Settings::TERMINAL_FONT_MIN);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(6.0);
+                                            let _ = ui.add_enabled_ui(
+                                                font_size > Settings::TERMINAL_FONT_MIN,
+                                                |ui| {
+                                                    if secondary_button(ui, p, "−").clicked() {
+                                                        font_size = font_size
+                                                            .saturating_sub(1)
+                                                            .max(Settings::TERMINAL_FONT_MIN);
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                    ui.add_space(8.0);
                                     // Keep invalid draft numbers (e.g. injected
                                     // validation cases) out of the preview font
                                     // size so the modal remains usable and the
@@ -969,126 +1248,162 @@ impl TermPierApp {
                                 }
                                 SettingsPane::Layout => {
                                     settings_page_heading(ui, p, "布局与窗口");
-                                    section_heading(ui, p, "布局偏好");
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("左右显示状态、宽度按主机独立保存。临时专注与窄窗抽屉不写入偏好。")
-                                                .font(font_ui(12.0))
-                                                .color(p.text_muted),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    settings_group_heading(ui, p, "布局与恢复", true);
+                                    let reset_layout = settings_row(
+                                        ui,
+                                        p,
+                                        "布局偏好",
+                                        Some("左右可见性与宽度按主机保存；恢复仅重置布局偏好。"),
+                                        |ui| {
+                                            secondary_button(ui, p, "恢复默认布局")
+                                                .on_hover_text("重置所有主机的左右可见性与宽度为默认值；不删除连接、分组或设置")
+                                                .clicked()
+                                        },
                                     );
-                                    if let Some(host) =
-                                        self.active_workspace_host().map(str::to_string)
-                                    {
-                                        let prefs = self.layout_for(&host);
-                                        let host_name = self
-                                            .config
-                                            .host(&host)
-                                            .map(|h| h.name.clone())
-                                            .unwrap_or_else(|| host.clone());
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "当前主机 {host_name}：左侧 {} {:.0}px · 右侧 {} {:.0}px{}",
-                                                if prefs.left_visible { "展开" } else { "隐藏" },
-                                                prefs.left_width,
-                                                if prefs.right_visible { "展开" } else { "隐藏" },
-                                                prefs.right_width,
-                                                if self.focus_hosts.contains(&host) {
-                                                    " · 专注中（临时）"
-                                                } else {
-                                                    ""
-                                                }
-                                            ))
-                                            .font(font_ui(11.8))
-                                            .color(p.text_muted),
-                                        );
-                                    }
-                                    ui.add_space(4.0);
-                                    if secondary_button(ui, p, "恢复默认布局")
-                                        .on_hover_text("重置所有主机的左右可见性与宽度为默认值；不删除连接、分组或设置")
-                                        .clicked()
-                                    {
+                                    if reset_layout {
                                         self.reset_all_layouts();
                                     }
-                                    ui.label(
-                                        RichText::new("默认：两侧展开，左 256px / 右 280px；不删除连接与分组")
-                                            .font(font_ui(11.0))
-                                            .color(p.text_faint),
-                                    );
                                 }
                                 SettingsPane::SshFiles => {
                                     settings_page_heading(ui, p, "SSH 与文件");
-                                    section_heading(ui, p, "文件");
-                                    let mut checked = show_hidden;
-                                    if ui
-                                        .checkbox(
-                                            &mut checked,
-                                            RichText::new("显示隐藏文件（点文件）")
-                                                .font(font_ui(12.8))
-                                                .color(p.text),
-                                        )
-                                        .changed()
-                                    {
-                                        show_hidden = checked;
-                                    }
-                                    ui.label(
-                                        RichText::new("保存后影响演示文件列表与 SFTP 文件面板；不修改任何远端文件。")
-                                            .font(font_ui(11.2))
-                                            .color(p.text_faint),
+                                    settings_group_heading(ui, p, "文件", true);
+                                    let _ = settings_row(
+                                        ui,
+                                        p,
+                                        "显示隐藏文件（点文件）",
+                                        Some("保存后影响演示文件与 SFTP 面板；不修改远端文件。"),
+                                        |ui| {
+                                            switch_with_label(
+                                                ui,
+                                                p,
+                                                "显示隐藏文件（点文件）",
+                                                &mut show_hidden,
+                                            )
+                                        },
                                     );
-                                    ui.add_space(8.0);
-                                    section_heading(ui, p, "连接");
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            Vec2::new(150.0, 28.0),
-                                            egui::Label::new(
-                                                RichText::new("SSH 保活间隔")
-                                                    .font(font_bold(13.0))
-                                                    .color(p.text),
-                                            ),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut keepalive)
-                                                .range(0..=3600)
-                                                .speed(5)
-                                                .suffix(" 秒"),
-                                        );
-                                    });
-                                    ui.label(
-                                        RichText::new("0 = 关闭；默认 30 秒。只发送 SSH keepalive，不触发重新登录或重放输入。")
-                                            .font(font_ui(11.2))
-                                            .color(p.text_faint),
+                                    let _ = settings_row(
+                                        ui,
+                                        p,
+                                        "最近优先",
+                                        Some("按最近使用时间排列主机列表。"),
+                                        |ui| {
+                                            switch_with_label(
+                                                ui,
+                                                p,
+                                                "最近优先",
+                                                &mut hosts_recent_first,
+                                            )
+                                        },
+                                    );
+                                    settings_group_heading(ui, p, "连接", false);
+                                    let _ = settings_row(
+                                        ui,
+                                        p,
+                                        "SSH 保活间隔",
+                                        Some("0 关闭；只发送 keepalive，不重新登录或重放输入。"),
+                                        |ui| {
+                                            let response = ui.add(
+                                                egui::DragValue::new(&mut keepalive)
+                                                    .range(0..=3600)
+                                                    .speed(5)
+                                                    .suffix(" 秒"),
+                                            );
+                                            record_rect(
+                                                ui,
+                                                "gate.settings.ssh.keepalive",
+                                                response.rect,
+                                            );
+                                            response
+                                        },
                                     );
                                 }
                                 SettingsPane::Shortcuts => {
                                     settings_page_heading(ui, p, "快捷键");
-                                    let platform_label = match self.platform {
-                                        Platform::WindowsLinux => {
-                                            "当前平台：Windows / Linux。普通键须含 Ctrl／Alt（macOS 可为 Command），F1–F12 可单独使用；每个动作最多 4 个绑定。"
-                                        }
-                                        Platform::MacOs => {
-                                            "当前平台：macOS。普通键须含 Ctrl／Alt／Command，F1–F12 可单独使用；每个动作最多 4 个绑定。"
-                                        }
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(platform_label)
-                                                .font(font_ui(11.2))
-                                                .color(p.text_muted),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Wrap),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("点击绑定键可启停或删除；点击 + 后按下新快捷键，Esc 取消。")
-                                                .font(font_ui(11.2))
-                                                .color(p.text_faint),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Wrap),
-                                    );
+
+                                    let (search_input, reset_clicked) = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let search_width =
+                                                (content_width - 108.0).max(140.0);
+                                            let search_frame = Frame::new()
+                                                .fill(p.panel)
+                                                .stroke(Stroke::new(1.0, p.line))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(10, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(
+                                                        (search_width - 20.0).max(60.0),
+                                                    );
+                                                    ui.spacing_mut().interact_size.y = 24.0;
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(ICON_BOX),
+                                                        Sense::hover(),
+                                                    );
+                                                    paint_icon_default(
+                                                        ui.painter(),
+                                                        icon_rect,
+                                                        UiIcon::Search,
+                                                        p.faint,
+                                                    );
+                                                    record_rect(
+                                                        ui,
+                                                        "gate.settings.shortcut.search_icon",
+                                                        icon_rect,
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut window_memory.shortcut_search,
+                                                        )
+                                                        .hint_text(
+                                                            RichText::new("按名称或按键搜索")
+                                                                .font(font_ui(12.5))
+                                                                .color(p.faint),
+                                                        )
+                                                        .font(font_ui(12.5))
+                                                        .text_color(p.text)
+                                                        .frame(false)
+                                                        .desired_width(
+                                                            ui.available_width().max(20.0),
+                                                        )
+                                                        .margin(Margin::symmetric(0, 0)),
+                                                    )
+                                                });
+                                            let search_input = search_frame.inner;
+                                            record_rect(
+                                                ui,
+                                                "gate.settings.shortcut.search",
+                                                search_frame.response.rect,
+                                            );
+                                            record_rect(
+                                                ui,
+                                                "gate.settings.shortcut.search_input",
+                                                search_input.rect,
+                                            );
+                                            let reset_clicked = ui
+                                                .with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        secondary_button(ui, p, "恢复默认")
+                                                            .clicked()
+                                                    },
+                                                )
+                                                .inner;
+                                            (search_input, reset_clicked)
+                                        })
+                                        .inner;
+                                    if reset_clicked {
+                                        request_restore_defaults = true;
+                                    }
+                                    if search_input.clicked()
+                                        && window_memory.shortcut_capture.is_some()
+                                    {
+                                        window_memory.shortcut_capture = None;
+                                        window_memory.shortcut_error = None;
+                                    }
                                     if let Some(message) = &window_memory.shortcut_error {
-                                        ui.add_space(2.0);
+                                        ui.add_space(8.0);
                                         Frame::new()
                                             .fill(p.warn_soft)
                                             .stroke(Stroke::new(1.0, p.warn))
@@ -1105,8 +1420,11 @@ impl TermPierApp {
                                                 );
                                             });
                                     }
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
 
+                                    let query = window_memory.shortcut_search.trim().to_lowercase();
+                                    let mut visible_actions = 0usize;
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     for (action_id, label) in &shortcut_actions {
                                         let indices: Vec<usize> = shortcut_bindings
                                             .iter()
@@ -1114,14 +1432,26 @@ impl TermPierApp {
                                             .filter(|(_, binding)| binding.action_id == *action_id)
                                             .map(|(index, _)| index)
                                             .collect();
+                                        let matches_query = query.is_empty()
+                                            || label.to_lowercase().contains(&query)
+                                            || indices.iter().any(|index| {
+                                                shortcut_bindings[*index]
+                                                    .keys
+                                                    .to_lowercase()
+                                                    .contains(&query)
+                                            });
+                                        if !matches_query {
+                                            continue;
+                                        }
+                                        visible_actions += 1;
                                         let capturing = window_memory.shortcut_capture.as_deref()
                                             == Some(action_id.as_str());
-                                        ui.horizontal(|ui| {
-                                            ui.set_min_height(42.0);
+                                        let row = ui.horizontal(|ui| {
+                                            ui.set_min_height(44.0);
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(label)
-                                                        .font(font_ui(12.8))
+                                                        .font(font_ui(13.0))
                                                         .color(p.text),
                                                 )
                                                 .truncate(),
@@ -1129,7 +1459,7 @@ impl TermPierApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
                                                     if capturing {
                                                         let _ = ui
                                                             .add(
@@ -1138,10 +1468,10 @@ impl TermPierApp {
                                                                         "按下新快捷键… Esc 取消",
                                                                     )
                                                                     .font(font_ui(11.2))
-                                                                    .color(p.accent_text),
+                                                                    .color(p.blue),
                                                                 )
-                                                                .fill(p.accent_soft)
-                                                                .stroke(Stroke::new(1.0, p.accent))
+                                                                .fill(p.panel)
+                                                                .stroke(Stroke::new(1.0, p.blue))
                                                                 .corner_radius(CornerRadius::same(6))
                                                                 .min_size(Vec2::new(0.0, 28.0)),
                                                             )
@@ -1149,19 +1479,22 @@ impl TermPierApp {
                                                                 "正在为“{label}”捕获快捷键"
                                                             ));
                                                     } else {
-                                                        let plus = ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new("+")
-                                                                        .font(font_ui(16.0))
-                                                                        .color(p.text_muted),
-                                                                )
-                                                                .frame(false)
-                                                                .min_size(Vec2::new(28.0, 28.0)),
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "为“{label}”添加快捷键"
-                                                            ));
+                                                        let plus_label =
+                                                            format!("为“{label}”添加快捷键");
+                                                        let plus = ic_button(
+                                                            ui,
+                                                            p,
+                                                            UiIcon::Plus,
+                                                            &plus_label,
+                                                            false,
+                                                        );
+                                                        record_rect(
+                                                            ui,
+                                                            format!(
+                                                                "gate.settings.shortcut.add.{label}"
+                                                            ),
+                                                            plus.rect,
+                                                        );
                                                         if plus.clicked() {
                                                             begin_capture = Some(action_id.clone());
                                                         }
@@ -1170,77 +1503,162 @@ impl TermPierApp {
                                                         ui.label(
                                                             RichText::new("未设置")
                                                                 .font(font_ui(11.0))
-                                                                .color(p.text_faint),
+                                                                .color(p.faint),
                                                         );
                                                     }
                                                     for index in indices.iter().rev() {
                                                         let binding = &shortcut_bindings[*index];
                                                         let weak = !binding.enabled;
-                                                        Frame::new()
-                                                            .fill(if weak { p.bg } else { p.surface })
-                                                            .stroke(Stroke::new(1.0, p.border))
-                                                            .corner_radius(CornerRadius::same(6))
-                                                            .inner_margin(Margin::symmetric(7, 2))
-                                                            .show(ui, |ui| {
-                                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                                // This frame inherits the row's right-to-left layout. Adding
-                                                                // widgets directly (without a nested full-width layout) keeps
-                                                                // the frame as wide as the key text plus the inline × only.
-                                                                // In RTL the first widget is rightmost, so add × first and
-                                                                // the key label next: visually it reads [key] [×].
-                                                                let remove = ui
-                                                                    .add(
-                                                                        egui::Button::new(
-                                                                            RichText::new("×")
-                                                                                .font(font_ui(12.0))
-                                                                                .color(p.text_faint),
-                                                                        )
-                                                                        .frame(false)
-                                                                        .min_size(Vec2::new(18.0, 22.0)),
-                                                                    )
-                                                                    .on_hover_text(format!(
-                                                                        "删除绑定 {}",
-                                                                        binding.keys
-                                                                    ));
-                                                                if remove.clicked() {
-                                                                    remove_shortcut_binding =
-                                                                        Some(*index);
-                                                                }
-                                                                let key_response = ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(
-                                                                            binding.keys.as_str(),
-                                                                        )
-                                                                        .font(font_mono(11.0))
-                                                                        .color(if weak {
-                                                                            p.text_faint
-                                                                        } else {
-                                                                            p.text
-                                                                        }),
-                                                                    )
-                                                                    .sense(Sense::click()),
-                                                                );
-                                                                if key_response.clicked() {
-                                                                    open_binding_editor = Some(
-                                                                        ShortcutBindingEditor {
-                                                                            action_id: action_id
-                                                                                .clone(),
-                                                                            binding_index: *index,
-                                                                        },
-                                                                    );
-                                                                }
-                                                            });
+                                                        let remove_label = format!(
+                                                            "删除绑定 {}",
+                                                            binding.keys
+                                                        );
+                                                        // A manually sized 28px capsule avoids egui
+                                                        // stretching a Frame to the row's 44px height.
+                                                        let key_font = font_mono(12.0);
+                                                        let key_text_width = text_width(
+                                                            ui,
+                                                            binding.keys.as_str(),
+                                                            key_font.clone(),
+                                                        );
+                                                        let (pill_rect, _) = ui.allocate_exact_size(
+                                                            Vec2::new(
+                                                                8.0 + key_text_width + 2.0 + 22.0 + 8.0,
+                                                                28.0,
+                                                            ),
+                                                            Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            pill_rect,
+                                                            CornerRadius::same(6),
+                                                            if weak { p.bg } else { p.strip },
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            pill_rect,
+                                                            CornerRadius::same(6),
+                                                            Stroke::new(1.0, p.line),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                        let key_rect = Rect::from_min_size(
+                                                            Pos2::new(
+                                                                pill_rect.left() + 8.0,
+                                                                pill_rect.top(),
+                                                            ),
+                                                            Vec2::new(
+                                                                key_text_width,
+                                                                pill_rect.height(),
+                                                            ),
+                                                        );
+                                                        let key_response = ui
+                                                            .interact(
+                                                                key_rect,
+                                                                ui.id().with((
+                                                                    "gate.settings.shortcut.key",
+                                                                    *index,
+                                                                )),
+                                                                Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        ui.painter().text(
+                                                            Pos2::new(
+                                                                key_rect.left(),
+                                                                key_rect.center().y,
+                                                            ),
+                                                            Align2::LEFT_CENTER,
+                                                            binding.keys.as_str(),
+                                                            key_font,
+                                                            if weak { p.faint } else { p.text },
+                                                        );
+                                                        if key_response.clicked() {
+                                                            open_binding_editor = Some(
+                                                                ShortcutBindingEditor {
+                                                                    action_id: action_id
+                                                                        .clone(),
+                                                                    binding_index: *index,
+                                                                },
+                                                            );
+                                                        }
+                                                        let remove_rect = Rect::from_min_size(
+                                                            Pos2::new(
+                                                                pill_rect.right() - 8.0 - 22.0,
+                                                                pill_rect.top() + 3.0,
+                                                            ),
+                                                            Vec2::splat(22.0),
+                                                        );
+                                                        let remove = ui
+                                                            .interact(
+                                                                remove_rect,
+                                                                ui.id().with((
+                                                                    "gate.settings.shortcut.remove",
+                                                                    *index,
+                                                                )),
+                                                                Sense::click(),
+                                                            )
+                                                            .on_hover_text(&remove_label);
+                                                        if remove.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                remove_rect,
+                                                                CornerRadius::same(6),
+                                                                p.hover,
+                                                            );
+                                                        }
+                                                        paint_icon_default(
+                                                            ui.painter(),
+                                                            Rect::from_center_size(
+                                                                remove_rect.center(),
+                                                                Vec2::splat(14.0),
+                                                            ),
+                                                            UiIcon::X,
+                                                            if remove.hovered() {
+                                                                p.text
+                                                            } else {
+                                                                p.muted
+                                                            },
+                                                        );
+                                                        remove.widget_info(|| {
+                                                            egui::WidgetInfo::labeled(
+                                                                egui::WidgetType::Button,
+                                                                true,
+                                                                &remove_label,
+                                                            )
+                                                        });
+                                                        record_rect(ui, &remove_label, remove_rect);
+                                                        if remove.clicked() {
+                                                            remove_shortcut_binding =
+                                                                Some(*index);
+                                                        }
+                                                        record_rect(
+                                                            ui,
+                                                            format!(
+                                                                "gate.settings.shortcut.pill.{label}.{}",
+                                                                binding.keys
+                                                            ),
+                                                            pill_rect,
+                                                        );
                                                     }
                                                 },
                                             );
                                         });
-                                        let y = ui.cursor().top() + 1.0;
-                                        ui.painter().hline(
-                                            ui.max_rect().x_range(),
-                                            y,
-                                            Stroke::new(1.0, p.border),
+                                        record_rect(
+                                            ui,
+                                            format!("gate.settings.shortcut.row.{label}"),
+                                            row.response.rect,
                                         );
-                                        ui.add_space(1.0);
+                                        ui.painter().hline(
+                                            row.response.rect.x_range(),
+                                            row.response.rect.bottom() - 0.5,
+                                            Stroke::new(1.0, p.soft),
+                                        );
+                                    }
+                                    if visible_actions == 0 {
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            RichText::new("没有匹配的快捷键")
+                                                .font(font_ui(12.5))
+                                                .color(p.muted),
+                                        );
                                     }
                                     ui.add_space(4.0);
                                 }
@@ -1248,6 +1666,7 @@ impl TermPierApp {
                         });
                     });
                 });
+            record_rect(ui, "gate.settings.main", main.response.rect);
         });
 
         // --------------------------------------------- transient UI state changes
@@ -1292,59 +1711,64 @@ impl TermPierApp {
             let label = action_label(&shortcut_actions, &editor.action_id);
             egui::Area::new(Id::new("tp_shortcut_binding_editor"))
                 .order(Order::Tooltip)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, -10.0])
                 .movable(false)
                 .show(&ctx, |ui| {
-                    Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(16))
-                        .show(ui, |ui| {
-                            ui.set_width(340.0);
-                            ui.label(
-                                RichText::new("编辑快捷键绑定")
-                                    .font(font_bold(15.0))
-                                    .color(p.text),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!("{label} · {}", binding.keys))
-                                    .font(font_ui(12.5))
-                                    .color(p.text),
-                            );
-                            ui.label(
-                                RichText::new(if binding.enabled {
-                                    "当前：已启用"
-                                } else {
-                                    "当前：已停用"
-                                })
-                                .font(font_ui(11.2))
-                                .color(if binding.enabled { p.ok } else { p.text_faint }),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if secondary_button(
-                                    ui,
-                                    p,
-                                    if binding.enabled {
-                                        "停用绑定"
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(420.0);
+                        if dialog_title_bar(ui, p, "编辑快捷键绑定") {
+                            close_binding_editor = true;
+                        }
+                        Frame::new()
+                            .inner_margin(Margin {
+                                left: 21,
+                                right: 21,
+                                top: 17,
+                                bottom: 20,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(378.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                ui.label(
+                                    RichText::new(format!("{label} · {}", binding.keys))
+                                        .font(font_ui(13.0))
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(if binding.enabled {
+                                        "当前：已启用"
                                     } else {
-                                        "启用绑定"
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    toggle_editor_binding = Some(!binding.enabled);
-                                }
-                                if secondary_button(ui, p, "删除绑定").clicked() {
-                                    delete_editor_binding = true;
-                                }
-                                if primary_button(ui, p, "完成").clicked() {
-                                    close_binding_editor = true;
-                                }
+                                        "当前：已停用"
+                                    })
+                                    .font(font_ui(12.0))
+                                    .color(if binding.enabled { p.green } else { p.muted }),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        if binding.enabled {
+                                            "停用绑定"
+                                        } else {
+                                            "启用绑定"
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        toggle_editor_binding = Some(!binding.enabled);
+                                    }
+                                    if secondary_button(ui, p, "删除绑定").clicked() {
+                                        delete_editor_binding = true;
+                                    }
+                                });
                             });
-                        });
+                        let (cancelled, confirmed) =
+                            dialog_footer_with_status(ui, p, "完成", false, None);
+                        if cancelled || confirmed {
+                            close_binding_editor = true;
+                        }
+                    });
                 });
         }
         if close_binding_editor {
@@ -1427,40 +1851,49 @@ impl TermPierApp {
             }
         }
 
-        // ------------------------------------------- fixed footer action bar
-        ui.add_space(2.0);
-        let bottom_y = ui.cursor().top();
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            bottom_y,
-            Stroke::new(1.0, p.border),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("更改将在保存后生效")
-                    .font(font_ui(11.2))
-                    .color(p.text_faint),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, p, "保存").clicked() {
-                    save = true;
-                }
-                if secondary_button(ui, p, "取消").clicked() {
-                    close_reason = Some(SettingsDismissReason::Cancel);
-                }
-            });
-        });
-
         // This is the only place the window writes its controls back, and it
         // only writes the open draft. Persistence and runtime application are
         // reached exclusively by the explicit 保存 action below.
         let shortcut_changed = shortcut_bindings != initial_shortcut_bindings;
-        let changed = theme != initial_theme
+        let local_changed = theme != initial_theme
             || font_size != initial_font_size
             || show_hidden != initial_show_hidden
+            || hosts_recent_first != initial_hosts_recent_first
             || keepalive != initial_keepalive
             || shortcut_changed;
+        let has_unsaved_changes = self
+            .settings_draft
+            .as_ref()
+            .is_some_and(SettingsDraft::dirty)
+            || local_changed;
+
+        // ---------------------------------- H5 fixed shared footer action bar
+        let failure_status = error
+            .as_ref()
+            .map(|error| format!("保存失败：{}", error.summary()));
+        let footer_status = if let Some(text) = failure_status.as_deref() {
+            (text, p.red)
+        } else if has_unsaved_changes {
+            ("有未保存更改", p.amber)
+        } else {
+            ("更改将在保存后生效", p.faint)
+        };
+        let footer_y = ui.cursor().top();
+        let footer_rect = Rect::from_min_size(
+            Pos2::new(window_origin.x, footer_y),
+            Vec2::new(width, DIALOG_FOOTER_HEIGHT),
+        );
+        let (cancelled, confirmed) =
+            dialog_footer_with_status(ui, p, "保存", false, Some(footer_status));
+        record_rect(ui, "gate.settings.footer", footer_rect);
+        if cancelled {
+            close_reason = Some(SettingsDismissReason::Cancel);
+        }
+        if confirmed {
+            save = true;
+        }
+
+        let changed = local_changed;
         if changed {
             if let Some(draft) = self.settings_draft.as_mut() {
                 let editable = draft.draft_mut();
@@ -1472,6 +1905,9 @@ impl TermPierApp {
                 }
                 if show_hidden != initial_show_hidden {
                     editable.ssh.show_hidden_files = show_hidden;
+                }
+                if hosts_recent_first != initial_hosts_recent_first {
+                    editable.ssh.hosts_recent_first = hosts_recent_first;
                 }
                 if keepalive != initial_keepalive {
                     editable.connection.keepalive_secs = keepalive;

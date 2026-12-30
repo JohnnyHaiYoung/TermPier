@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 
@@ -184,12 +185,64 @@ impl Ui {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
+    fn recorded(&self, key: &str) -> Option<Rect> {
+        recorded_rect(&self.ctx, key)
+    }
+    fn click_recorded(&mut self, key: &str) {
+        let rect = self.recorded(key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded widget {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        });
+        self.click(rect.center(), Btn::Primary);
+    }
+    fn count_contains(&self, needle: &str) -> usize {
+        self.labels
+            .iter()
+            .filter(|(text, _)| text.contains(needle))
+            .count()
+    }
+    fn count_exact(&self, exact: &str) -> usize {
+        self.labels.iter().filter(|(text, _)| text == exact).count()
+    }
+    fn update_labels(&self) -> Vec<&str> {
+        self.labels
+            .iter()
+            .filter_map(|(text, _)| text.strip_prefix("更新于 ").map(|_| text.as_str()))
+            .collect()
+    }
+}
+
+fn is_local_hms(text: &str) -> bool {
+    if !text.starts_with("更新于 ") || text.contains("UTC") {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix("更新于 ") else {
+        return false;
+    };
+    if rest.len() != 8 {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|part| part.len() != 2 || !part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let hour: u32 = parts[0].parse().unwrap_or(99);
+    let minute: u32 = parts[1].parse().unwrap_or(99);
+    let second: u32 = parts[2].parse().unwrap_or(99);
+    hour < 24 && minute < 60 && second < 60
 }
 
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    // H5 toolbar primary action; the old "＋ 添加 SSH 主机" wording is gone.
+    u.left_exact("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -199,12 +252,13 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn login_host(u: &mut Ui, server: &TestSshServer, secret: &str) {
     let shells_before = server.snapshot().shell_requests;
-    u.left("连接…");
+    // H5 host rows expose "连接" (no longer the old "连接…" row button).
+    u.left_exact("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     u.pump(6, |ui| ui.visible("输入 SSH 口令"));
     u.left("输入 SSH 口令");
@@ -295,21 +349,79 @@ fn ui_monitor_overview_processes_docker_services_and_log_stop_are_operable() {
     add_local_host(&mut u, &server, "b05-monitor-ui");
     login_host(&mut u, &server, "test-secret");
 
-    // Overview: real sampling arrives, shows sample time and whole-machine CPU.
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
-    u.pump(6, |ui| ui.visible("只读采样"));
+    // Overview: the H5 panel shows real OS/CPU/memory blocks plus one local
+    // update time. The old teaching copy, badge and 整机 wording are gone.
+    let mut saw_waiting = false;
+    u.pump(12, |ui| {
+        saw_waiting |= ui.has("等待首次采样…");
+        ui.has("Alpine Linux 3.20") && ui.has("CPU") && ui.has("50.0%") && ui.has("更新于 ")
+    });
     assert!(
-        u.visible("只读采样"),
-        "healthy monitor badge must stay 只读采样"
+        saw_waiting,
+        "initial monitor state shows the concise 等待首次采样… line"
     );
-    assert!(!u.has("采样失败") && !u.has("部分失败"));
-    assert!(u.visible("系统信息"));
-    assert!(u.has("采样时间"));
-    assert!(u.has("edge-test"));
-    assert!(u.has("Alpine Linux 3.20"));
-    assert!(u.has("整机"));
-    assert!(u.has("独立 SSH exec"));
+    assert!(
+        u.has("b05-monitor-ui"),
+        "pane header shows the current host name instead of the old 系统信息 title"
+    );
+    let updates = u.update_labels();
+    assert_eq!(
+        updates.len(),
+        1,
+        "exactly one local update time: {updates:?}"
+    );
+    assert!(
+        is_local_hms(updates[0]),
+        "update time is local HH:MM:SS: {updates:?}"
+    );
+    assert!(
+        u.recorded("刷新采样").is_some(),
+        "healthy overview exposes the small refresh icon"
+    );
+    assert!(!u.has("采样失败") && !u.has("部分失败") && !u.has("退避"));
+    for removed in [
+        "实时 Linux 监控",
+        "独立 SSH exec",
+        "独立只读 exec",
+        "只读采样",
+        "系统信息",
+        "采样失效",
+        "上次成功采样",
+        "本次采样时间",
+        "整机",
+    ] {
+        assert!(
+            !u.has(removed),
+            "removed monitor copy must stay absent: {removed}"
+        );
+    }
+    assert!(
+        u.has("edge-test"),
+        "OS summary shows the real sampled hostname"
+    );
+    assert!(
+        u.has("Alpine Linux 3.20"),
+        "real OS release from /etc/os-release"
+    );
+    assert!(
+        u.has("Linux 6.1.0-test x86_64"),
+        "real kernel from uname -srm"
+    );
+    assert!(u.has("运行 1 分"), "real uptime from the fast sample");
+    assert!(u.has("负载 0.10 / 0.20 / 0.30"), "real load averages");
+    assert!(
+        u.has("585.9 MiB / 976.6 MiB (60.0%)"),
+        "real memory used/total/percent from /proc/meminfo"
+    );
+    assert!(
+        u.has("50.0%"),
+        "real CPU percent from the diff of two /proc/stat samples"
+    );
+    assert!(
+        !u.has("交换分区") && !u.has("swap"),
+        "no fabricated swap row"
+    );
+
     let snap = server.snapshot();
     assert!(snap.exec_commands.iter().any(|c| c.contains("#TP_STAT")));
     assert!(snap.exec_commands.iter().all(|c| !c.contains("sudo")));
@@ -460,61 +572,125 @@ fn ui_monitor_badge_matches_failure_sampling_partial_and_healthy_body_states() {
     login_host(&mut u, &server, "test-secret");
 
     // Real failure responses from both overview sections, no successful sample
-    // yet: the badge must report the failure (07/10 regression), never 等待采样.
-    u.pump(12, |ui| ui.has("采样失效") && ui.has("采样失败"));
-    assert!(
-        !u.labels.iter().any(|(text, _)| text == "等待采样"),
-        "failure without a success must never say 等待采样: {:?}",
-        u.labels.iter().rev().take(30).collect::<Vec<_>>()
-    );
-    assert!(!u.has("只读采样"));
-    let badge = u
+    // yet: the single compact H5 status row reports failure + one retry action.
+    // It must never claim "waiting", never show the old badge/body duplicates,
+    // and must not present any cached value as a live sample.
+    u.pump(12, |ui| ui.has("采样失败 · 约 ") && ui.has("秒后重试"));
+    let failure = u
         .labels
         .iter()
         .find(|(text, _)| text.starts_with("采样失败"))
         .map(|(text, _)| text.clone())
-        .expect("failure badge");
+        .expect("failure summary");
     assert!(
-        badge.contains("退避") && badge.contains("后重试"),
-        "failure badge should carry the retry/backoff context: {badge}"
+        failure.contains(" · 约 ") && failure.ends_with(" 秒后重试"),
+        "failure summary carries the compact retry/backoff context: {failure}"
     );
-    let badge_seconds = badge
-        .split("退避 ")
-        .nth(1)
-        .and_then(|tail| tail.split('s').next())
-        .expect("backoff seconds in badge")
-        .to_string();
+    assert_eq!(u.count_contains("采样失败"), 1, "only one failure summary");
+    assert_eq!(u.count_exact("重试"), 1, "only one retry button text");
     assert!(
-        u.has(&format!("退避约 {badge_seconds}s 后重试")),
-        "badge backoff {badge_seconds}s must match the sampling-invalid body: {:?}",
+        u.recorded("重试").is_some(),
+        "the mini retry action must be recorded as a clickable widget"
+    );
+    assert!(
+        !u.labels
+            .iter()
+            .any(|(text, _)| text == "等待采样" || text == "等待首次采样…"),
+        "failure without a success must never say waiting: {:?}",
         u.labels.iter().rev().take(30).collect::<Vec<_>>()
     );
-    assert!(u.has("本次采样时间"));
-    assert!(u.has("实时 Linux 监控"));
+    for removed in [
+        "只读采样",
+        "部分失败",
+        "退避",
+        "采样失效",
+        "本次采样时间",
+        "实时 Linux 监控",
+        "独立 SSH exec",
+        "UTC",
+    ] {
+        assert!(
+            !u.has(removed),
+            "old/duplicate monitor text must be absent: {removed}"
+        );
+    }
+    assert!(
+        u.update_labels().is_empty(),
+        "no successful sample yet => no update time"
+    );
+    assert!(!u.has("50.0%") && !u.has("Alpine Linux 3.20"));
+    assert!(u.recorded("monitor.block.cpu").is_none());
+    assert!(u.recorded("monitor.block.os").is_none());
 
     // Fast succeeds while the system section keeps failing: first a real
-    // in-flight refresh (采样中…), then a mixed failure state (部分失败).
+    // in-flight refresh (采样中…), then the one mixed failure summary (部分失败).
     mode.store(1, Ordering::SeqCst);
-    u.left("刷新采样");
+    u.click_recorded("重试");
     assert!(
         u.visible("采样中…"),
         "an in-flight MonitorRefresh should show the sampling state: {:?}",
         u.labels.iter().rev().take(30).collect::<Vec<_>>()
     );
+    assert_eq!(
+        u.count_contains("采样失败"),
+        0,
+        "in-flight retry is not still failure"
+    );
+    assert!(!u.has("等待首次采样…") && !u.has("等待采样"));
     u.pump(10, |ui| ui.has("部分失败"));
-    assert!(u.has("部分失败"));
+    assert_eq!(
+        u.count_contains("部分失败"),
+        1,
+        "only one partial-failure summary"
+    );
+    assert_eq!(u.count_contains("采样失败"), 0);
     assert!(
-        !u.labels.iter().any(|(text, _)| text == "等待采样"),
+        !u.labels
+            .iter()
+            .any(|(text, _)| text == "等待采样" || text == "等待首次采样…"),
         "partial failure can never claim waiting"
     );
     assert!(!u.visible("只读采样"));
-    assert!(u.has("采样失效"));
+    assert!(!u.has("采样失效") && !u.has("退避"));
+    assert!(
+        u.has("CPU"),
+        "the successful fast section still renders its real CPU block during partial failure"
+    );
+    assert!(
+        !u.has("Alpine Linux 3.20"),
+        "the failed system section must not show an OS summary"
+    );
+    assert!(
+        u.visible("重试"),
+        "partial failure keeps the single retry action"
+    );
 
     // Both overview sections succeed: only then may the healthy state show.
     mode.store(2, Ordering::SeqCst);
-    u.left("刷新采样");
-    u.pump(12, |ui| ui.visible("只读采样"));
-    assert!(u.visible("只读采样"));
-    assert!(!u.has("采样失败") && !u.has("部分失败"));
-    assert!(!u.labels.iter().any(|(text, _)| text == "等待采样"));
+    u.click_recorded("重试");
+    u.pump(12, |ui| {
+        ui.has("Alpine Linux 3.20") && ui.has("更新于 ") && !ui.has("部分失败")
+    });
+    assert!(!u.has("采样失败") && !u.has("部分失败") && !u.has("采样中…"));
+    assert!(!u.visible("只读采样"));
+    assert!(!u.has("退避") && !u.has("采样失效"));
+    assert!(!u
+        .labels
+        .iter()
+        .any(|(text, _)| text == "等待采样" || text == "等待首次采样…"));
+    let updates = u.update_labels();
+    assert_eq!(updates.len(), 1, "one local update time: {updates:?}");
+    assert!(
+        is_local_hms(updates[0]),
+        "healthy state shows local HH:MM:SS: {updates:?}"
+    );
+    assert!(u.has("CPU") && u.has("Alpine Linux 3.20"));
+    assert!(
+        u.recorded("刷新采样").is_some(),
+        "healthy state exposes the small refresh icon"
+    );
+    assert!(
+        u.recorded("重试").is_none(),
+        "healthy state no longer shows the retry mini button"
+    );
 }

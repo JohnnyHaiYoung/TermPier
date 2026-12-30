@@ -5,6 +5,7 @@
 use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::{
     app::TermPierApp,
     cli::{CliOptions, RunConfig},
@@ -143,6 +144,54 @@ impl Ui {
         let pos = self.find(name);
         self.click(pos, Btn::Primary);
     }
+
+    /// Locate H5 icon/standard controls by their real `record_rect` entry.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// The foreground modal footer renders after the background; use its last
+    /// record to preserve the old reverse text-find (topmost button) click.
+    fn click_recorded_last(&mut self, key: &str) {
+        let pos = recorded_rects(&self.ctx, key)
+            .last()
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// The H5 host row exposes an icon-only 编辑 button with a per-row record.
+    fn click_host_edit(&mut self) {
+        let pos = ui_rects(&self.ctx)
+            .into_iter()
+            .filter(|entry| entry.key.starts_with("ssh.host.edit:"))
+            .next_back()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing ssh.host.edit record; recorded keys: {:?}",
+                    ui_rects(&self.ctx)
+                        .into_iter()
+                        .map(|entry| entry.key)
+                        .collect::<Vec<_>>()
+                )
+            })
+            .rect
+            .center();
+        self.click(pos, Btn::Primary);
+    }
     fn right(&mut self, pos: Pos2) {
         self.click(pos, Btn::Secondary);
     }
@@ -177,19 +226,55 @@ impl Ui {
         self.key(Key::Escape, Mods::default());
     }
     fn create_group(&mut self, name: &str) {
-        self.left("新建分组");
+        self.click_recorded("新建分组");
         self.text(name);
-        self.left("创建分组");
+        self.click_recorded("创建分组");
     }
     fn add_host(&mut self, name: &str, address: &str) {
-        self.left("＋ 添加 SSH 主机");
+        self.click_recorded("新建 SSH 连接");
         self.text(name);
         self.left("例如：192.0.2.10 或 api.internal");
         self.text(address);
         self.left("例如：dev");
         self.text("dev");
-        self.left("保存主机");
+        self.click_recorded("保存主机");
     }
+}
+
+fn find_tab_menu_button(ui: &Ui) -> Pos2 {
+    if let Some(rect) = recorded_rect(&ui.ctx, "terminal.tabs.menu") {
+        return rect.center();
+    }
+    ui.labels
+        .iter()
+        .find(|(text, pos)| text == "页签" && pos.x > 256.0 && pos.x < 1160.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal tab menu button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1
+}
+
+fn find_terminal_more_button(ui: &Ui) -> Pos2 {
+    if let Some(entry) = ui_rects(&ui.ctx)
+        .into_iter()
+        .filter(|entry| entry.key == "更多操作")
+        .find(|entry| entry.rect.center().x > 300.0 && entry.rect.center().x < 1100.0)
+    {
+        return entry.rect.center();
+    }
+    ui.labels
+        .iter()
+        .find(|(text, pos)| text == "⋯" && pos.x > 300.0 && pos.x < 1100.0)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing terminal ⋯ button; visible tail: {:?}",
+                ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        })
+        .1
 }
 
 fn ctrl_command() -> Mods {
@@ -227,7 +312,7 @@ fn shared_read_hosts(u: &Ui) -> rusqlite::Connection {
 
 fn expect_busy_write_and_release_reader(u: &mut Ui, action: &str, reader: rusqlite::Connection) {
     let started = std::time::Instant::now();
-    u.left(action);
+    u.click_recorded_last(action);
     let busy = u.has("database is locked") || u.has("database is busy");
     println!(
         "action={action} elapsed_ms={} busy={} dialog_open={}",
@@ -317,14 +402,14 @@ fn r01_multi_instance_merges_unrelated_and_keeps_draft_on_same_row_conflict() {
         },
     );
     b.text("QA-A-from-B");
-    b.left("保存名称");
+    b.click_recorded_last("保存名称");
     let ns = names(&a);
     assert!(
         ns.contains(&"QA-A-from-B".to_string()),
         "B save missing: {ns:?}"
     );
     assert!(!ns.contains(&"QA-A-edited".to_string()));
-    a.left("保存名称");
+    a.click_recorded_last("保存名称");
     assert!(
         a.has("保存名称"),
         "A dialog closed after conflict: draft lost"
@@ -343,7 +428,7 @@ fn r01_multi_instance_merges_unrelated_and_keeps_draft_on_same_row_conflict() {
         ns.contains(&"QA-A-from-B".to_string()) && !ns.contains(&"QA-A-edited".to_string()),
         "{ns:?}"
     );
-    a.left("取消");
+    a.click_recorded_last("取消");
     assert!(a.has("QA-A-from-B") && !a.has("QA-A-edited"));
     assert!(names(&a).contains(&"QA-A-from-B".to_string()));
 }
@@ -369,11 +454,11 @@ fn r01a_repeated_save_of_stale_unchanged_form_never_rolls_back() {
         },
     );
     b.text("QA-new");
-    b.left("保存名称");
+    b.click_recorded_last("保存名称");
     assert_eq!(group_name(&a), "QA-new");
     // The stale unchanged form is submitted three times; none may roll back B.
     for attempt in 0..3 {
-        a.left("保存名称");
+        a.click_recorded_last("保存名称");
         assert_eq!(group_name(&a), "QA-new", "attempt {attempt} rolled back");
         assert!(a.has("另一个实例"), "attempt {attempt} must warn");
         assert!(
@@ -385,7 +470,7 @@ fn r01a_repeated_save_of_stale_unchanged_form_never_rolls_back() {
             "stale draft was not preserved on attempt {attempt}"
         );
     }
-    a.left("取消");
+    a.click_recorded_last("取消");
     assert!(a.has("QA-new"));
     assert_eq!(group_name(&a), "QA-new");
 }
@@ -398,10 +483,10 @@ fn r01a_stale_edit_conflict_preserves_unrelated_new_object() {
     b.run = a.run.clone();
     b.restart();
     // A opens the edit dialog against the original host row.
-    a.left("编辑配置");
+    a.click_host_edit();
     assert!(a.has("编辑 SSH 主机"));
     // B changes the host and also adds an unrelated group.
-    b.left("编辑配置");
+    b.click_host_edit();
     b.left("qa.invalid");
     b.key(
         Key::A,
@@ -412,7 +497,7 @@ fn r01a_stale_edit_conflict_preserves_unrelated_new_object() {
         },
     );
     b.text("new.invalid");
-    b.left("保存修改");
+    b.click_recorded_last("保存修改");
     b.create_group("QA-unrelated");
     let after_b = b.db().load_config().unwrap();
     assert_eq!(after_b.ssh_hosts[0].address, "new.invalid");
@@ -430,7 +515,7 @@ fn r01a_stale_edit_conflict_preserves_unrelated_new_object() {
     );
     a.text("local.invalid");
     for _ in 0..2 {
-        a.left("保存修改");
+        a.click_recorded_last("保存修改");
         assert!(a.has("另一个实例") && a.has("local.invalid"));
         let c = a.db().load_config().unwrap();
         assert_eq!(c.ssh_hosts[0].address, "new.invalid");
@@ -480,7 +565,7 @@ fn r01b_equal_count_member_swap_invalidates_old_delete_confirmation() {
         peer.save_config(&config).unwrap();
         h2.id
     };
-    u.left("删除分组");
+    u.click_recorded_last("删除分组");
     assert!(
         u.visible("取消"),
         "stale confirmation must be rebuilt, not closed"
@@ -499,7 +584,7 @@ fn r01b_equal_count_member_swap_invalidates_old_delete_confirmation() {
         Some(group_id.as_str()),
         "H2 must stay in the group"
     );
-    u.left("取消");
+    u.click_recorded_last("取消");
     let after_cancel = u.db().load_config().unwrap();
     assert_eq!(after_cancel.groups.len(), 1);
     assert_eq!(after_cancel.ssh_hosts.len(), 2);
@@ -528,7 +613,7 @@ fn r01b_new_subgroup_invalidates_confirm_but_unrelated_change_can_rebase() {
         peer.save_config(&config).unwrap();
         child.id
     };
-    u.left("删除分组");
+    u.click_recorded_last("删除分组");
     assert!(u.visible("取消"));
     assert!(u.has("1 个子组、0 个 SSH 主机配置"));
     assert!(u.has("另一个实例"));
@@ -538,7 +623,7 @@ fn r01b_new_subgroup_invalidates_confirm_but_unrelated_change_can_rebase() {
         after.group(&child_id).unwrap().parent_id.as_deref(),
         Some(group_id.as_str())
     );
-    u.left("取消");
+    u.click_recorded_last("取消");
     // Re-open a fresh confirmation; now the peer only adds an unrelated group.
     u.right(u.find("QA-team"));
     u.left("删除分组…");
@@ -552,7 +637,7 @@ fn r01b_new_subgroup_invalidates_confirm_but_unrelated_change_can_rebase() {
         peer.save_config(&config).unwrap();
         other.id
     };
-    u.left("删除分组");
+    u.click_recorded_last("删除分组");
     let after = u.db().load_config().unwrap();
     assert!(
         !after.groups.iter().any(|g| g.id == group_id),
@@ -574,7 +659,7 @@ fn r01b_parent_rename_invalidates_child_delete_confirmation() {
     u.right(u.find("QA-parent"));
     u.left("新建子组…");
     u.text("QA-child");
-    u.left("创建分组");
+    u.click_recorded("创建分组");
     let (parent_id, child_id) = {
         let c = u.db().load_config().unwrap();
         let parent = c.groups.iter().find(|g| g.name == "QA-parent").unwrap();
@@ -591,7 +676,7 @@ fn r01b_parent_rename_invalidates_child_delete_confirmation() {
         .unwrap();
     peer.save_config(&config).unwrap();
     drop(peer);
-    u.left("删除分组");
+    u.click_recorded_last("删除分组");
     assert!(u.visible("取消"));
     assert!(u.has("另一个实例"));
     let after = u.db().load_config().unwrap();
@@ -604,7 +689,7 @@ fn r01b_parent_rename_invalidates_child_delete_confirmation() {
         after.group(&child_id).unwrap().parent_id.as_deref(),
         Some(parent_id.as_str())
     );
-    u.left("取消");
+    u.click_recorded_last("取消");
 }
 
 #[test]
@@ -620,7 +705,7 @@ fn r01c_edit_retry_after_conflict_and_busy_preserves_peer_host() {
     expect_busy_write_and_release_reader(&mut a, "保存名称", reader);
     // Retry the same dialog after the lock is gone: the conflict-reloaded
     // snapshot must include B's host and the rename must be applied on top.
-    a.left("保存名称");
+    a.click_recorded_last("保存名称");
     a.restart();
     let c = a.db().load_config().unwrap();
     println!(
@@ -648,7 +733,7 @@ fn r01c_delete_retry_after_conflict_and_busy_preserves_peer_host() {
     b.add_host("QA-host", "qa.invalid");
     let reader = shared_read_hosts(&a);
     expect_busy_write_and_release_reader(&mut a, "删除分组", reader);
-    a.left("删除分组");
+    a.click_recorded_last("删除分组");
     a.restart();
     let c = a.db().load_config().unwrap();
     println!(
@@ -675,7 +760,7 @@ fn r01c_cancel_after_busy_then_save_an_ssh_group_preserves_peer_host() {
     b.add_host("QA-host", "qa.invalid");
     let reader = shared_read_hosts(&a);
     expect_busy_write_and_release_reader(&mut a, "保存名称", reader);
-    a.left("取消");
+    a.click_recorded_last("取消");
     // The cancelled dialog must not leave the app on an old snapshot/revision pair.
     // M1-01：数据库页面已撤下，这里改用保留的 SSH 分组对话框继续验证。
     a.create_group("QA-other");
@@ -700,14 +785,14 @@ fn r01c_cancel_after_busy_then_save_an_ssh_group_preserves_peer_host() {
 #[test]
 fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
     let mut u = Ui::new(false);
-    u.left("＋ 添加 SSH 主机");
+    u.click_recorded("新建 SSH 连接");
     u.text("legacy");
     let hint = "例如：192.0.2.10 或 api.internal";
     u.left(hint);
     let marker = "FAKE_MARKER_ONLY";
     let uri = "ssh://qa:FAKE_MARKER_ONLY@host.invalid/qa";
     u.text(uri);
-    u.left("保存主机");
+    u.click_recorded("保存主机");
     assert!(u.has("保存主机"), "invalid URI must not close the dialog");
     assert!(u.has("主机地址格式无效"));
     assert!(u
@@ -716,15 +801,15 @@ fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
         .filter(|(s, _)| s.contains("主机地址格式无效"))
         .all(|(s, _)| !s.contains(marker)));
     assert!(u.db().load_config().unwrap().ssh_hosts.is_empty());
-    u.left("取消");
+    u.click_recorded_last("取消");
     // Add a valid SSH host first, then simulate an invalid value written by an older build.
-    u.left("＋ 添加 SSH 主机");
+    u.click_recorded("新建 SSH 连接");
     u.text("legacy");
     u.left(hint);
     u.text("host.internal");
     u.left("例如：dev");
     u.text("dev");
-    u.left("保存主机");
+    u.click_recorded("保存主机");
     let config = u.db().load_config().unwrap();
     assert_eq!(config.ssh_hosts.len(), 1);
     let id = config.ssh_hosts[0].id.clone();
@@ -750,12 +835,12 @@ fn r02_connection_uri_rejected_and_legacy_invalid_host_masked_then_repaired() {
         "legacy host must not be auto-deleted"
     );
     assert!(kept.ssh_hosts[0].address.contains(marker));
-    u.left("编辑配置");
+    u.click_host_edit();
     assert!(u.has("已保存的主机地址格式异常"));
     assert!(!u.has(marker), "legacy secret leaked into the edit form");
     u.left(hint);
     u.text("fixed.internal");
-    u.left("保存修改");
+    u.click_recorded_last("保存修改");
     let fixed = u.db().load_config().unwrap();
     assert_eq!(fixed.ssh_hosts.len(), 1);
     assert_eq!(fixed.ssh_hosts[0].address, "fixed.internal");
@@ -891,7 +976,7 @@ fn r06_delete_conflict_is_explained_before_and_rejected_atomically_in_ui() {
     u.right(u.find("临时"));
     u.left("新建子组…");
     u.text("生产");
-    u.left("创建分组");
+    u.click_recorded("创建分组");
     assert_eq!(u.db().load_config().unwrap().groups.len(), 3);
     u.right(u.find("临时"));
     u.left("删除分组…");
@@ -900,7 +985,7 @@ fn r06_delete_conflict_is_explained_before_and_rejected_atomically_in_ui() {
         "confirm must explain the sibling-name conflict"
     );
     assert!(u.has("「生产」"));
-    u.left("删除分组");
+    u.click_recorded_last("删除分组");
     let c = u.db().load_config().unwrap();
     assert_eq!(
         c.groups.len(),
@@ -918,7 +1003,7 @@ fn r06_delete_conflict_is_explained_before_and_rejected_atomically_in_ui() {
         "confirm dialog stays open after the rejected delete"
     );
     assert!(u.has("无法删除分组"), "rejected delete shows a reason");
-    u.left("取消");
+    u.click_recorded_last("取消");
     assert_eq!(u.db().load_config().unwrap().groups.len(), 3);
 }
 
@@ -981,22 +1066,12 @@ fn r07_long_list_scrolls_and_blank_overlay_does_not_break_scroll_or_rows() {
 #[test]
 fn r08_terminal_more_matches_body_actions_and_tab_menu_stays_reachable() {
     let mut u = Ui::new(true);
-    let more = u
-        .labels
-        .iter()
-        .find(|(s, p)| s == "⋯" && p.x > 256.0 && p.x < 1160.0)
-        .unwrap()
-        .1;
+    let more = find_terminal_more_button(&u);
     u.click(more, Btn::Primary);
     assert!(u.visible("清屏"), "terminal ⋯ must expose body actions");
     assert!(u.has("复制终端"));
     u.esc();
-    let tab_button = u
-        .labels
-        .iter()
-        .find(|(s, p)| s == "页签" && p.x > 256.0 && p.x < 1160.0)
-        .unwrap()
-        .1;
+    let tab_button = find_tab_menu_button(&u);
     u.click(tab_button, Btn::Primary);
     assert!(
         u.has("关闭当前页"),

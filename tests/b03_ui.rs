@@ -6,7 +6,7 @@ use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, P
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use termpier::app::TermPierApp;
+use termpier::app::{widgets, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::credentials::{delete_secret, load_secret};
 use termpier::host_tools::export_safe_config;
@@ -98,6 +98,26 @@ impl Ui {
     fn visible(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label == text)
     }
+    fn rect(&self, key: &str) -> Rect {
+        widgets::recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded rect {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(20).collect::<Vec<_>>()
+            )
+        })
+    }
+    fn click_key(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+    fn click_first_host_connect(&mut self) {
+        let (_, rows, _) = self
+            .app
+            .ssh_overview_geometry()
+            .expect("H5 server overview geometry after saving host");
+        let id = rows.first().expect("saved host row").0.clone();
+        self.click_key(&format!("ssh.host.connect:{id}"));
+    }
     fn click(&mut self, pos: Pos2, button: Btn) {
         self.tick(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -181,8 +201,8 @@ impl Ui {
         self.labels.iter().find_map(|(label, _)| {
             if label.contains('×') && label.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 let mut parts = label.split('×');
-                let c = parts.next()?.parse::<u32>().ok()?;
-                let r = parts.next()?.parse::<u32>().ok()?;
+                let c = parts.next()?.trim().parse::<u32>().ok()?;
+                let r = parts.next()?.trim().parse::<u32>().ok()?;
                 Some((c, r))
             } else {
                 None
@@ -232,7 +252,7 @@ fn scan_files_for_secret(root: &std::path::Path, secret: &str) -> Vec<std::path:
 }
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.click_key("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -242,7 +262,7 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn server_with_password(secret: &str) -> TestSshServer {
@@ -268,7 +288,7 @@ fn p01_only_this_time_secret_not_in_sqlite_export_logs_history_or_ui() {
     let server = server_with_password(&secret);
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "p01-only");
-    u.left("连接…");
+    u.click_first_host_connect();
     u.pump(6, |ui| ui.has("SSH 登录"));
     // Default login is explicitly in-memory and the save checkbox is OFF.
     assert!(u.visible("认证成功后保存到系统凭据库（默认仅本次使用）"));
@@ -334,7 +354,7 @@ fn p01_disabled_system_key_service_still_allows_only_this_time_login_with_explic
     let server = server_with_password(&secret);
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "p01-disabled");
-    u.left("连接…");
+    u.click_first_host_connect();
     // The login dialog checks the key service off the UI thread and explains
     // exactly why only-this-time remains available.
     u.pump(8, |ui| ui.has("系统凭据库不可用") && ui.has("仅本次"));
@@ -397,7 +417,7 @@ fn explicit_opt_in_save_writes_only_keyring_reference_after_success_and_can_be_d
     let server = server_with_password(&secret);
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "p01-saved");
-    u.left("连接…");
+    u.click_first_host_connect();
     u.pump(8, |ui| {
         ui.visible("认证成功后保存到系统凭据库（默认仅本次使用）")
     });

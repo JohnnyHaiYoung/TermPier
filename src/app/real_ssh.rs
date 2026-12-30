@@ -2,6 +2,7 @@
 //! Network ownership stays in crate::ssh worker; this module keeps only
 //! projection state: parsers, statuses, open intents and small login prompts.
 
+use super::icons::{paint_icon, UiIcon, ICON_STROKE};
 use super::real_monitor::{HostMonitorUi, MonitorUiConfig, ProcessSignalDialogUi};
 use super::real_ops::{
     DeleteTaskUi, EditConflictUi, EditorLoadingUi, EditorUi, FsDialogUi, SaveAsUi,
@@ -10,7 +11,12 @@ use super::real_sftp::SftpUiState;
 use super::real_transfer::{
     RemoteClipboardUi, TransferConflictUi, TransferDialogUi, TransferTaskUi,
 };
-use super::widgets::{dialog_footer, ink_on_accent};
+use super::widgets::{
+    box_button, danger_button, dialog_footer_with_status, dialog_frame, dialog_title_bar,
+    ic_button, ic_button_sized, primary_button, record_rect, secondary_button, text_width,
+    truncate_to_width, DIALOG_FOOTER_GAP, DIALOG_FOOTER_HEIGHT, DIALOG_FOOTER_PAD_X,
+    DIALOG_FOOTER_PAD_Y,
+};
 use super::*;
 use crate::credentials::{
     credential_ref, unavailable_fallback_notice, unavailable_notice, CredentialCommand,
@@ -201,12 +207,65 @@ pub enum HostGroupFilter {
     Group(String),
 }
 
+/// GATE-UI-H5-PRE: connection-status filter. Only a real `SshStatus::Connected`
+/// workspace counts as connected; connecting/interrupted/failed/closed states
+/// are all classified as not connected (the UI explains this in its tooltip).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostStatusFilter {
+    #[default]
+    All,
+    Connected,
+    Disconnected,
+}
+
+impl HostStatusFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部状态",
+            Self::Connected => "已连接",
+            Self::Disconnected => "未连接",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+/// One row of real egui geometry for the 7-column H5 server grid.
+/// `host_id` is the stable config id; `row_rect.height()` is the fixed row height.
+#[derive(Clone, Debug)]
+pub(super) struct SshOverviewRowGeometry {
+    pub host_id: String,
+    pub host_name: String,
+    pub selected: bool,
+    pub cells: [egui::Rect; 7],
+    pub row_rect: egui::Rect,
+}
+
 /// Actual cell rectangles from the last rendered server overview. Read-only
 /// diagnostics for geometry tests; cleared whenever the overview is not shown.
 #[derive(Clone, Debug)]
 pub(super) struct SshOverviewGeometry {
-    pub header: [egui::Rect; 6],
-    pub rows: Vec<(String, bool, [egui::Rect; 6])>,
+    pub header: [egui::Rect; 7],
+    pub header_rect: egui::Rect,
+    pub rows: Vec<SshOverviewRowGeometry>,
+}
+
+/// GATE-UI-H5-PRE: the row More/right-click action menu is rendered by ssh.rs
+/// because it must superset the legacy host menu (favorite/tag/forget) without
+/// widening the shared menu model outside this task's write scope.
+#[derive(Clone, Debug)]
+pub(super) struct SshHostMenuUi {
+    pub host_id: String,
+    pub pos: [f32; 2],
+    /// egui pass that opened the menu; the opening click must not be treated as
+    /// an outside click in the same frame.
+    pub opened_pass: u64,
 }
 
 pub(super) struct RealSshUi {
@@ -226,7 +285,9 @@ pub(super) struct RealSshUi {
     pub host_favorites_only: bool,
     pub host_tag_filter: String,
     pub host_group_filter: HostGroupFilter,
+    pub host_status_filter: HostStatusFilter,
     pub ssh_overview_geometry: Option<SshOverviewGeometry>,
+    pub ssh_host_menu: Option<SshHostMenuUi>,
     pub tag_editor: Option<TagEditorUi>,
     pub import_dialog: Option<ImportUi>,
     pub export_dialog: Option<ExportUi>,
@@ -272,7 +333,9 @@ impl Default for RealSshUi {
             host_favorites_only: false,
             host_tag_filter: String::new(),
             host_group_filter: HostGroupFilter::All,
+            host_status_filter: HostStatusFilter::All,
             ssh_overview_geometry: None,
+            ssh_host_menu: None,
             tag_editor: None,
             import_dialog: None,
             export_dialog: None,
@@ -352,6 +415,7 @@ pub(super) fn status_text(status: &SshStatus) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn status_color(p: &Palette, status: &SshStatus) -> Color32 {
     match status {
         SshStatus::Connected => p.ok,
@@ -1128,14 +1192,44 @@ impl TermPierApp {
             HostGroupFilter::Ungrouped => host.group_id.is_none(),
             HostGroupFilter::Group(id) => host.group_id.as_deref() == Some(id.as_str()),
         };
-        group_matches
-            && host_tools::host_matches_filter(
-                &self.config,
-                host,
-                &self.real_ssh.host_search,
-                self.real_ssh.host_favorites_only,
-                Some(&self.real_ssh.host_tag_filter),
-            )
+        let connected = self.ssh_host_is_connected(&host.id);
+        let status_matches = match self.real_ssh.host_status_filter {
+            HostStatusFilter::All => true,
+            HostStatusFilter::Connected => connected,
+            HostStatusFilter::Disconnected => !connected,
+        };
+        if !group_matches || !status_matches {
+            return false;
+        }
+        // Favorites + tag are the existing host_tools filters; query matching
+        // is local and adds the free-form notes field required by the H5 search.
+        if !host_tools::host_matches_filter(
+            &self.config,
+            host,
+            "",
+            self.real_ssh.host_favorites_only,
+            Some(&self.real_ssh.host_tag_filter),
+        ) {
+            return false;
+        }
+        let query = self.real_ssh.host_search.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        let tag_names = self.config.host_tag_names(host);
+        let haystack = format!(
+            "{} {} {} {} {} {}",
+            host.name,
+            host.address,
+            host.username,
+            host.env.label(),
+            tag_names.join(" "),
+            host.notes
+        )
+        .to_lowercase();
+        query
+            .split_whitespace()
+            .all(|token| haystack.contains(token))
     }
 
     pub(super) fn ssh_host_filter_active(&self) -> bool {
@@ -1143,6 +1237,7 @@ impl TermPierApp {
             || self.real_ssh.host_favorites_only
             || !self.real_ssh.host_tag_filter.trim().is_empty()
             || self.real_ssh.host_group_filter != HostGroupFilter::All
+            || self.real_ssh.host_status_filter != HostStatusFilter::All
     }
 
     /// Clear every server-list filter, including the group rail selection.
@@ -1151,6 +1246,7 @@ impl TermPierApp {
         self.real_ssh.host_favorites_only = false;
         self.real_ssh.host_tag_filter.clear();
         self.real_ssh.host_group_filter = HostGroupFilter::All;
+        self.real_ssh.host_status_filter = HostStatusFilter::All;
     }
 
     /// Stable, test/accessibility-friendly key for the current group filter:
@@ -1163,15 +1259,58 @@ impl TermPierApp {
         }
     }
 
+    pub fn ssh_status_filter_key(&self) -> &'static str {
+        self.real_ssh.host_status_filter.key()
+    }
+
+    pub fn ssh_tag_filter(&self) -> Option<&str> {
+        let tag = self.real_ssh.host_tag_filter.trim();
+        if tag.is_empty() {
+            None
+        } else {
+            Some(tag)
+        }
+    }
+
+    pub fn ssh_host_filters_active(&self) -> bool {
+        self.ssh_host_filter_active()
+    }
+
+    pub fn ssh_host_is_connected(&self, host_id: &str) -> bool {
+        self.real_ssh
+            .workspaces
+            .get(host_id)
+            .is_some_and(|ws| matches!(ws.status, SshStatus::Connected))
+    }
+
     /// Real egui cell rectangles (header + each rendered host row) recorded by
-    /// the last overview render. The bool in each row is its selected state.
+    /// the last overview render. Row tuple: (stable host id, name, selected,
+    /// 7 cell slots, full row rect). Row height is `row_rect.height()`.
     pub fn ssh_overview_geometry(
         &self,
-    ) -> Option<([egui::Rect; 6], Vec<(String, bool, [egui::Rect; 6])>)> {
-        self.real_ssh
-            .ssh_overview_geometry
-            .as_ref()
-            .map(|geometry| (geometry.header, geometry.rows.clone()))
+    ) -> Option<(
+        [egui::Rect; 7],
+        Vec<(String, String, bool, [egui::Rect; 7], egui::Rect)>,
+        egui::Rect,
+    )> {
+        self.real_ssh.ssh_overview_geometry.as_ref().map(|g| {
+            (
+                g.header,
+                g.rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.host_id.clone(),
+                            row.host_name.clone(),
+                            row.selected,
+                            row.cells,
+                            row.row_rect,
+                        )
+                    })
+                    .collect(),
+                g.header_rect,
+            )
+        })
     }
 
     fn real_ssh_commit_config(&mut self, updated: ConfigState, context: &str) -> bool {
@@ -2560,8 +2699,10 @@ impl TermPierApp {
         self.dispatch_button_action(&action, Some(target), ctx);
     }
 
-    /// "关闭工作区" header button: dispatch the registered Button-only action
-    /// with the host and generation captured while the button was rendered.
+    /// Registered close-workspace button dispatcher retained for the shared
+    /// workspace.close action (the tab-bar entry now opens the host menu whose
+    /// CloseWorkspace item runs the same generation-checked lifecycle).
+    #[allow(dead_code)]
     fn dispatch_real_close_workspace_button(
         &mut self,
         host_id: &str,
@@ -2857,34 +2998,73 @@ impl TermPierApp {
             }
         }
         if let Some(mut dialog) = self.real_ssh.old_credential_delete.take() {
-            let mut open = true;
             let mut cancel = false;
             let mut confirm = false;
+            let mut close_x = false;
             egui::Window::new("旧凭据仍保存在系统凭据库")
                 .id(Id::new("tp_ssh_old_credential_delete_modal"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
+                .title_bar(false)
+                .frame(dialog_frame(p))
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_max_width(600.0);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("主机：{}（{}）", dialog.host_label, dialog.host_address)).font(font_ui(12.2)));
-                    ui.label(RichText::new(format!("主机 ID：{}", dialog.config_host_id)).font(font_mono(10.6)).color(p.text_muted));
-                    ui.add(egui::Label::new(RichText::new(format!("旧凭据引用：{}", dialog.old_credential_ref)).font(font_mono(10.6))).wrap_mode(egui::TextWrapMode::Wrap));
-                    ui.add(egui::Label::new(RichText::new(format!("新保存凭据引用（不会被删除）：{}", dialog.new_credential_ref)).font(font_mono(10.4)).color(p.text_muted)).wrap_mode(egui::TextWrapMode::Wrap));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("保存新凭据不等于同意删除旧凭据。旧条目仍保留在系统凭据库，只有在此明确确认后才会删除；不会显示、读取或写入任何密码/密钥内容。").font(font_ui(11.0)).color(p.warn));
-                    if let Some(error) = dialog.error.clone() {
-                        ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
-                    }
-                    let (footer_cancel, footer_confirm) =
-                        dialog_footer(ui, p, "确认删除旧凭据", true);
+                    ui.set_width(642.0);
+                    close_x = dialog_title_bar(ui, p, "旧凭据仍保存在系统凭据库");
+                    ssh_dialog_body(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "主机：{}（{}）",
+                                dialog.host_label, dialog.host_address
+                            ))
+                            .font(font_ui(12.2)),
+                        );
+                        ui.label(
+                            RichText::new(format!("主机 ID：{}", dialog.config_host_id))
+                                .font(font_mono(10.6))
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "旧凭据引用：{}",
+                                    dialog.old_credential_ref
+                                ))
+                                .font(font_mono(10.6)),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "新保存凭据引用（不会被删除）：{}",
+                                    dialog.new_credential_ref
+                                ))
+                                .font(font_mono(10.4))
+                                .color(p.text_muted),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("旧条目仍保留在系统凭据库；仅明确确认后才删除，不会读取或写入任何密码/密钥内容。")
+                                .font(font_ui(11.0))
+                                .color(p.warn),
+                        );
+                    });
+                    let status = dialog.error.as_ref().map(|err| sanitize_text(err));
+                    let (footer_cancel, footer_confirm) = dialog_footer_with_status(
+                        ui,
+                        p,
+                        "确认删除旧凭据",
+                        true,
+                        status.as_deref().map(|text| (text, p.danger)),
+                    );
                     cancel = footer_cancel;
                     confirm = footer_confirm;
                 });
-            if !open {
+            if close_x {
                 cancel = true;
             }
             if cancel {
@@ -3012,62 +3192,59 @@ impl TermPierApp {
             }
         }
         if let Some(mut dialog) = self.real_ssh.credential_forget.take() {
-            let mut open = true;
             let mut cancel = false;
             let mut confirm = false;
+            let mut close_x = false;
             egui::Window::new("删除已保存的凭据？")
                 .id(Id::new("tp_ssh_credential_forget_modal"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
+                .title_bar(false)
+                .frame(dialog_frame(p))
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_max_width(560.0);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "主机：{}（{}）",
-                            dialog.host_label, dialog.host_address
-                        ))
-                        .font(font_ui(12.2)),
-                    );
-                    ui.label(
-                        RichText::new(format!("主机 ID：{}", dialog.host_id))
-                            .font(font_mono(10.6))
-                            .color(p.text_muted),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("凭据引用：{}", dialog.credential_ref))
-                                .font(font_mono(10.6)),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "仅删除该系统凭据库条目及配置中的凭据引用；不会显示、读取或写入密码/密钥内容。此操作需明确确认，其他入口照常可用。",
-                        )
-                        .font(font_ui(11.0))
-                        .color(p.warn),
-                    );
-                    if let Some(error) = dialog.error.clone() {
+                    ui.set_width(602.0);
+                    close_x = dialog_title_bar(ui, p, "删除已保存的凭据？");
+                    ssh_dialog_body(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "主机：{}（{}）",
+                                dialog.host_label, dialog.host_address
+                            ))
+                            .font(font_ui(12.2)),
+                        );
+                        ui.label(
+                            RichText::new(format!("主机 ID：{}", dialog.host_id))
+                                .font(font_mono(10.6))
+                                .color(p.text_muted),
+                        );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(sanitize_text(&error))
-                                    .font(font_ui(11.0))
-                                    .color(p.danger),
+                                RichText::new(format!("凭据引用：{}", dialog.credential_ref))
+                                    .font(font_mono(10.6)),
                             )
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
-                    }
-                    let (footer_cancel, footer_confirm) =
-                        dialog_footer(ui, p, "确认删除已保存凭据", true);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("仅删除该系统凭据库条目及配置中的凭据引用；不会显示、读取或写入密码/密钥内容。")
+                                .font(font_ui(11.0))
+                                .color(p.warn),
+                        );
+                    });
+                    let status = dialog.error.as_ref().map(|err| sanitize_text(err));
+                    let (footer_cancel, footer_confirm) = dialog_footer_with_status(
+                        ui,
+                        p,
+                        "确认删除已保存凭据",
+                        true,
+                        status.as_deref().map(|text| (text, p.danger)),
+                    );
                     cancel = footer_cancel;
                     confirm = footer_confirm;
                 });
-            if !open {
+            if close_x {
                 cancel = true;
             }
             if cancel {
@@ -3207,19 +3384,10 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(490.0);
-                            ui.label(
-                                RichText::new("SSH 登录")
-                                    .font(font_bold(20.0))
-                                    .color(p.text),
-                            );
-                            ui.add_space(4.0);
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(532.0);
+                        let close_x = dialog_title_bar(ui, p, "SSH 登录");
+                        ssh_dialog_body(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "{}  ·  {}@{}:{}",
@@ -3235,171 +3403,153 @@ impl TermPierApp {
                                         .font(font_ui(13.0))
                                         .color(p.text),
                                 );
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("取消").clicked() {
-                                        cancel = true;
+                            } else {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("认证方式")
+                                        .font(font_ui(12.0))
+                                        .color(p.text_muted),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for method in AuthMethod::ALL {
+                                        ui.selectable_value(
+                                            &mut prompt.method,
+                                            method,
+                                            method.label(),
+                                        );
                                     }
                                 });
-                                return;
-                            }
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("认证方式（非敏感偏好，可随本次登录更改）")
-                                    .font(font_ui(11.8))
-                                    .color(p.text_muted),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                for method in AuthMethod::ALL {
-                                    ui.selectable_value(
-                                        &mut prompt.method,
-                                        method,
-                                        method.label(),
-                                    );
+                                ui.add_space(8.0);
+                                let mut show_password = false;
+                                match prompt.method {
+                                    AuthMethod::Password => {
+                                        ui.label(
+                                            RichText::new("口令（仅本次使用）")
+                                                .font(font_ui(12.2))
+                                                .color(p.text_muted),
+                                        );
+                                        show_password = true;
+                                    }
+                                    AuthMethod::PublicKey => {
+                                        ui.label(
+                                            RichText::new("私钥文件路径（只保存路径，不保存私钥正文）")
+                                                .font(font_ui(12.2))
+                                                .color(p.text_muted),
+                                        );
+                                        let path_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut prompt.identity_file)
+                                                .hint_text("例如 ~/.ssh/id_ed25519")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if prompt.focus_first {
+                                            path_resp.request_focus();
+                                            prompt.focus_first = false;
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("私钥口令（未加密可留空，仅保存在内存）")
+                                                .font(font_ui(12.2))
+                                                .color(p.text_muted),
+                                        );
+                                        show_password = true;
+                                    }
+                                    AuthMethod::Agent => {
+                                        ui.label(
+                                            RichText::new("使用系统 SSH Agent 中已有身份签名；不导出私钥、不开启转发。")
+                                                .font(font_ui(12.2))
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                    AuthMethod::KeyboardInteractive => {
+                                        ui.label(
+                                            RichText::new("连接后按服务器每一轮提示输入；每轮回复只保存在内存。")
+                                                .font(font_ui(12.2))
+                                                .color(p.text_muted),
+                                        );
+                                    }
                                 }
-                            });
-                            ui.add_space(8.0);
-                            let mut show_password = false;
-                            match prompt.method {
-                                AuthMethod::Password => {
-                                    ui.label(
-                                        RichText::new("口令（仅本次使用；只保存在内存中）")
-                                            .font(font_ui(12.2))
-                                            .color(p.text_muted),
-                                    );
-                                    show_password = true;
-                                }
-                                AuthMethod::PublicKey => {
-                                    ui.label(
-                                        RichText::new("私钥文件路径（配置只保存路径，不保存私钥正文）")
-                                            .font(font_ui(12.2))
-                                            .color(p.text_muted),
-                                    );
-                                    let path_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut prompt.identity_file)
-                                            .hint_text("例如 C:\\Users\\you\\.ssh\\id_ed25519")
+                                if show_password {
+                                    let hint = if prompt.method == AuthMethod::PublicKey {
+                                        "输入私钥口令（可留空）"
+                                    } else {
+                                        "输入 SSH 口令"
+                                    };
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut prompt.password)
+                                            .password(true)
+                                            .hint_text(hint)
                                             .desired_width(f32::INFINITY),
                                     );
-                                    if prompt.focus_first {
-                                        path_resp.request_focus();
+                                    if prompt.focus_first && prompt.method == AuthMethod::Password {
+                                        resp.request_focus();
                                         prompt.focus_first = false;
                                     }
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("私钥口令（未加密可留空；如已加密仅保存在内存中）")
-                                            .font(font_ui(12.2))
-                                            .color(p.text_muted),
-                                    );
-                                    show_password = true;
                                 }
-                                AuthMethod::Agent => {
-                                    ui.label(
-                                        RichText::new("使用系统 SSH Agent 中已有身份签名；不导出私钥、不自动添加身份、不开启 Agent 转发。")
-                                            .font(font_ui(12.2))
-                                            .color(p.text_muted),
-                                    );
-                                }
-                                AuthMethod::KeyboardInteractive => {
-                                    ui.label(
-                                        RichText::new("连接后按服务器每一轮提示输入（例如一次性验证码）；每一轮回复只保存在内存，不保存为凭据。")
-                                            .font(font_ui(12.2))
-                                            .color(p.text_muted),
-                                    );
-                                }
-                            }
-                            if show_password {
-                                let hint = if prompt.method == AuthMethod::PublicKey {
-                                    "输入私钥口令（可留空）"
-                                } else {
-                                    "输入 SSH 口令"
-                                };
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut prompt.password)
-                                        .password(true)
-                                        .hint_text(hint)
-                                        .desired_width(f32::INFINITY),
+                                ui.add_space(6.0);
+                                let supports_save = matches!(
+                                    prompt.method,
+                                    AuthMethod::Password | AuthMethod::PublicKey
                                 );
-                                if prompt.focus_first && prompt.method == AuthMethod::Password {
-                                    resp.request_focus();
-                                    prompt.focus_first = false;
-                                }
-                            }
-                            ui.add_space(6.0);
-                            let supports_save = matches!(
-                                prompt.method,
-                                AuthMethod::Password | AuthMethod::PublicKey
-                            );
-                            match &cred_status {
-                                Some(Ok(())) => {
-                                    if supports_save {
-                                        ui.checkbox(
-                                            &mut prompt.save_secret,
-                                            "认证成功后保存到系统凭据库（默认仅本次使用）",
-                                        );
+                                match &cred_status {
+                                    Some(Ok(())) => {
+                                        if supports_save {
+                                            ui.checkbox(
+                                                &mut prompt.save_secret,
+                                                "认证成功后保存到系统凭据库（默认仅本次使用）",
+                                            );
+                                        }
+                                    }
+                                    Some(Err(reason)) => {
+                                        prompt.save_secret = false;
                                         ui.label(
-                                            RichText::new("只有你勾选且认证成功后才写入系统凭据库；动态验证码/键盘交互回复永不保存。")
-                                                .font(font_ui(11.4))
+                                            RichText::new(format!(
+                                                "⚠ {}",
+                                                unavailable_notice(&reason)
+                                            ))
+                                            .font(font_ui(11.8))
+                                            .color(p.warn),
+                                        );
+                                    }
+                                    None => {
+                                        prompt.save_secret = false;
+                                        ui.label(
+                                            RichText::new("正在后台检查系统凭据库可用性…")
+                                                .font(font_ui(11.6))
                                                 .color(p.text_faint),
                                         );
                                     }
                                 }
-                                Some(Err(reason)) => {
-                                    prompt.save_secret = false;
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "⚠ {}",
-                                            unavailable_notice(&reason)
-                                        ))
-                                        .font(font_ui(11.8))
-                                        .color(p.warn),
-                                    );
-                                }
-                                None => {
-                                    prompt.save_secret = false;
-                                    ui.label(
-                                        RichText::new("正在后台检查系统凭据库可用性…")
-                                            .font(font_ui(11.6))
-                                            .color(p.text_faint),
-                                    );
-                                }
                             }
-                            if let Some(err) = &prompt.error {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
-                                        .font(font_ui(12.0))
-                                        .color(p.danger),
-                                );
+                        });
+                        if prompt.loading {
+                            let (footer_cancel, _) =
+                                ssh_dialog_footer_custom(ui, p, "取消", None, None);
+                            if close_x || footer_cancel {
+                                cancel = true;
                             }
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("连接").color(ink_on_accent(p)),
-                                        )
-                                        .fill(p.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    submit = true;
-                                }
-                                if ui.button("取消").clicked() {
-                                    cancel = true;
-                                }
-                                ui.label(
-                                    RichText::new("仅本次默认；凭据不写配置/日志/历史。")
-                                        .font(font_ui(11.4))
-                                        .color(p.text_faint),
-                                );
-                            });
+                        } else {
+                            let status = prompt.error.as_ref().map(|err| sanitize_text(err));
+                            let (footer_cancel, footer_submit) = dialog_footer_with_status(
+                                ui,
+                                p,
+                                "连接",
+                                false,
+                                status.as_deref().map(|text| (text, p.danger)),
+                            );
+                            if close_x || footer_cancel {
+                                cancel = true;
+                            }
+                            if footer_submit {
+                                submit = true;
+                            }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 && !self.ime_composing
                                 && !self.ime_commit_this_frame
                             {
                                 submit = true;
                             }
-                        });
+                        }
+                    });
                 });
             if prompt.method != previous_method {
                 if let Some(request_id) = prompt.credential_request.take() {
@@ -3440,18 +3590,10 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(500.0);
-                            ui.label(
-                                RichText::new("键盘交互认证")
-                                    .font(font_bold(20.0))
-                                    .color(p.text),
-                            );
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(542.0);
+                        let close_x = dialog_title_bar(ui, p, "键盘交互认证");
+                        ssh_dialog_body(ui, |ui| {
                             if !prompt.name.is_empty() {
                                 ui.label(
                                     RichText::new(&prompt.name)
@@ -3470,9 +3612,7 @@ impl TermPierApp {
                             for index in 0..prompt.prompts.len() {
                                 let (text, echo) = &prompt.prompts[index];
                                 ui.label(
-                                    RichText::new(text)
-                                        .font(font_ui(12.2))
-                                        .color(p.text_muted),
+                                    RichText::new(text).font(font_ui(12.2)).color(p.text_muted),
                                 );
                                 let answer = egui::TextEdit::singleline(&mut prompt.answers[index]);
                                 let answer = if *echo { answer } else { answer.password(true) };
@@ -3484,34 +3624,31 @@ impl TermPierApp {
                             }
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("本轮回复只保存在内存并立即清零；不会写入系统凭据库、配置、日志或历史。取消后本次登录终止。")
+                                RichText::new("本轮回复仅保存在内存，不会写入配置或日志。")
                                     .font(font_ui(11.6))
                                     .color(p.text_faint),
                             );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("发送本轮回复").color(ink_on_accent(p)),
-                                        )
-                                        .fill(p.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    submit = true;
-                                }
-                                if ui.button("取消登录").clicked() {
-                                    cancel = true;
-                                }
-                            });
-                            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                && !self.ime_composing
-                                && !self.ime_commit_this_frame
-                            {
-                                submit = true;
-                            }
                         });
+                        let (footer_cancel, footer_submit) = ssh_dialog_footer_custom(
+                            ui,
+                            p,
+                            "取消登录",
+                            Some(("发送本轮回复", false)),
+                            None,
+                        );
+                        if close_x || footer_cancel {
+                            cancel = true;
+                        }
+                        if footer_submit {
+                            submit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !self.ime_composing
+                            && !self.ime_commit_this_frame
+                        {
+                            submit = true;
+                        }
+                    });
                 });
             if submit {
                 let responses: Vec<zeroize::Zeroizing<String>> = prompt
@@ -3547,23 +3684,18 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(500.0);
-                            ui.label(
-                                RichText::new(if prompt.changed {
-                                    "⚠ 主机密钥已变化"
-                                } else {
-                                    "首次连接：确认主机密钥"
-                                })
-                                .font(font_bold(20.0))
-                                .color(if prompt.changed { p.danger } else { p.text }),
-                            );
-                            ui.add_space(6.0);
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(542.0);
+                        let close_x = dialog_title_bar(
+                            ui,
+                            p,
+                            if prompt.changed {
+                                "主机密钥已变化"
+                            } else {
+                                "首次连接：确认主机密钥"
+                            },
+                        );
+                        ssh_dialog_body(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("{}:{}", prompt.host, prompt.port))
                                     .font(font_mono(13.0))
@@ -3583,7 +3715,7 @@ impl TermPierApp {
                             if prompt.changed {
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("这与本地信任记录中的指纹不同，连接已停止。只有你确认这是预期的服务器密钥变化后才更新信任记录；否则请拒绝。")
+                                    RichText::new("指纹与本地信任记录不同，连接已停止。仅确认这是预期的密钥变化后才信任。")
                                         .font(font_ui(12.2))
                                         .color(p.danger),
                                 );
@@ -3597,34 +3729,31 @@ impl TermPierApp {
                             } else {
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("接受后会把该指纹保存在本地 known_hosts 表中（独立于配置快照）。")
+                                    RichText::new("接受后会把该指纹保存在本地 known_hosts 表中。")
                                         .font(font_ui(12.0))
                                         .color(p.text_muted),
                                 );
                             }
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(if prompt.changed {
-                                                "信任新密钥并继续"
-                                            } else {
-                                                "接受并继续"
-                                            })
-                                            .color(ink_on_accent(p)),
-                                        )
-                                        .fill(p.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    decision = Some(true);
-                                }
-                                if ui.button("拒绝并取消连接").clicked() {
-                                    decision = Some(false);
-                                }
-                            });
                         });
+                        let accept_label = if prompt.changed {
+                            "信任新密钥并继续"
+                        } else {
+                            "接受并继续"
+                        };
+                        let (footer_reject, footer_accept) = ssh_dialog_footer_custom(
+                            ui,
+                            p,
+                            "拒绝并取消连接",
+                            Some((accept_label, false)),
+                            None,
+                        );
+                        if footer_accept {
+                            decision = Some(true);
+                        }
+                        if footer_reject || close_x {
+                            decision = Some(false);
+                        }
+                    });
                 });
             match decision {
                 Some(true) => {
@@ -3717,48 +3846,31 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(430.0);
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(472.0);
+                        let close_x = dialog_title_bar(ui, p, "编辑标签");
+                        ssh_dialog_body(ui, |ui| {
                             ui.label(
-                                RichText::new("编辑标签")
-                                    .font(font_bold(20.0))
-                                    .color(p.text),
+                                RichText::new("逗号分隔的本地非敏感标签，仅用于搜索与筛选。")
+                                    .font(font_ui(12.0))
+                                    .color(p.text_muted),
                             );
-                            ui.label(
-                                RichText::new(
-                                    "标签仅作为本地非敏感元数据，用逗号分隔；用于搜索/标签筛选。",
-                                )
-                                .font(font_ui(12.0))
-                                .color(p.text_muted),
-                            );
+                            ui.add_space(6.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut editor.text)
                                     .hint_text("例如：生产, 华东")
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("保存标签").color(ink_on_accent(p)),
-                                        )
-                                        .fill(p.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    save = true;
-                                }
-                                if ui.button("取消").clicked() {
-                                    cancel = true;
-                                }
-                            });
                         });
+                        let (footer_cancel, footer_save) =
+                            dialog_footer_with_status(ui, p, "保存标签", false, None);
+                        if close_x || footer_cancel {
+                            cancel = true;
+                        }
+                        if footer_save {
+                            save = true;
+                        }
+                    });
                 });
             if save {
                 let tags = host_tools::normalize_tags(&editor.text);
@@ -3789,16 +3901,13 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(640.0);
-                            ui.label(RichText::new("导入 SSH 配置（先预览，再确认）").font(font_bold(20.0)).color(p.text));
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(682.0);
+                        let close_x =
+                            dialog_title_bar(ui, p, "导入 SSH 配置（先预览，再确认）");
+                        ssh_dialog_body(ui, |ui| {
                             ui.label(
-                                RichText::new("只识别明确的 Host / HostName / Port / User / IdentityFile；不执行任何外部命令，不读取或保存私钥正文。通配/否定 Host、ProxyCommand/Include 等会列入跳过项。")
+                                RichText::new("仅解析 Host / HostName / Port / User / IdentityFile；不执行命令，不读取或保存私钥正文。通配/否定 Host、ProxyCommand/Include 等列入跳过项。")
                                     .font(font_ui(12.0))
                                     .color(p.text_muted),
                             );
@@ -3810,39 +3919,18 @@ impl TermPierApp {
                                     .desired_width(f32::INFINITY)
                                     .font(font_mono(12.0)),
                             );
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("解析预览").clicked() {
+                            let has_items = dialog
+                                .preview
+                                .as_ref()
+                                .is_some_and(|preview| !preview.items.is_empty());
+                            if has_items {
+                                ui.add_space(6.0);
+                                if box_button(ui, p, "解析预览").clicked() {
                                     parse_clicked = true;
                                 }
-                                if let Some(preview) = &dialog.preview {
-                                    if !preview.items.is_empty()
-                                        && ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!("确认导入 {} 项", preview.items.len()))
-                                                        .color(ink_on_accent(p)),
-                                                )
-                                                .fill(p.accent),
-                                            )
-                                            .clicked()
-                                    {
-                                        apply_clicked = true;
-                                    }
-                                }
-                                if ui.button("关闭").clicked() {
-                                    cancel = true;
-                                }
-                            });
-                            if let Some(err) = &dialog.error {
-                                ui.label(
-                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
-                                        .font(font_ui(12.0))
-                                        .color(p.danger),
-                                );
                             }
                             if let Some(preview) = &dialog.preview {
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(format!(
                                         "解析结果：将导入 {} 项，跳过 {} 项",
@@ -3886,6 +3974,32 @@ impl TermPierApp {
                                 });
                             }
                         });
+                        let import_count = dialog.preview.as_ref().map(|preview| preview.items.len());
+                        let confirm_is_apply = import_count.is_some_and(|count| count > 0);
+                        let confirm_label = if confirm_is_apply {
+                            format!("确认导入 {} 项", import_count.unwrap_or(0))
+                        } else {
+                            "解析预览".to_string()
+                        };
+                        let status = dialog.error.as_ref().map(|err| sanitize_text(err));
+                        let (footer_cancel, footer_confirm) = dialog_footer_with_status(
+                            ui,
+                            p,
+                            &confirm_label,
+                            false,
+                            status.as_deref().map(|text| (text, p.danger)),
+                        );
+                        if close_x || footer_cancel {
+                            cancel = true;
+                        }
+                        if footer_confirm {
+                            if confirm_is_apply {
+                                apply_clicked = true;
+                            } else {
+                                parse_clicked = true;
+                            }
+                        }
+                    });
                 });
             let mut keep_dialog = true;
             if parse_clicked {
@@ -3935,51 +4049,50 @@ impl TermPierApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0, p.border_strong))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(560.0);
-                            ui.label(RichText::new("导出安全配置").font(font_bold(20.0)).color(p.text));
+                    dialog_frame(p).show(ui, |ui| {
+                        ui.set_width(602.0);
+                        let close_x = dialog_title_bar(ui, p, "导出安全配置");
+                        ssh_dialog_body(ui, |ui| {
                             ui.label(
-                                RichText::new("格式：termpier-safe-export JSON（version 1），包含主机、分组、数据库配置的非敏感字段。默认不含密码、私钥正文、一次性验证码、系统凭据库内容或凭据引用。")
+                                RichText::new("termpier-safe-export JSON（version 1）仅导出非敏感配置；不含密码、私钥正文、验证码或凭据引用。")
                                     .font(font_ui(12.2))
                                     .color(p.text_muted),
                             );
                             ui.label(
-                                RichText::new("⚠ 地址、用户名、主机名与私钥文件路径也可能敏感；请确认保存到受控位置，不要公开分享。")
+                                RichText::new("地址、用户名、主机名与私钥文件路径也可能敏感，请保存到受控位置。")
                                     .font(font_ui(12.2))
                                     .color(p.warn),
                             );
                             ui.add_space(6.0);
-                            ui.label(RichText::new("导出文件路径").font(font_ui(11.8)).color(p.text_muted));
-                            ui.add(egui::TextEdit::singleline(&mut dialog.path).desired_width(f32::INFINITY));
-                            ui.checkbox(&mut dialog.ack, "我已了解地址等元数据也可能敏感，确认导出到该文件");
-                            if let Some(err) = &dialog.error {
-                                ui.label(
-                                    RichText::new(format!("⚠ {}", sanitize_text(err)))
-                                        .font(font_ui(12.0))
-                                        .color(p.danger),
-                                );
-                            }
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("确认导出到文件").color(ink_on_accent(p)))
-                                            .fill(p.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    confirm = true;
-                                }
-                                if ui.button("取消").clicked() {
-                                    cancel = true;
-                                }
-                            });
+                            ui.label(
+                                RichText::new("导出文件路径")
+                                    .font(font_ui(12.0))
+                                    .color(p.text_muted),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.path)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(
+                                &mut dialog.ack,
+                                "我已了解地址等元数据也可能敏感，确认导出到该文件",
+                            );
                         });
+                        let status = dialog.error.as_ref().map(|err| sanitize_text(err));
+                        let (footer_cancel, footer_confirm) = dialog_footer_with_status(
+                            ui,
+                            p,
+                            "确认导出到文件",
+                            false,
+                            status.as_deref().map(|text| (text, p.danger)),
+                        );
+                        if close_x || footer_cancel {
+                            cancel = true;
+                        }
+                        if footer_confirm {
+                            confirm = true;
+                        }
+                    });
                 });
             let mut keep_dialog = true;
             if confirm {
@@ -4013,6 +4126,7 @@ impl TermPierApp {
         self.show_real_transfer_modals(ctx, p);
         self.show_real_ops_modals(ctx, p);
         self.show_real_monitor_modals(ctx, p);
+        self.show_ssh_host_actions_menu(ctx, p);
     }
 
     // ------------------------------------------------------- real SSH panels
@@ -4053,13 +4167,14 @@ impl TermPierApp {
         let Some(runtime_ws) = self.runtime.workspace(host_id).cloned() else {
             return;
         };
-        let header_h = 36.0_f32;
+        let header_h = 44.0_f32;
         let header_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + header_h));
+        record_rect(ui, "terminal.tabbar", header_rect);
         ui.painter().rect_filled(header_rect, 0.0, p.panel);
         ui.painter().hline(
             header_rect.x_range(),
             header_rect.bottom() - 0.5,
-            Stroke::new(1.0, p.border),
+            Stroke::new(1.0, p.line),
         );
         let mut switch_to: Option<String> = None;
         let mut close_term: Option<(String, u64)> = None;
@@ -4067,95 +4182,182 @@ impl TermPierApp {
         let mut reconnect = false;
         let mut retry_open: Option<u64> = None;
         let mut independent = false;
-        let mut close_workspace_button = false;
+        let mut menu_request: Option<(MenuTarget, [f32; 2])> = None;
+        let active_size = runtime_ws
+            .active_terminal()
+            .map(|t| (t.cols, t.rows))
+            .filter(|(cols, rows)| *cols > 0 && *rows > 0);
+        let connected_header = matches!(meta.status, SshStatus::Connected);
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(header_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(header_rect);
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(status_text(&meta.status))
-                        .font(font_bold(11.8))
-                        .color(status_color(p, &meta.status)),
-                );
-                ui.label(
-                    RichText::new(format!("· 代际 {}", meta.generation))
-                        .font(font_ui(10.8))
-                        .color(p.text_faint),
-                );
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
                 for terminal in &runtime_ws.terminals {
                     let active =
                         runtime_ws.active_terminal.as_deref() == Some(terminal.id.as_str());
-                    let btn = egui::Button::new(RichText::new(&terminal.title).font(if active {
-                        font_bold(12.2)
+                    let title_font = if active {
+                        font_bold(13.0)
                     } else {
-                        font_ui(12.2)
-                    }))
-                    .frame(false)
-                    .fill(if active { p.surface2 } else { p.panel });
-                    if ui.add(btn).clicked() {
-                        switch_to = Some(terminal.id.clone());
+                        font_ui(13.0)
+                    };
+                    let shown_title =
+                        truncate_to_width(ui, &terminal.title, title_font.clone(), 180.0);
+                    let title_w = text_width(ui, &shown_title, title_font.clone());
+                    let tab_w = 82.0 + title_w;
+                    let (tab_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(tab_w, header_h), Sense::hover());
+                    let close_side = 25.0_f32;
+                    let close_rect = Rect::from_min_size(
+                        pos2(
+                            tab_rect.right() - 1.0 - 5.0 - close_side,
+                            tab_rect.top() + (header_h - close_side) * 0.5,
+                        ),
+                        Vec2::splat(close_side),
+                    );
+                    let main_rect = Rect::from_min_max(
+                        tab_rect.min,
+                        pos2(close_rect.left() - 1.0, tab_rect.bottom()),
+                    );
+                    let tab_resp = ui.interact(
+                        main_rect,
+                        Id::new(("tp_real_terminal_tab", host_id, terminal.id.as_str())),
+                        Sense::click(),
+                    );
+                    if active {
+                        ui.painter().rect_filled(tab_rect, 0.0, p.terminal_bg);
+                    } else if tab_resp.hovered() {
+                        ui.painter().rect_filled(tab_rect, 0.0, p.hover);
+                    } else {
+                        ui.painter().rect_filled(tab_rect, 0.0, p.panel);
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("×").font(font_ui(13.0)))
-                                .frame(false)
-                                .min_size(Vec2::new(22.0, 22.0)),
-                        )
-                        .on_hover_text("关闭此终端（只关闭它自己的通道）")
-                        .clicked()
-                    {
+                    ui.painter().vline(
+                        tab_rect.right() - 0.5,
+                        tab_rect.y_range(),
+                        Stroke::new(1.0, p.soft),
+                    );
+                    if active {
+                        let underline =
+                            Rect::from_min_size(tab_rect.min, Vec2::new(tab_rect.width(), 2.0));
+                        ui.painter().rect_filled(underline, 0.0, p.accent);
+                        record_rect(
+                            ui,
+                            format!("terminal.tab.underline:{}", terminal.id),
+                            underline,
+                        );
+                    }
+                    let icon_rect = Rect::from_center_size(
+                        pos2(tab_rect.left() + 16.0 + 8.0, tab_rect.center().y),
+                        Vec2::splat(16.0),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        icon_rect,
+                        UiIcon::Term,
+                        if active { p.blue } else { p.muted },
+                        ICON_STROKE,
+                    );
+                    ui.painter().text(
+                        pos2(icon_rect.right() + 8.0, tab_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        shown_title,
+                        title_font,
+                        if active { p.text } else { p.text_muted },
+                    );
+                    record_rect(ui, format!("terminal.tab:{}", terminal.id), tab_rect);
+                    if active {
+                        record_rect(ui, "terminal.tab.active", tab_rect);
+                    } else {
+                        record_rect(ui, "terminal.tab.inactive", tab_rect);
+                    }
+                    let close_label = format!("关闭 {}", terminal.title);
+                    let mut close_clicked = false;
+                    // Use an explicit child Ui for the 25px close slot without
+                    // allocating in the tab-strip parent (the next tab/+ must
+                    // stay at the real end of the previous tab).
+                    let mut close_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(close_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    let close = ic_button_sized(
+                        &mut close_ui,
+                        p,
+                        UiIcon::X,
+                        &close_label,
+                        false,
+                        close_side,
+                    );
+                    record_rect(
+                        &close_ui,
+                        format!("terminal.tab.close:{}", terminal.id),
+                        close.rect,
+                    );
+                    if close.clicked() {
+                        close_clicked = true;
+                    }
+                    if close_clicked {
                         close_term = Some((terminal.id.clone(), meta.generation));
+                    } else if tab_resp.clicked() {
+                        switch_to = Some(terminal.id.clone());
+                    } else if tab_resp.secondary_clicked() {
+                        let pos = tab_resp
+                            .interact_pointer_pos()
+                            .map(|pos| [pos.x, pos.y])
+                            .unwrap_or([tab_rect.left(), tab_rect.bottom()]);
+                        menu_request = Some((
+                            MenuTarget::SshHostRow {
+                                id: host_id.to_string(),
+                            },
+                            pos,
+                        ));
                     }
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("＋").font(font_bold(14.0)))
-                            .frame(false)
-                            .min_size(Vec2::new(26.0, 26.0)),
-                    )
-                    .on_hover_text("复制终端：在同一条已认证 SSH 连接上开新的 PTY+Shell")
-                    .clicked()
-                {
-                    new_terminal = Some(meta.generation);
+                if connected_header {
+                    ui.add_space(3.0);
+                    let plus = ic_button_sized(ui, p, UiIcon::Plus, "复制终端", false, 28.0);
+                    record_rect(ui, "terminal.tab.new", plus.rect);
+                    if plus.clicked() {
+                        new_terminal = Some(meta.generation);
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if ui
-                        .button("关闭工作区")
-                        .on_hover_text(
-                            "关闭此 SSH 工作区并取消其所属后台任务；其他工作区不受影响。",
-                        )
-                        .clicked()
-                    {
-                        close_workspace_button = true;
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                    ui.add_space(8.0);
+                    let more = ic_button(ui, p, UiIcon::More, "终端标签菜单", false);
+                    record_rect(ui, "terminal.tabs.menu", more.rect);
+                    if more.clicked() {
+                        menu_request = Some((
+                            MenuTarget::SshHostRow {
+                                id: host_id.to_string(),
+                            },
+                            [more.rect.left(), more.rect.bottom() + 2.0],
+                        ));
                     }
-                    match meta.status {
+                    if let Some((cols, rows)) = active_size {
+                        let size = ui.label(
+                            RichText::new(format!("{cols} × {rows}"))
+                                .font(font_mono(12.0))
+                                .color(p.faint),
+                        );
+                        record_rect(ui, "terminal.tabs.size", size.rect);
+                    }
+                    if matches!(
+                        meta.status,
                         SshStatus::Interrupted { .. }
-                        | SshStatus::Failed { .. }
-                        | SshStatus::Closed => {
-                            if ui.button("重连 / 重新登录").clicked() {
-                                reconnect = true;
-                            }
-                        }
-                        _ => {
-                            ui.label(
-                                RichText::new("真实 SSH · xterm-256color")
-                                    .font(font_ui(10.6))
-                                    .color(p.text_faint),
-                            );
-                        }
+                            | SshStatus::Failed { .. }
+                            | SshStatus::Closed
+                    ) && box_button(ui, p, "重连 / 重新登录").clicked()
+                    {
+                        reconnect = true;
                     }
                 });
             },
         );
-        if close_workspace_button {
-            self.dispatch_real_close_workspace_button(host_id, meta.generation, ui.ctx());
-            return;
+        if let Some((target, pos)) = menu_request {
+            self.open_menu(target, pos);
         }
         if let Some(term_id) = switch_to {
             if let Some(ws) = self.runtime.workspace_mut(host_id) {
@@ -4517,4 +4719,88 @@ impl TermPierApp {
             }
         }
     }
+}
+
+// ------------------------------------------------- real SSH modal H5 helpers
+
+/// H5 modal body padding: 17px top, 21px sides, 20px bottom.
+fn ssh_dialog_body<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(Margin {
+            left: 21,
+            right: 21,
+            top: 17,
+            bottom: 20,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// H5 modal footer with the same geometry as widgets::dialog_footer_with_status,
+/// but allowing a custom cancel label (e.g. host-key "拒绝并取消连接") and an
+/// optional primary action (auth loading is cancel-only). Returns
+/// (cancelled, confirmed).
+fn ssh_dialog_footer_custom(
+    ui: &mut Ui,
+    p: &Palette,
+    cancel_label: &str,
+    confirm: Option<(&str, bool)>,
+    status: Option<(&str, Color32)>,
+) -> (bool, bool) {
+    let width = ui.available_width();
+    let (row_rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, DIALOG_FOOTER_HEIGHT), Sense::hover());
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        row_rect.top() + 0.5,
+        Stroke::new(1.0, p.line),
+    );
+    let inner = Rect::from_min_max(
+        pos2(
+            row_rect.left() + DIALOG_FOOTER_PAD_X,
+            row_rect.top() + DIALOG_FOOTER_PAD_Y,
+        ),
+        pos2(
+            row_rect.right() - DIALOG_FOOTER_PAD_X,
+            row_rect.bottom() - DIALOG_FOOTER_PAD_Y,
+        ),
+    );
+    if let Some((text, color)) = status {
+        let max_w = (inner.width() - 140.0).max(1.0);
+        let shown = truncate_to_width(ui, text, font_ui(12.0), max_w);
+        ui.painter().text(
+            pos2(inner.left(), inner.center().y),
+            Align2::LEFT_CENTER,
+            shown,
+            font_ui(12.0),
+            color,
+        );
+    }
+    let mut cancel = false;
+    let mut confirmed = false;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = DIALOG_FOOTER_GAP;
+            if let Some((label, danger)) = confirm {
+                let r = if danger {
+                    danger_button(ui, p, label)
+                } else {
+                    primary_button(ui, p, label)
+                };
+                if r.clicked() {
+                    confirmed = true;
+                }
+            }
+            if secondary_button(ui, p, cancel_label).clicked() {
+                cancel = true;
+            }
+        },
+    );
+    (cancel, confirmed)
 }

@@ -8,6 +8,7 @@
 use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::{default_application_shortcuts, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::actions::{ActionId, ActionResultKind, ActionTrigger};
@@ -79,20 +80,6 @@ impl Ui {
         }
     }
 
-    fn find_exact(&self, name: &str) -> Pos2 {
-        self.labels
-            .iter()
-            .rev()
-            .find(|(text, _)| text == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing exact label {name}; visible tail: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1
-    }
-
     fn has(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label.contains(text))
     }
@@ -117,52 +104,40 @@ impl Ui {
         self.settle();
     }
 
-    fn left_exact(&mut self, name: &str) {
-        let pos = self.find_exact(name);
+    /// Stable H5 geometry/key locator for icon-only and standard controls.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
         self.click(pos, Btn::Primary);
     }
 
-    /// Click a control (e.g. the row's `+`) on the same visual line as the
-    /// Chinese action-name label. H5 rows no longer expose action ids or
-    /// per-row TextEdits.
-    fn click_row_control(&mut self, row_label: &str, control: &str) {
-        let row = self.find_exact(row_label);
-        let pos = self
-            .labels
-            .iter()
-            .rev()
-            .find(|(text, pos)| text == control && (pos.y - row.y).abs() < 18.0 && pos.x > row.x)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing row control {control} for {row_label}; visible: {:?}",
-                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(pos, Btn::Primary);
+    fn open_settings(&mut self) {
+        self.click_recorded("设置");
+        assert!(
+            self.app.settings_draft().is_some(),
+            "top-bar settings gear must open the settings modal"
+        );
     }
 
-    /// Click the inline × immediately to the right of a binding pill.
+    /// Click the 32x32 frameless vector + via its recorded action-row key.
+    fn click_add_shortcut(&mut self, action_label: &str) {
+        self.click_recorded(&format!("gate.settings.shortcut.add.{action_label}"));
+    }
+
+    /// Click the inline 14px vector x via the accessible control record.
     fn click_delete_for_binding(&mut self, binding: &str) {
-        let key = self.find_exact(binding);
-        let pos = self
-            .labels
-            .iter()
-            .filter(|(text, pos)| text == "×" && (pos.y - key.y).abs() < 16.0 && pos.x > key.x)
-            .min_by(|(_, a), (_, b)| {
-                (a.x - key.x)
-                    .abs()
-                    .partial_cmp(&(b.x - key.x).abs())
-                    .unwrap()
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing inline × for binding {binding}; visible: {:?}",
-                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(pos, Btn::Primary);
+        self.click_recorded(&format!("删除绑定 {binding}"));
     }
 
     fn key(&mut self, key: Key, modifiers: Mods) {
@@ -186,7 +161,7 @@ impl Ui {
         if self.visible("打开设置") {
             return;
         }
-        self.left_exact("快捷键");
+        self.click_recorded("gate.settings.nav.shortcuts");
         assert!(
             self.visible("打开设置"),
             "H5 shortcut page did not open; tail: {:?}",
@@ -382,7 +357,7 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     let mut ui = Ui::new(run.clone());
     let settings_id = id("settings.open");
 
-    ui.left_exact("设置");
+    ui.open_settings();
     assert!(ui.visible("保存"));
     ui.reveal_shortcuts();
     assert!(
@@ -428,7 +403,7 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     // The trailing + starts capture; the displayed text tells the user how
     // to cancel with Esc. Pressing the actual chord adds an enabled capsule
     // to the same draft and clears capture.
-    ui.click_row_control("打开设置", "+");
+    ui.click_add_shortcut("打开设置");
     assert!(ui.visible("按下新快捷键… Esc 取消"));
     ui.key(Key::K, ctrl_shift_command());
     assert!(ui.visible("Ctrl+Shift+K"));
@@ -449,7 +424,7 @@ fn settings_window_edits_a_shortcut_saves_it_and_the_saved_binding_drives_the_re
     assert_eq!(ui.app.effective_shortcut_settings(), &defaults);
     assert_eq!(persisted_shortcuts(&run), None);
 
-    ui.left_exact("保存");
+    ui.click_recorded("保存");
     assert!(ui.app.settings_draft().is_none());
     assert!(ui.has("设置已保存并应用"));
     let saved = ui.app.effective_shortcut_settings().clone();
@@ -504,12 +479,12 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
     let defaults = default_application_shortcuts(Platform::current());
     let mut ui = Ui::new(run.clone());
 
-    ui.left_exact("设置");
+    ui.open_settings();
     ui.reveal_shortcuts();
 
     // ---- H5 capture rejects a chord already owned by another action before
     // it can enter the shared draft. Only Chinese action names are shown.
-    ui.click_row_control("复制终端所选文本", "+");
+    ui.click_add_shortcut("复制终端所选文本");
     assert!(ui.visible("按下新快捷键… Esc 取消"));
     ui.key(Key::T, ctrl_shift_command());
     assert!(
@@ -543,7 +518,7 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
 
     // ---- H5 capture rejects a platform-illegal plain letter immediately,
     // keeping the existing Ctrl+, binding and draft intact.
-    ui.click_row_control("打开设置", "+");
+    ui.click_add_shortcut("打开设置");
     assert!(ui.visible("按下新快捷键… Esc 取消"));
     ui.key(Key::K, Mods::default());
     assert!(
@@ -571,7 +546,7 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
 
     // ---- A subsequent valid capture clears the old error and adds only to
     // the draft; cancelling the window discards it and restores saved bindings.
-    ui.click_row_control("打开设置", "+");
+    ui.click_add_shortcut("打开设置");
     ui.key(Key::K, ctrl_shift_command());
     assert!(ui.visible("Ctrl+Shift+K"));
     assert!(!ui.has("不符合当前平台规则"));
@@ -599,7 +574,7 @@ fn settings_window_rejects_conflicting_and_platform_illegal_shortcuts_without_pe
         .unwrap()
         .keys = "Ctrl+Shift+T".to_string();
     ui.settle();
-    ui.left_exact("保存");
+    ui.click_recorded("保存");
     assert!(
         ui.app.settings_draft().is_some(),
         "a conflict must keep the modal and complete draft open"
@@ -656,8 +631,8 @@ fn restore_default_settings_resets_shortcuts_in_draft_and_requires_explicit_save
     assert!(ui.visible("保存"));
     assert_eq!(ui.app.action_executor_runs(&settings_id), 1);
 
-    ui.left_exact("恢复默认设置…");
-    ui.left_exact("确认恢复默认");
+    ui.click_recorded("恢复默认设置…");
+    ui.click_recorded("确认恢复默认");
     assert!(
         ui.has("仍需点击“保存”"),
         "restoring defaults still requires an explicit save"
@@ -673,7 +648,7 @@ fn restore_default_settings_resets_shortcuts_in_draft_and_requires_explicit_save
     assert_eq!(persisted_shortcuts(&run), Some(custom.clone()));
     assert!(ui.app.last_settings_saved().is_none());
 
-    ui.left_exact("保存");
+    ui.click_recorded("保存");
     assert!(ui.app.settings_draft().is_none());
     assert!(ui.has("设置已保存并应用"));
     assert_eq!(ui.app.effective_shortcut_settings(), &defaults);

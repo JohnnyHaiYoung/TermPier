@@ -6,6 +6,7 @@ use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 
@@ -57,6 +58,27 @@ impl Ui {
             .ctx
             .run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.labels.clear();
+        // Recorded interaction rects let the migrated icon buttons be found by
+        // their accessible label (there is no painted text to search anymore).
+        for record in ui_rects(&self.ctx) {
+            // Skip internal layout keys (e.g. sftp.hidden.*, sftp.row:*) so
+            // substring probes such as has(".hidden") stay about painted text.
+            let internal = [
+                "topbar",
+                "hostSwitcher",
+                "statusbar",
+                "monitor.",
+                "sftp.",
+                "terminal.",
+                "ssh.",
+                "gate.",
+            ]
+            .iter()
+            .any(|prefix| record.key.starts_with(prefix));
+            if !internal {
+                self.labels.push((record.key, record.rect.center()));
+            }
+        }
         for cs in out.shapes {
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
@@ -112,6 +134,13 @@ impl Ui {
     }
     fn left(&mut self, name: &str) {
         let pos = self.find(name);
+        self.click(pos, Btn::Primary);
+    }
+    #[allow(dead_code)]
+    fn left_rect(&mut self, key: &str) {
+        let pos = recorded_rect(&self.ctx, key)
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
         self.click(pos, Btn::Primary);
     }
     fn text(&mut self, text: &str) {
@@ -191,7 +220,7 @@ impl Ui {
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.left("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -201,17 +230,17 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn open_sftp_browser(u: &mut Ui) {
-    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
-    u.left("打开 SFTP 浏览（只读）");
+    u.pump(6, |ui| ui.visible("打开 SFTP 浏览"));
+    u.left("打开 SFTP 浏览");
 }
 
 fn login_host(u: &mut Ui, server: &TestSshServer, secret: &str) {
     let shells_before = server.snapshot().shell_requests;
-    u.left("连接…");
+    u.left("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     // Wait for the background keyring probe to settle; default auth is password.
     u.pump(6, |ui| ui.visible("输入 SSH 口令"));
@@ -243,15 +272,44 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
     u.pump(8, |ui| {
         ui.has("/home/dev") && ui.has("readme.txt") && ui.has("空格 文件.txt")
     });
-    assert!(u.visible("SFTP · 只读"));
+    // H5 pane head replaces the old "SFTP · 只读" subtitle; the old metadata
+    // columns now live in each row's hover tooltip (name + size stay visible).
+    assert!(u.visible("远程文件"));
+    assert!(!u.has("SFTP · 只读"));
     assert!(u.visible("src"));
     assert!(u.visible("link-to-src"));
-    // All required metadata columns are visible without relying on colour.
-    assert!(u.has("目录 · drwxr-xr-x 0755"));
-    assert!(u.has("文件 · -rw-r--r-- 0644"));
-    assert!(u.has("文件 · -rw------- 0600"));
-    assert!(u.has("符号链接 · lrwxrwxrwx 0777"));
-    assert!(u.has("修改于 2023-11-16 08:30 UTC"));
+    // Type, size, permissions and mtime stay readable without relying on
+    // colour (now via the H5 hover tooltip on each row).
+    let src_pos = u.find("src");
+    u.tick(vec![Event::PointerMoved(src_pos)]);
+    u.pump(3, |ui| {
+        ui.has("类型: 目录")
+            && ui.has("权限: drwxr-xr-x (0755)")
+            && ui.has("修改时间: ")
+            && ui.has("SFTP 只读浏览")
+    });
+    let readme_pos = u.find("readme.txt");
+    u.tick(vec![Event::PointerMoved(readme_pos)]);
+    u.pump(3, |ui| {
+        ui.has("类型: 文件")
+            && ui.has("权限: -rw-r--r-- (0644)")
+            && ui.has("大小: 42 字节 (42 B)")
+            && ui.has("修改时间: 2023-11-16 08:30 UTC")
+            && ui.has("只读浏览")
+    });
+    let space_pos = u.find("空格 文件.txt");
+    u.tick(vec![Event::PointerMoved(space_pos)]);
+    u.pump(3, |ui| ui.has("权限: -rw------- (0600)"));
+    let link_pos = u.find("link-to-src");
+    u.tick(vec![Event::PointerMoved(link_pos)]);
+    u.pump(3, |ui| {
+        ui.has("类型: 符号链接")
+            && ui.has("权限: lrwxrwxrwx (0777)")
+            && ui.has("符号链接仅显示，不跟随、不读取目标。")
+    });
+    // Move off the list so no tooltip covers later row interactions.
+    u.tick(vec![Event::PointerMoved(Pos2::new(720.0, 450.0))]);
+    u.settle();
     assert!(u.visible("4.0 KiB"));
     assert!(u.visible("42 B"));
     assert!(u.visible("7 B"));
@@ -297,7 +355,7 @@ fn sftp_panel_shows_home_metadata_navigation_hidden_symlink_and_readonly_menu() 
         ui.has("/home/dev/src") && ui.has("main.rs") && ui.has("nested")
     });
     assert!(!u.visible("readme.txt"));
-    u.left("↥ 上级");
+    u.left("上一级");
     u.pump(8, |ui| ui.has("/home/dev") && ui.has("readme.txt"));
     let before = server.snapshot().sftp_readdirs;
     u.left("刷新");
@@ -444,7 +502,7 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
     add_local_host(&mut u, &server, "b04-one");
     // Adding a second host does not connect it.
     add_local_host(&mut u, &server, "b04-two");
-    // "连接…" finds the last rendered host card: host two.
+    // "连接" finds the last rendered host row: host two.
     login_host(&mut u, &server, "test-secret");
     open_sftp_browser(&mut u);
     u.pump(8, |ui| {
@@ -456,7 +514,7 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
     u.pump(8, |ui| ui.has("/home/dev/empty") && ui.has("空目录"));
     assert!(u.has("/home/dev/empty"));
     assert!(u.has("空目录"));
-    u.left("↥ 上级");
+    u.left("上一级");
     u.pump(8, |ui| ui.visible("/home/dev") && ui.has("private"));
 
     // Permission denied is explained in place; the path stays visible and
@@ -471,7 +529,7 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
     );
     let rejections_before = server.snapshot().sftp_opendirs;
     assert!(u.visible("重试读取当前目录"));
-    u.left("↥ 上级");
+    u.left("上一级");
     u.pump(8, |ui| ui.visible("/home/dev") && ui.has("shared"));
 
     // Navigate host two into a directory and verify its path.
@@ -480,16 +538,11 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
 
     // Switch to host one via the host switcher. It has no workspace yet, so
     // connect it, then remember its own directory.
-    let switch_label = u
-        .labels
-        .iter()
-        .map(|(s, _)| s.clone())
-        .find(|s| s.contains("b04-two") && s.contains('▾'))
-        .expect("host switcher label");
-    u.left(&switch_label);
+    assert!(u.has("dev@b04-two"), "host switcher shows user@hostName");
+    u.left_rect("hostSwitcher");
     u.pump(4, |ui| ui.has("SSH 主机与分组"));
     u.left("b04-one");
-    u.pump(4, |ui| ui.visible("连接…"));
+    u.pump(4, |ui| ui.visible("连接"));
     login_host(&mut u, &server, "test-secret");
     open_sftp_browser(&mut u);
     u.pump(8, |ui| ui.has("/home/dev") && ui.has("shared"));
@@ -497,13 +550,11 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
     u.pump(8, |ui| ui.has("/home/dev/shared") && ui.has("inside.txt"));
 
     // Switch back to host two: its directory memory is still shared.
-    let switch_label = u
-        .labels
-        .iter()
-        .map(|(s, _)| s.clone())
-        .find(|s| s.contains("b04-one") && s.contains('▾'))
-        .expect("host switcher label after switch");
-    u.left(&switch_label);
+    assert!(
+        u.has("dev@b04-one"),
+        "host switcher follows the active host"
+    );
+    u.left_rect("hostSwitcher");
     u.pump(4, |ui| ui.has("SSH 主机与分组"));
     u.left("b04-two");
     u.pump(8, |ui| {
@@ -511,13 +562,8 @@ fn sftp_empty_denied_states_and_per_host_directory_memory_across_host_switches()
     });
 
     // Switch back to host one: it kept its /home/dev/shared directory too.
-    let switch_label = u
-        .labels
-        .iter()
-        .map(|(s, _)| s.clone())
-        .find(|s| s.contains("b04-two") && s.contains('▾'))
-        .expect("host switcher label on host two");
-    u.left(&switch_label);
+    assert!(u.has("dev@b04-two"), "host switcher identity after switch");
+    u.left_rect("hostSwitcher");
     u.pump(4, |ui| ui.has("SSH 主机与分组"));
     u.left("b04-one");
     u.pump(8, |ui| {
@@ -561,7 +607,7 @@ fn rapid_directory_requests_old_late_page_and_old_generation_never_overwrite_new
     // Start a slow src listing, then immediately go to parent (fast home).
     u.left("src");
     assert!(u.has("/home/dev/src"), "target path is shown while loading");
-    u.left("↥ 上级");
+    u.left("上一级");
     u.pump(8, |ui| ui.visible("/home/dev") && ui.has("readme.txt"));
     // Wait beyond the slow request; its late response must not overwrite home.
     std::thread::sleep(Duration::from_millis(950));
@@ -584,7 +630,9 @@ fn rapid_directory_requests_old_late_page_and_old_generation_never_overwrite_new
     u.left("src");
     u.pump_server(5, || server.snapshot().sftp_opendirs > opendirs_before);
     server.disconnect_all();
-    u.pump(6, |ui| ui.has("已中断："));
+    // H5 removed the old topbar "已中断" status text; the read-only terminal
+    // banner is the truthful disconnected state in the terminal body.
+    u.pump(6, |ui| ui.has("此终端已断开，为只读历史"));
     u.pump(6, |ui| {
         ui.has("无法访问远程目录") || ui.has("SSH 连接已断开")
     });
@@ -746,7 +794,8 @@ fn sftp_hidden_filter_clears_invisible_selection_via_toolbar_menu_and_settings()
     // owns the real hidden-files checkbox before interacting with it.
     u.left("SSH 与文件");
     u.pump(4, |ui| ui.has("显示隐藏文件（点文件）"));
-    u.left("显示隐藏文件（点文件）");
+    // H5 setting rows use a 34x18 capsule switch; click its recorded rect.
+    u.left_rect("显示隐藏文件（点文件）");
     u.settle();
     // The checkbox label stays visible after toggling; M1-06 requires explicit save.
     u.left("保存");

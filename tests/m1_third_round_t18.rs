@@ -3,22 +3,23 @@
 
 mod b02_support;
 
-use b02_support::{ExecResponder, ExecResponseSpec, ServerConfig, TestSshServer, WriteSftpFs};
+use b02_support::{ServerConfig, TestSshServer};
 use eframe::App;
 use egui::{vec2, Context, Event, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use rand_core::OsRng;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
+use termpier::config::ConfigState;
 use termpier::credentials::load_secret;
 use termpier::m1::errors::OperationState;
 use termpier::m1::task_ownership::BackgroundOperationKind;
-use termpier::model::GroupKind;
+use termpier::model::{EnvTag, GroupKind, SshHostDraft};
 use termpier::store::{Profile, Store};
 
 struct Ui {
@@ -34,13 +35,33 @@ struct Ui {
 }
 
 impl Ui {
-    fn new() -> Self {
+    fn with_hosts(server: &TestSshServer, names: &[String]) -> (Self, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let run = RunConfig::from_options(&CliOptions {
             demo: false,
             data_dir: Some(dir.path().into()),
             ..Default::default()
         });
+        let host_ids = {
+            let mut store = Store::open(&run.db_path, Profile::Normal).unwrap();
+            let mut config = ConfigState::default();
+            let mut ids = Vec::new();
+            for name in names {
+                let host = config
+                    .add_ssh_host(SshHostDraft {
+                        name: name.clone(),
+                        address: "127.0.0.1".into(),
+                        port: server.port,
+                        username: "dev".into(),
+                        env: EnvTag::Test,
+                        group_id: None,
+                    })
+                    .unwrap();
+                ids.push(host.id);
+            }
+            store.save_config(&config).unwrap();
+            ids
+        };
         let ctx = Context::default();
         let app = TermPierApp::new(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
@@ -59,7 +80,7 @@ impl Ui {
             _dir: dir,
         };
         s.settle();
-        s
+        (s, host_ids)
     }
 
     fn step(&mut self, events: Vec<Event>, modifiers: Mods) {
@@ -183,37 +204,14 @@ impl Ui {
         self.settle();
     }
 
-    /// Click the standard title-bar close (X) control of an egui Window. The
-    /// close icon is painted as strokes rather than text, so locate it from the
-    /// remembered window rectangle and the title label's vertical center.
-    fn click_window_close(&mut self, window_id: &str, title: &str) {
-        let title_y = self.find(title).y;
-        let area = self
-            .ctx
-            .memory(|memory| memory.area_rect(egui::Id::new(window_id)))
-            .expect("modal window area should be remembered");
-        // egui's remembered area rectangle includes the window shadow, so the
-        // title-bar button sits about 24-38px inside its right edge.
-        for offset in [31.0, 29.0, 33.0, 27.0, 35.0] {
-            let pos = Pos2::new(area.right() - offset, title_y);
-            self.click(pos, Btn::Primary);
-            if !self.has(title) {
-                return;
-            }
-        }
-        panic!("could not close window {window_id} via its title-bar close control");
-    }
-
-    fn replace_text(&mut self, text: &str) {
-        self.key(
-            egui::Key::A,
-            Mods {
-                ctrl: true,
-                command: true,
-                ..Mods::default()
-            },
-        );
-        self.text(text);
+    fn click_recorded(&mut self, key: &str) {
+        let rect = recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded rect {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(25).collect::<Vec<_>>()
+            )
+        });
+        self.click(rect.center(), Btn::Primary);
     }
 
     fn pump(&mut self, seconds: u64, mut predicate: impl FnMut(&Ui) -> bool) {
@@ -235,36 +233,6 @@ impl Ui {
 }
 
 static UI_LOCK: Mutex<()> = Mutex::new(());
-
-fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
-    u.text(name);
-    u.left("例如：192.0.2.10 或 api.internal");
-    u.text("127.0.0.1");
-    let port_pos = u.find("22");
-    u.click(port_pos, Btn::Primary);
-    u.replace_text(&server.port.to_string());
-    u.left("例如：dev");
-    u.text("dev");
-    u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-}
-
-fn left_contains(u: &mut Ui, needle: &str) {
-    let pos = u
-        .labels
-        .iter()
-        .rev()
-        .find(|(text, _)| text.contains(needle))
-        .unwrap_or_else(|| {
-            panic!(
-                "missing label containing {needle}; visible tail: {:?}",
-                u.labels.iter().rev().take(25).collect::<Vec<_>>()
-            )
-        })
-        .1;
-    u.click(pos, Btn::Primary);
-}
 
 struct Switched {
     u: Ui,
@@ -301,17 +269,15 @@ fn setup_switched(host_name: &str) -> Switched {
     )
     .unwrap();
 
-    let mut u = Ui::new();
-    add_local_host(&mut u, &server, host_name);
-    add_local_host(&mut u, &server, &format!("{host_name}-other"));
-    u.left(host_name);
-    u.settle();
-    u.pump(4, |ui| ui.visible("连接…"));
-    u.left("连接…");
+    let other_name = format!("{host_name}-other");
+    let (mut u, host_ids) = Ui::with_hosts(&server, &[host_name.to_string(), other_name]);
+    let host_id = host_ids[0].clone();
+    // New H5 server-overview rows: connect is the row's recorded connect button.
+    u.click_recorded(&format!("ssh.host.connect:{host_id}"));
     u.pump(8, |ui| ui.has("SSH 登录"));
     u.left("公钥文件");
     u.pump(4, |ui| ui.visible("输入私钥口令（可留空）"));
-    u.left("例如 C:\\Users\\you\\.ssh\\id_ed25519");
+    u.left("例如 ~/.ssh/id_ed25519");
     u.text(&key_path.display().to_string());
     u.left("输入私钥口令（可留空）");
     u.text(&old_secret);
@@ -344,21 +310,24 @@ fn setup_switched(host_name: &str) -> Switched {
         Some(old_secret.as_str())
     );
 
-    // Reopen the host config card, switch the saved method preference to password,
-    // then connect through the real auth modal. The old public_key reference no
+    // Reopen the host row, switch the saved method preference to password, then
+    // connect through the real auth modal. The old public_key reference no
     // longer matches the password-scoped expected reference, so no auto-load.
     u.app.shutdown_real_background_work();
     u.settle();
-    u.left(host_name);
-    u.settle();
-    u.pump(4, |ui| ui.visible("连接…"));
-    u.left("编辑配置");
+    u.pump(4, |ui| {
+        recorded_rect(&ui.ctx, &format!("ssh.host.edit:{host_id}")).is_some()
+    });
+    // H5 server row: the old visible 编辑配置 text is now the recorded edit icon.
+    u.click_recorded(&format!("ssh.host.edit:{host_id}"));
     u.pump(4, |ui| ui.visible("编辑 SSH 主机"));
     u.left("密码");
     u.left("保存修改");
-    u.pump(4, |ui| !ui.has("编辑 SSH 主机"));
-    u.pump(4, |ui| ui.visible("连接…"));
-    u.left("连接…");
+    u.pump(4, |ui| !ui.visible("编辑 SSH 主机"));
+    u.pump(4, |ui| {
+        recorded_rect(&ui.ctx, &format!("ssh.host.connect:{host_id}")).is_some()
+    });
+    u.click_recorded(&format!("ssh.host.connect:{host_id}"));
     u.pump(8, |ui| ui.has("SSH 登录") && ui.visible("输入 SSH 口令"));
     u.left("输入 SSH 口令");
     u.text(&new_secret);
@@ -611,10 +580,7 @@ fn closing_old_credential_confirmation_keeps_both_clears_token_and_restores_focu
     assert!(u.app.active_confirmation_count() >= 1);
     // The dialog no longer has a body Close button; the standard window
     // title-bar close (X) must take the same cancel path and restore focus.
-    u.click_window_close(
-        "tp_ssh_old_credential_delete_modal",
-        "旧凭据仍保存在系统凭据库",
-    );
+    u.click_recorded("关闭");
     u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(u.app.old_credential_submission_state(&binding), None);
@@ -652,17 +618,14 @@ fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_u
         .active_real_host_id()
         .expect("active host")
         .to_string();
-    let pos = u
-        .labels
-        .iter()
-        .rev()
-        .find(|(label, _)| label.contains("▾") && label.contains("t18-switch-block"))
-        .map(|(_, pos)| *pos)
-        .expect("host switcher label should be visible in the top bar");
+    // H5 top bar: the switcher is the recorded hostSwitcher control (status dot +
+    // user@hostName + vector chevron), not the old text label containing ▾.
+    let switch_rect = recorded_rect(&u.ctx, "hostSwitcher")
+        .expect("hostSwitcher record should be visible in the top bar");
     // The real top-bar host switcher must be disabled behind the modal, just
     // like the central area; clicking it cannot redirect the confirmation to
     // the second configured host.
-    u.click(pos, Btn::Primary);
+    u.click(switch_rect.center(), Btn::Primary);
     u.settle();
     assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
     assert!(
@@ -689,10 +652,7 @@ fn attempted_host_switch_while_old_credential_modal_open_is_blocked_and_target_u
 
     // Closing via the standard title-bar X only cancels; target stays the
     // original host and focus returns to its terminal input.
-    u.click_window_close(
-        "tp_ssh_old_credential_delete_modal",
-        "旧凭据仍保存在系统凭据库",
-    );
+    u.click_recorded("关闭");
     u.pump(4, |ui| !ui.has("旧凭据仍保存在系统凭据库"));
     assert_eq!(u.app.active_real_host_id(), Some(active_before.as_str()));
     assert_eq!(u.app.active_confirmation_count(), 0);

@@ -5,7 +5,7 @@ use eframe::App;
 use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use termpier::app::TermPierApp;
+use termpier::app::{widgets, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 
 struct Ui {
@@ -94,6 +94,26 @@ impl Ui {
     fn visible(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label == text)
     }
+    fn rect(&self, key: &str) -> Rect {
+        widgets::recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded rect {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(20).collect::<Vec<_>>()
+            )
+        })
+    }
+    fn click_key(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+    fn click_first_host_connect(&mut self) {
+        let (_, rows, _) = self
+            .app
+            .ssh_overview_geometry()
+            .expect("H5 server overview geometry after saving host");
+        let id = rows.first().expect("saved host row").0.clone();
+        self.click_key(&format!("ssh.host.connect:{id}"));
+    }
     fn click(&mut self, pos: Pos2, button: Btn) {
         self.tick(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -176,8 +196,8 @@ impl Ui {
         self.labels.iter().find_map(|(label, _)| {
             if label.contains('×') && label.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 let mut parts = label.split('×');
-                let c = parts.next()?.parse::<u32>().ok()?;
-                let r = parts.next()?.parse::<u32>().ok()?;
+                let c = parts.next()?.trim().parse::<u32>().ok()?;
+                let r = parts.next()?.trim().parse::<u32>().ok()?;
                 Some((c, r))
             } else {
                 None
@@ -192,7 +212,7 @@ fn real_ssh_ui_connects_once_opens_two_terminals_resizes_and_interrupts_only_act
     let mut u = Ui::new();
 
     // Create a normal host config through the existing dialog.
-    u.left("＋ 添加 SSH 主机");
+    u.click_key("新建 SSH 连接");
     assert!(u.has("添加 SSH 主机"));
     u.text("qa-real");
     u.left("例如：192.0.2.10 或 api.internal");
@@ -204,9 +224,8 @@ fn real_ssh_ui_connects_once_opens_two_terminals_resizes_and_interrupts_only_act
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-
-    u.left("连接…");
+    u.pump(5, |ui| ui.visible("连接"));
+    u.click_first_host_connect();
     assert!(u.has("SSH 登录"), "password prompt should open");
     u.left("输入 SSH 口令");
     u.text("test-secret");
@@ -263,7 +282,7 @@ fn real_ssh_ui_connects_once_opens_two_terminals_resizes_and_interrupts_only_act
     });
 
     // "+" opens a new channel/PTY/shell on the same authenticated connection.
-    u.left("＋");
+    u.click_key("terminal.tab.new");
     u.pump_server(6, || server.snapshot().channel_opens == 2);
     u.pump(5, |ui| ui.visible("终端 2"));
     let snap = server.snapshot();
@@ -361,7 +380,7 @@ fn real_ssh_ui_manual_reconnect_after_disconnect_is_new_generation_and_history_i
     let server = TestSshServer::start(ServerConfig::default());
     let mut u = Ui::new();
     // Add host + login + accept host key (same flow as the main UI test).
-    u.left("＋ 添加 SSH 主机");
+    u.click_key("新建 SSH 连接");
     u.text("qa-reconnect");
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -371,8 +390,8 @@ fn real_ssh_ui_manual_reconnect_after_disconnect_is_new_generation_and_history_i
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-    u.left("连接…");
+    u.pump(5, |ui| ui.visible("连接"));
+    u.click_first_host_connect();
     u.left("输入 SSH 口令");
     u.text("test-secret");
     u.left("连接");
@@ -392,7 +411,9 @@ fn real_ssh_ui_manual_reconnect_after_disconnect_is_new_generation_and_history_i
 
     // Server drops the connection. Old terminal becomes read-only history.
     server.disconnect_all();
-    u.pump(6, |ui| ui.has("已中断："));
+    // H5 removed the header 已中断 status line; the read-only banner is the
+    // truthful disconnected state in the terminal body.
+    u.pump(6, |ui| ui.has("此终端已断开，为只读历史"));
     assert!(
         u.has("只读历史"),
         "old terminal must show read-only history hint"
@@ -470,7 +491,7 @@ fn real_ssh_ui_session_limit_shows_reason_keeps_old_terminal_and_opens_independe
         ..Default::default()
     });
     let mut u = Ui::new();
-    u.left("＋ 添加 SSH 主机");
+    u.click_key("新建 SSH 连接");
     u.text("qa-limit");
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -480,8 +501,8 @@ fn real_ssh_ui_session_limit_shows_reason_keeps_old_terminal_and_opens_independe
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-    u.left("连接…");
+    u.pump(5, |ui| ui.visible("连接"));
+    u.click_first_host_connect();
     u.left("输入 SSH 口令");
     u.text("test-secret");
     u.left("连接");
@@ -495,7 +516,7 @@ fn real_ssh_ui_session_limit_shows_reason_keeps_old_terminal_and_opens_independe
     let old_auth = server.snapshot().auth_successes;
 
     // Ask for a copied terminal; the server rejects a second session channel.
-    u.left("＋");
+    u.click_key("terminal.tab.new");
     u.pump_server(5, || server.snapshot().channel_rejections == 1);
     u.pump(5, |ui| ui.has("无法打开终端："));
     let failure_text = u

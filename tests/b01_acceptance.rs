@@ -359,13 +359,13 @@ fn a03_focus_roundtrip_all_combinations_and_narrow_adaptive_never_rewrites_prefs
         );
     }
 
-    // Default widths: 256 / 904 / 280 at 1440.
+    // H5 §6.1 default widths at 1440: 288 / 835 / 317 (clamp 266-340 / 294-370).
     let default_plan = compute_layout(1440.0, LayoutPrefs::default(), false, min_term);
-    assert_eq!(default_plan.left_width, 256.0);
-    assert_eq!(default_plan.right_width, 280.0);
-    assert!((default_plan.terminal_width - 904.0).abs() < 0.01);
-    assert_eq!(default_width(Side::Left), 256.0);
-    assert_eq!(default_width(Side::Right), 280.0);
+    assert_eq!(default_plan.left_width, 288.0);
+    assert_eq!(default_plan.right_width, 317.0);
+    assert!((default_plan.terminal_width - 835.0).abs() < 0.01);
+    assert_eq!(default_width(Side::Left), 288.0);
+    assert_eq!(default_width(Side::Right), 317.0);
 
     // Narrowing turns right into a drawer first, then left; preferences are untouched.
     let prefs = LayoutPrefs::default();
@@ -425,7 +425,7 @@ fn a03_per_host_widths_drag_and_double_click_reset_persist_without_touching_conf
         1300.0,
         min_term,
     );
-    assert!(dragged > 256.0 && dragged <= MAX_LEFT_WIDTH);
+    assert!(dragged > default_width(Side::Left) && dragged <= MAX_LEFT_WIDTH);
     let new_plan = compute_layout(
         1300.0,
         LayoutPrefs {
@@ -453,7 +453,7 @@ fn a03_per_host_widths_drag_and_double_click_reset_persist_without_touching_conf
     // Double-click resets only the selected divider's side on that host to the default width.
     let mut a_after_reset = prefs_a;
     a_after_reset.left_width = default_width(Side::Left);
-    assert_eq!(a_after_reset.left_width, 256.0);
+    assert_eq!(a_after_reset.left_width, 288.0);
     assert_eq!(a_after_reset.right_width, prefs_a.right_width);
     assert!(!a_after_reset.right_visible);
     assert_eq!(

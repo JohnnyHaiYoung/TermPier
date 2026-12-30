@@ -619,6 +619,7 @@ use b02_support::{ServerConfig, TestSshServer};
 use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 
@@ -732,6 +733,16 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    fn click_recorded(&mut self, key: &str) {
+        let rect = recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded widget {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        });
+        self.click(rect.center(), Btn::Primary);
+    }
+
     fn text(&mut self, text: &str) {
         self.tick(vec![Event::Text(text.into())]);
         self.settle();
@@ -803,7 +814,7 @@ fn ui_real_ssh_connect_records_owned_operations_and_close_releases_only_owned_wo
     let mut u = Ui::new();
 
     // Create a normal host config and connect through the real dialogs.
-    u.left("＋ 添加 SSH 主机");
+    u.left("新建 SSH 连接");
     u.text("qa-ownership");
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -813,8 +824,8 @@ fn ui_real_ssh_connect_records_owned_operations_and_close_releases_only_owned_wo
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-    u.left("连接…");
+    u.pump(5, |ui| ui.visible("连接"));
+    u.left("连接");
     u.pump(5, |ui| ui.visible("SSH 登录"));
     u.left("输入 SSH 口令");
     u.text("test-secret");
@@ -862,7 +873,7 @@ fn ui_real_ssh_connect_records_owned_operations_and_close_releases_only_owned_wo
 
     // "+" opens a second terminal on the same connection: a distinct OperationId,
     // channel and request id, still bound to the same workspace generation.
-    u.left("＋");
+    u.click_recorded("terminal.tab.new");
     u.pump_server(6, || server.snapshot().channel_opens == 2);
     u.pump(5, |ui| ui.visible("终端 2"));
     u.pump(5, |ui| {
@@ -897,14 +908,8 @@ fn ui_real_ssh_connect_records_owned_operations_and_close_releases_only_owned_wo
     };
 
     // Closing the last-rendered tab ("终端 2") releases only its channel's records.
-    let close_pos = u
-        .labels
-        .iter()
-        .rev()
-        .find(|(text, _)| text == "×")
-        .expect("real SSH tab close button")
-        .1;
-    u.click(close_pos, Btn::Primary);
+    // H5 tabs use real vector close icons recorded as "关闭 终端 2" / terminal.tab.close:<id>.
+    u.click_recorded("关闭 终端 2");
     u.pump(5, |ui| !ui.visible("终端 2") && ui.visible("终端 1"));
     u.pump(5, |ui| {
         ui.app

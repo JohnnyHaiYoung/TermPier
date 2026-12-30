@@ -430,7 +430,7 @@ fn healthy_database_starts_directly_in_the_existing_app_without_prompt() {
     assert!(app.pending_candidate().is_none());
     assert!(app.startup_error().is_none());
     let ui = RecoveryUi::with_app(ctx, app);
-    assert!(ui.has("新建分组"), "normal TermPier UI should be visible");
+    assert!(ui.has("SSH 服务器"), "normal TermPier UI should be visible");
     assert!(!ui.has("本地配置数据库损坏"));
     assert_eq!(ui.app.phase(), RecoveryPhase::Running);
 
@@ -610,7 +610,7 @@ fn confirmed_startup_recovery_preserves_the_corrupt_original_restores_and_starts
     );
     assert!(ui.app.pending_candidate().is_none());
     assert!(
-        ui.has("新建分组"),
+        ui.has("SSH 服务器"),
         "normal TermPier UI should be rendered after recovery"
     );
     assert!(

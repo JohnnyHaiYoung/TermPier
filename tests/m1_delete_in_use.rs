@@ -7,6 +7,7 @@ use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::{ConfigError, ConfigState};
@@ -210,6 +211,7 @@ struct Ui {
     run: RunConfig,
     t: f64,
     labels: Vec<(String, Pos2)>,
+    label_fully_visible: Vec<bool>,
     _dir: TempDir,
 }
 
@@ -234,6 +236,7 @@ impl Ui {
             run,
             t: 1.0,
             labels: vec![],
+            label_fully_visible: vec![],
             _dir: dir,
         };
         ui.settle();
@@ -268,13 +271,13 @@ impl Ui {
             .ctx
             .run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.labels.clear();
+        self.label_fully_visible.clear();
         for cs in out.shapes {
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
-                    self.labels.push((
-                        t.galley.text().to_owned(),
-                        t.visual_bounding_rect().center(),
-                    ));
+                    let center = t.visual_bounding_rect().center();
+                    self.labels.push((t.galley.text().to_owned(), center));
+                    self.label_fully_visible.push(cs.clip_rect.contains(center));
                 }
             }
         }
@@ -346,6 +349,22 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    fn click_recorded(&mut self, key: &str) {
+        let rect = recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded widget {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(30).collect::<Vec<_>>()
+            )
+        });
+        self.click(rect.center(), Btn::Primary);
+    }
+
+    /// Open the H5 host row 更多操作 menu (the old left-tree/sidebar row is gone).
+    fn open_host_more_menu(&mut self) {
+        self.click_recorded("更多操作");
+        self.settle();
+    }
+
     fn text(&mut self, text: &str) {
         self.tick(vec![Event::Text(text.into())]);
         self.settle();
@@ -367,10 +386,17 @@ impl Ui {
         self.settle();
     }
 
-    /// Wheel the SSH dialog scroll area until the exact hint/value is visible.
+    /// Wheel the SSH dialog scroll area until the exact hint/value is fully
+    /// visible (its click center inside the scroll clip rect), not merely
+    /// intersecting the clip edge.
     fn scroll_until_visible(&mut self, text: &str) {
         for _ in 0..60 {
-            if self.labels.iter().any(|(label, _)| label == text) {
+            if self
+                .labels
+                .iter()
+                .enumerate()
+                .any(|(index, (label, _))| label == text && self.label_fully_visible[index])
+            {
                 return;
             }
             self.tick(vec![
@@ -399,23 +425,18 @@ impl Ui {
         self.ctx.memory(|memory| memory.focused())
     }
 
-    /// While a real workspace is active the sidebar host tree is replaced by
-    /// the workspace view. The top-bar host switcher renders the same host
-    /// rows and context menu, so open its dropdown and right-click the row.
+    /// While a real workspace is active the catalog host table is replaced by
+    /// the workspace view. The H5 top-bar host switcher ("hostSwitcher" record)
+    /// opens the host/group dropdown; right-clicking the host row opens the
+    /// same real host actions menu (including 删除主机配置… / 关闭工作区).
     fn open_workspace_host_menu(&mut self, host_name: &str) {
-        let switch = self
-            .labels
-            .iter()
-            .find(|(text, _)| text.contains(host_name) && text.contains('▾'))
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing host switcher button for {host_name}; visible tail: {:?}",
-                    self.labels.iter().rev().take(30).collect::<Vec<_>>()
-                )
-            })
-            .1;
-        self.click(switch, Btn::Primary);
+        self.click_recorded("hostSwitcher");
         self.settle();
+        assert!(
+            self.has("SSH 主机与分组"),
+            "hostSwitcher should open the host/group dropdown; tail: {:?}",
+            self.labels.iter().rev().take(30).collect::<Vec<_>>()
+        );
         let row = self
             .labels
             .iter()
@@ -530,12 +551,10 @@ fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_menu_exposes_delete_en
 
     // The host context menu exposes the new real delete entry; opening it must
     // not delete anything until the explicit confirmation is submitted.
-    let host_pos = ui.tree_pos("QA-host");
-    ui.click(host_pos, Btn::Secondary);
-    ui.settle();
+    ui.open_host_more_menu();
     assert!(
         ui.visible("编辑主机配置…"),
-        "host context menu should be open"
+        "host actions menu should be open"
     );
     assert!(ui.visible("删除主机配置…"));
     ui.left_exact("删除主机配置…");
@@ -556,7 +575,7 @@ fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_menu_exposes_delete_en
 #[test]
 fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
     let mut ui = Ui::new();
-    ui.left_exact("＋ 添加 SSH 主机");
+    ui.left_exact("新建 SSH 连接");
     assert!(ui.has("添加 SSH 主机"));
     ui.text("ui-full");
     ui.left_exact("例如：192.0.2.10 或 api.internal");
@@ -621,10 +640,15 @@ fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
     assert!(config.tags.is_empty());
 
     // Real tag editor modal: creates/reuses stable tag definitions by name.
+    // The H5 catalog exposes tag editing from the host row's 更多操作 menu.
     if !ui.visible("编辑标签…") {
-        let pos = ui.tree_pos("ui-full");
-        ui.click(pos, Btn::Primary);
+        ui.open_host_more_menu();
     }
+    assert!(
+        ui.visible("编辑标签…"),
+        "host actions menu should expose the real tag editor; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
     ui.left_exact("编辑标签…");
     assert!(ui.visible("保存标签"), "tag editor modal should open");
     ui.left_exact("例如：生产, 华东");
@@ -664,9 +688,14 @@ fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
     );
     assert_eq!(reloaded.ssh_hosts[0].tags, host.tags);
 
-    // The full-field edit dialog loads the persisted values again.
-    assert!(ui.visible("编辑配置"), "host detail view remains selected");
-    ui.left_exact("编辑配置");
+    // The full-field edit dialog loads the persisted values again through the
+    // same real host actions menu (the old host detail sidebar is gone).
+    ui.open_host_more_menu();
+    assert!(
+        ui.visible("编辑主机配置…"),
+        "host actions menu should expose the edit entry"
+    );
+    ui.left_exact("编辑主机配置…");
     assert!(ui.has("编辑 SSH 主机"));
     ui.scroll_until_visible("备注");
     // Already-populated notes are painted as text rather than as the hint.
@@ -732,10 +761,8 @@ fn real_host_delete_ui_binds_token_cancel_escape_no_write_and_confirm_deletes_on
     assert_eq!(trust_before.len(), 1);
     let host_opener = egui::Id::new(("tp_ssh_host_more", "sidebar", host_id.as_str()));
 
-    // Real host row context menu -> new danger entry -> confirmation dialog.
-    let pos = ui.tree_pos("QA-delete-host");
-    ui.click(pos, Btn::Secondary);
-    ui.settle();
+    // Real H5 host row 更多操作 menu -> danger entry -> confirmation dialog.
+    ui.open_host_more_menu();
     assert!(ui.visible("删除主机配置…"), "real host delete entry");
     ui.left_exact("删除主机配置…");
     assert!(ui.visible("取消"), "host-delete confirmation should open");
@@ -780,8 +807,7 @@ fn real_host_delete_ui_binds_token_cancel_escape_no_write_and_confirm_deletes_on
     );
 
     // Esc takes the same no-write path and restores focus.
-    ui.click(ui.tree_pos("QA-delete-host"), Btn::Secondary);
-    ui.settle();
+    ui.open_host_more_menu();
     ui.left_exact("删除主机配置…");
     assert_eq!(
         ui.focused(),
@@ -796,8 +822,7 @@ fn real_host_delete_ui_binds_token_cancel_escape_no_write_and_confirm_deletes_on
 
     // Explicit confirm deletes exactly this host config; group, tag
     // definitions and known_hosts trust records remain.
-    ui.click(ui.tree_pos("QA-delete-host"), Btn::Secondary);
-    ui.settle();
+    ui.open_host_more_menu();
     ui.left_exact("删除主机配置…");
     ui.left_exact("删除主机配置");
     ui.settle();
@@ -821,9 +846,14 @@ fn real_host_delete_ui_binds_token_cancel_escape_no_write_and_confirm_deletes_on
         "deleting a host config must not delete host-key trust"
     );
     assert_eq!(ui.app.active_confirmation_count(), 0);
-    // No stale selection crash: the remaining UI still renders.
+    // No stale selection crash: the empty H5 catalog still renders its real
+    // toolbar/empty-state entry points after the host is deleted.
     ui.settle();
-    assert!(ui.has("新建分组"));
+    assert!(
+        ui.visible("新建 SSH 连接") && ui.has("还没有 SSH 主机"),
+        "remaining catalog UI still renders after host delete; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -840,7 +870,7 @@ fn real_host_delete_ui_rejects_in_use_workspace_then_succeeds_after_disconnect()
     ui.restart();
 
     // Open a real SSH workspace through the real UI connection dialogs.
-    ui.left_exact("连接…");
+    ui.left_exact("连接");
     ui.pump(5, |ui| ui.visible("SSH 登录"));
     ui.left_exact("输入 SSH 口令");
     ui.text("test-secret");
@@ -889,17 +919,28 @@ fn real_host_delete_ui_rejects_in_use_workspace_then_succeeds_after_disconnect()
     ui.left_exact("取消");
     assert_eq!(ui.db().load_config().unwrap(), before);
 
-    // No UI close-workspace control exists in M1; use the existing public
-    // close lifecycle to disconnect the captured generation, then the same
-    // real UI delete flow succeeds.
+    // H5 exposes the real close-workspace action in the terminal tab menu.
+    // Use that UI action to disconnect the captured real generation, then the
+    // same real host delete flow succeeds from the catalog.
+    ui.click_recorded("terminal.tabs.menu");
+    ui.settle();
     assert!(
-        ui.app.close_real_workspace_for_generation(&host_id, 1),
-        "closing the real workspace through the owned lifecycle"
+        ui.visible("关闭工作区"),
+        "terminal tabs menu should expose the real close-workspace action; tail: {:?}",
+        ui.labels.iter().rev().take(30).collect::<Vec<_>>()
     );
+    ui.left_exact("关闭工作区");
     ui.settle();
+    assert!(
+        !ui.has("终端 1"),
+        "close workspace through terminal.tabs.menu returns to the catalog"
+    );
+    assert!(
+        ui.visible("新建 SSH 连接"),
+        "catalog toolbar is back after closing the workspace"
+    );
 
-    ui.click(ui.tree_pos("QA-inuse-host"), Btn::Secondary);
-    ui.settle();
+    ui.open_host_more_menu();
     ui.left_exact("删除主机配置…");
     assert!(ui.visible("取消"));
     assert!(

@@ -11,6 +11,7 @@ use egui::{pos2, vec2, Context, Event, Key, Modifiers as Mods, PointerButton as 
 use rusqlite::Connection;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, recorded_rects, ui_rects};
 use termpier::app::{default_application_shortcuts, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::errors::ErrorCategory;
@@ -127,6 +128,42 @@ impl Ui {
         self.click(pos, Btn::Primary);
     }
 
+    /// H5 icon/setting controls are located by their real recorded widget rect.
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
+        self.click(pos, Btn::Primary);
+    }
+
+    /// Modal footers render after the background; the last record preserves
+    /// the old reverse text-find foreground click semantics.
+    fn click_recorded_last(&mut self, key: &str) {
+        let pos = recorded_rects(&self.ctx, key)
+            .last()
+            .unwrap_or_else(|| panic!("missing recorded rect {key}"))
+            .center();
+        self.click(pos, Btn::Primary);
+    }
+
+    fn open_settings(&mut self) {
+        self.click_recorded("设置");
+        assert!(
+            self.app.settings_draft().is_some(),
+            "top-bar settings gear must open the settings modal"
+        );
+    }
+
     fn right(&mut self, pos: Pos2) {
         self.click(pos, Btn::Secondary);
     }
@@ -223,7 +260,7 @@ fn replace_shortcut(shortcuts: &mut ShortcutsSettings, action_id: &str, keys: &s
 }
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left_exact("＋ 添加 SSH 主机");
+    u.click_recorded("新建 SSH 连接");
     u.text(name);
     u.left_exact("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -232,23 +269,23 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.replace_text(&server.port.to_string());
     u.left_exact("例如：dev");
     u.text("dev");
-    u.left_exact("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    u.click_recorded("保存主机");
+    u.pump(5, |ui| ui.visible("连接"));
 }
 
 fn open_sftp_browser(u: &mut Ui) {
-    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
-    u.left_exact("打开 SFTP 浏览（只读）");
+    u.pump(6, |ui| ui.visible("打开 SFTP 浏览"));
+    u.click_recorded("打开 SFTP 浏览");
 }
 
 fn login_host(u: &mut Ui, server: &TestSshServer, secret: &str) {
     let shells_before = server.snapshot().shell_requests;
-    u.left_exact("连接…");
+    u.click_recorded("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     u.pump(6, |ui| ui.visible("输入 SSH 口令"));
     u.left_exact("输入 SSH 口令");
     u.text(secret);
-    u.left_exact("连接");
+    u.click_recorded_last("连接");
     u.pump(8, |ui| {
         ui.visible("首次连接：确认主机密钥") || server.snapshot().shell_requests > shells_before
     });
@@ -315,13 +352,33 @@ fn recent_first_checkbox_uses_unified_draft_save_and_persists() {
     assert!(!u.app.effective_settings().hosts_recent_first);
     assert!(u.app.last_settings_saved().is_none());
 
-    u.left_exact("最近优先");
+    // H5 removed the old toolbar checkbox; hosts_recent_first is now a real
+    // setting-row switch under SSH 与文件. Its edit stays draft-only until Save.
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.ssh_files");
+    assert!(u.visible("最近优先"));
+    u.click_recorded("最近优先");
+    assert!(
+        u.app
+            .settings_draft()
+            .unwrap()
+            .draft()
+            .ssh
+            .hosts_recent_first
+    );
+    assert!(u.app.settings_draft().unwrap().dirty());
+    assert!(!u.app.effective_settings().hosts_recent_first);
+    assert!(!stored_settings(&run).hosts_recent_first);
+    assert!(u.app.last_settings_saved().is_none());
+    assert!(u.visible("有未保存更改"));
+
+    u.click_recorded("保存");
     assert!(u.app.effective_settings().hosts_recent_first);
     assert!(stored_settings(&run).hosts_recent_first);
     let event = u
         .app
         .last_settings_saved()
-        .expect("recent-first toggle must emit saved event")
+        .expect("recent-first settings save must emit saved event")
         .clone();
     assert_eq!(event.revision, 1);
     assert_eq!(event.snapshot, u.app.effective_settings_snapshot());
@@ -332,19 +389,34 @@ fn recent_first_checkbox_uses_unified_draft_save_and_persists() {
     );
     assert!(u.app.settings_draft().is_none());
     assert!(u.app.last_settings_error().is_none());
-    assert!(u.has("已保存并应用：主机列表最近优先"));
+    assert!(u.has("设置已保存并应用"));
 
-    u.left_exact("最近优先");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.ssh_files");
+    u.click_recorded("最近优先");
+    assert!(
+        !u.app
+            .settings_draft()
+            .unwrap()
+            .draft()
+            .ssh
+            .hosts_recent_first
+    );
+    assert!(u.app.settings_draft().unwrap().dirty());
+    assert!(u.app.effective_settings().hosts_recent_first);
+    assert!(stored_settings(&run).hosts_recent_first);
+
+    u.click_recorded("保存");
     assert!(!u.app.effective_settings().hosts_recent_first);
     assert!(!stored_settings(&run).hosts_recent_first);
     let event = u
         .app
         .last_settings_saved()
-        .expect("second recent-first toggle must emit saved event")
+        .expect("second recent-first settings save must emit saved event")
         .clone();
     assert_eq!(event.snapshot, u.app.effective_settings_snapshot());
     assert!(!event.snapshot.ssh.hosts_recent_first);
-    assert!(u.has("已保存并应用：主机列表恢复默认排序"));
+    assert!(u.has("设置已保存并应用"));
 }
 
 #[test]
@@ -637,7 +709,7 @@ fn real_sftp_hidden_toggle_uses_unified_draft_save_and_persists() {
     assert!(u.app.last_settings_saved().is_none());
     assert!(!u.has(".hidden"));
 
-    u.left_exact("显示隐藏文件");
+    u.click_recorded("显示隐藏文件");
     u.pump(3, |ui| ui.has(".hidden"));
     assert!(u.app.effective_settings().show_hidden_files);
     assert!(stored_settings(&run).show_hidden_files);
@@ -658,7 +730,7 @@ fn real_sftp_hidden_toggle_uses_unified_draft_save_and_persists() {
     assert!(u.has("已显示隐藏文件（点文件）"));
     assert!(u.has(".hidden"));
 
-    u.left_exact("隐藏点文件");
+    u.click_recorded("隐藏点文件");
     u.pump(3, |ui| !ui.has(".hidden"));
     assert!(!u.app.effective_settings().show_hidden_files);
     assert!(!stored_settings(&run).show_hidden_files);

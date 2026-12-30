@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::errors::OperationState;
@@ -135,6 +136,20 @@ impl Ui {
         let pos = self.find(name);
         self.click(pos, Btn::Primary);
     }
+    /// GATE-UI icon buttons are vector shapes (no text label), so locate them
+    /// through the rectangle recorded by the shared widget layer.
+    fn left_key(&mut self, key: &str) {
+        let pos = recorded_rect(&self.ctx, key)
+            .unwrap_or_else(|| {
+                let mut keys: Vec<String> =
+                    ui_rects(&self.ctx).into_iter().map(|r| r.key).collect();
+                keys.sort();
+                keys.dedup();
+                panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+            })
+            .center();
+        self.click(pos, Btn::Primary);
+    }
 
     fn rapid_double_left(&mut self, name: &str) {
         let pos = self.find(name);
@@ -212,7 +227,7 @@ impl Ui {
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
 fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
+    u.left("新建 SSH 连接");
     u.text(name);
     u.left("例如：192.0.2.10 或 api.internal");
     u.text("127.0.0.1");
@@ -222,7 +237,9 @@ fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
     u.left("例如：dev");
     u.text("dev");
     u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
+    // H5 host row action is now `连接` (or `进入` when connected); the add dialog
+    // must be closed before that label is the row control.
+    u.pump(5, |ui| ui.visible("连接") && !ui.has("保存主机"));
 }
 
 fn left_contains(u: &mut Ui, needle: &str) {
@@ -249,12 +266,14 @@ fn login_host_and_accept_host_key(u: &mut Ui, server: &TestSshServer) {
 }
 
 fn open_sftp_browser(u: &mut Ui) {
-    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
-    u.left("打开 SFTP 浏览（只读）");
+    u.pump(6, |ui| ui.visible("打开 SFTP 浏览"));
+    u.left("打开 SFTP 浏览");
 }
 
 fn open_first_connection_prompt(u: &mut Ui, server: &TestSshServer) {
-    u.left("连接…");
+    // Host row action is `连接`; the modal submit below uses the same label and
+    // reverse lookup picks the foreground modal (painted last) when both exist.
+    u.left("连接");
     u.pump(6, |ui| ui.has("SSH 登录"));
     u.pump(8, |ui| ui.visible("输入 SSH 口令"));
     u.left("输入 SSH 口令");
@@ -381,7 +400,8 @@ fn sftp_overwrite_save_is_bound_to_target_snapshot_and_gated_once() {
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("source.txt"));
     u.left("source.txt");
     u.settle();
-    u.left("更多");
+    // SFTP pane-head more is now a 32px `more` icon recorded under key `更多`.
+    u.left_key("更多");
     u.pump(3, |ui| ui.visible("打开 / 预览文件"));
     u.left("打开 / 预览文件");
     u.pump(8, |ui| {
@@ -480,7 +500,8 @@ fn transfer_conflict_overwrite_is_bound_and_gated_once() {
     login_host_and_accept_host_key(&mut u, &server);
     open_sftp_browser(&mut u);
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("remote 文件.txt"));
-    u.left("更多");
+    // SFTP pane-head more is now a 32px `more` icon recorded under key `更多`.
+    u.left_key("更多");
     u.pump(3, |ui| ui.visible("上传文件…"));
     u.left("上传文件…");
     u.pump(3, |ui| {
@@ -588,8 +609,11 @@ fn monitor_signal_confirmation_is_bound_and_gated_once() {
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "m1-monitor-signal-gate");
     login_host_and_accept_host_key(&mut u, &server);
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
+    // H5 monitor: wait for the real second fast sample rendered by the CPU card
+    // (fixture work/idle → CPU 50.0%) and its real load line.
+    u.pump(12, |ui| {
+        ui.visible("50.0%") && ui.has("负载 0.10 / 0.20 / 0.30")
+    });
     u.left("进程");
     u.pump(9, |ui| ui.has("进程 CPU 口径") && ui.has("sleep"));
     left_contains(&mut u, "sleep");
@@ -675,7 +699,8 @@ fn transfer_conflict_escape_skip_revokes_confirmation_token() {
     login_host_and_accept_host_key(&mut u, &server);
     open_sftp_browser(&mut u);
     u.pump(8, |ui| ui.has("/home/dev") && ui.visible("remote 文件.txt"));
-    u.left("更多");
+    // SFTP pane-head more is now a 32px `more` icon recorded under key `更多`.
+    u.left_key("更多");
     u.pump(3, |ui| ui.visible("上传文件…"));
     u.left("上传文件…");
     u.pump(3, |ui| {
@@ -727,8 +752,11 @@ fn monitor_signal_workspace_close_cleanup_revokes_confirmation_token() {
     let mut u = Ui::new();
     add_local_host(&mut u, &server, "m1-monitor-signal-close");
     login_host_and_accept_host_key(&mut u, &server);
-    u.pump(10, |ui| ui.has("实时 Linux 监控"));
-    u.pump(12, |ui| ui.has("CPU：50.0% 整机") && ui.has("上次成功采样"));
+    // H5 monitor: wait for the real second fast sample rendered by the CPU card
+    // (fixture work/idle → CPU 50.0%) and its real load line.
+    u.pump(12, |ui| {
+        ui.visible("50.0%") && ui.has("负载 0.10 / 0.20 / 0.30")
+    });
     u.left("进程");
     u.pump(9, |ui| ui.has("进程 CPU 口径") && ui.has("sleep"));
     left_contains(&mut u, "sleep");

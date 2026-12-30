@@ -8,6 +8,7 @@
 use eframe::App;
 use egui::{vec2, Context, Event, Key, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
 use tempfile::TempDir;
+use termpier::app::widgets::{recorded_rect, ui_rects};
 use termpier::app::{default_application_shortcuts, TermPierApp};
 use termpier::cli::{CliOptions, RunConfig};
 use termpier::m1::settings::{
@@ -80,20 +81,6 @@ impl Ui {
         }
     }
 
-    fn find_exact(&self, name: &str) -> Pos2 {
-        self.labels
-            .iter()
-            .rev()
-            .find(|(text, _)| text == name)
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing exact label {name}; visible tail: {:?}",
-                    self.labels.iter().rev().take(40).collect::<Vec<_>>()
-                )
-            })
-            .1
-    }
-
     fn has(&self, text: &str) -> bool {
         self.labels.iter().any(|(label, _)| label.contains(text))
     }
@@ -118,9 +105,37 @@ impl Ui {
         self.settle();
     }
 
-    fn left_exact(&mut self, name: &str) {
-        let pos = self.find_exact(name);
+    /// Locate a real control through the H5 `record_rect` log instead of
+    /// relying on painted button text (icon buttons have no text label).
+    fn rect(&self, key: &str) -> Rect {
+        recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            let mut keys: Vec<String> = ui_rects(&self.ctx)
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            panic!("missing recorded rect {key}; recorded keys: {keys:?}")
+        })
+    }
+
+    fn record_exists(&self, key: &str) -> bool {
+        recorded_rect(&self.ctx, key).is_some()
+    }
+
+    fn click_recorded(&mut self, key: &str) {
+        let pos = self.rect(key).center();
         self.click(pos, Btn::Primary);
+    }
+
+    /// Open settings through the real top-bar gear (its record key is its
+    /// accessible label `设置`). All older tests entered via this route.
+    fn open_settings(&mut self) {
+        self.click_recorded("设置");
+        assert!(
+            self.app.settings_draft().is_some(),
+            "top-bar settings gear must open the settings modal"
+        );
     }
 
     fn text(&mut self, text: &str) {
@@ -225,7 +240,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     assert!(u.app.settings_draft().is_none());
     assert!(u.app.last_settings_saved().is_none());
 
-    u.left_exact("设置");
+    u.open_settings();
     assert!(u.visible("恢复默认设置…"));
     assert!(!u.has("更改即时生效"));
     for category in ["外观", "终端", "布局与窗口", "SSH 与文件", "快捷键"] {
@@ -239,7 +254,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     }
     assert!(u.visible("保存"));
     assert!(u.visible("取消"));
-    assert!(u.visible("关闭"));
+    assert!(u.record_exists("关闭"), "close icon must be recorded");
     assert_eq!(
         u.labels
             .iter()
@@ -255,7 +270,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     // leak into the Appearance page.
     assert!(u.visible("深色"));
     assert!(u.visible("浅色"));
-    assert!(u.visible("跟随系统"));
+    assert!(u.visible("跟随系统外观"));
     assert!(!u.visible("16 pt"));
     assert!(!u.visible("显示隐藏文件（点文件）"));
     assert!(!u.visible("恢复默认布局"));
@@ -263,7 +278,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
 
     // Every edit below must remain draft-only: neither effective settings nor
     // the persisted row may move before the explicit 保存 click.
-    u.left_exact("深色");
+    u.click_recorded("gate.settings.theme.dark");
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert_eq!(
@@ -272,11 +287,11 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     );
 
     // Category switches keep editing the same shared draft.
-    u.left_exact("终端");
+    u.click_recorded("gate.settings.nav.terminal");
     assert!(u.visible("16 pt"));
     assert!(!u.visible("深色"));
     assert!(!u.has("上方预览跟随"));
-    u.left_exact("＋");
+    u.click_recorded("＋");
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert_eq!(
@@ -284,9 +299,9 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
         17
     );
 
-    u.left_exact("SSH 与文件");
+    u.click_recorded("gate.settings.nav.ssh_files");
     assert!(u.has("45 秒"));
-    u.left_exact("显示隐藏文件（点文件）");
+    u.click_recorded("显示隐藏文件（点文件）");
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(
@@ -300,7 +315,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
 
     // DragValue is a real edit control: click it to enter the numeric field,
     // replace the selected value, and commit with Enter.
-    u.left_exact("45 秒");
+    u.click_recorded("gate.settings.ssh.keepalive");
     u.text("90");
     u.key(Key::Enter, Mods::default());
     assert!(u.has("90 秒"));
@@ -317,7 +332,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
 
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let expected = Settings {
         theme: ThemeSetting::Dark,
         terminal_font_size: 17,
@@ -342,7 +357,7 @@ fn settings_window_edits_draft_then_only_save_persists_and_applies() {
 
     // Reopening is seeded from the new effective configuration, not from any
     // stale local control value.
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &expected);
     let reopened = u.app.settings_draft().unwrap();
     assert_eq!(reopened.save_revision(), 0);
@@ -360,12 +375,12 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     let mut u = Ui::new(run.clone());
 
     // Cancel after editing all existing draft fields.
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
-    u.left_exact("SSH 与文件");
-    u.left_exact("显示隐藏文件（点文件）");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
+    u.click_recorded("gate.settings.nav.ssh_files");
+    u.click_recorded("显示隐藏文件（点文件）");
     u.app
         .settings_draft_mut()
         .unwrap()
@@ -373,20 +388,20 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
         .connection
         .keepalive_secs = 90;
     assert!(u.app.settings_draft().unwrap().dirty());
-    u.left_exact("取消");
+    u.click_recorded("取消");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &base);
 
     // Escape after a failed save must discard the retained invalid draft,
     // visible error, located errors and failure state as one unit.
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
     u.app
         .settings_draft_mut()
         .unwrap()
@@ -394,7 +409,7 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
         .terminal
         .font_size = 99;
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
     assert!(u.app.settings_draft().is_some());
     assert!(u.app.settings_draft().unwrap().last_failure().is_some());
     assert!(u.has("保存未生效"));
@@ -418,18 +433,18 @@ fn cancel_escape_and_close_discard_draft_and_reopen_clean_from_effective() {
     assert_open_draft_is_clean(&mut u.app, &base);
 
     // Header close button is a dismissal, not a save.
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("−");
-    u.left_exact("SSH 与文件");
-    u.left_exact("显示隐藏文件（点文件）");
-    u.left_exact("关闭");
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("−");
+    u.click_recorded("gate.settings.nav.ssh_files");
+    u.click_recorded("显示隐藏文件（点文件）");
+    u.click_recorded("关闭");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.visible("恢复默认设置…"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &base);
 }
 
@@ -442,12 +457,12 @@ fn validation_failure_keeps_complete_draft_visible_without_persisting_then_retry
     let base_snapshot = snapshot(&base);
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
-    u.left_exact("SSH 与文件");
-    u.left_exact("显示隐藏文件（点文件）");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
+    u.click_recorded("gate.settings.nav.ssh_files");
+    u.click_recorded("显示隐藏文件（点文件）");
     u.app
         .settings_draft_mut()
         .unwrap()
@@ -455,7 +470,7 @@ fn validation_failure_keeps_complete_draft_visible_without_persisting_then_retry
         .terminal
         .font_size = 99;
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
 
     assert!(
         u.app.settings_draft().is_some(),
@@ -505,7 +520,7 @@ fn validation_failure_keeps_complete_draft_visible_without_persisting_then_retry
         .terminal
         .font_size = 18;
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let expected = Settings {
         theme: ThemeSetting::Dark,
         terminal_font_size: 18,
@@ -534,10 +549,10 @@ fn runtime_apply_failure_rolls_back_persistence_and_runtime_keeps_draft_and_emit
     let base_snapshot = snapshot(&base);
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
     // A valid snapshot value that the M1 legacy runtime cannot represent:
     // validation and persistence must pass first, then runtime application
     // must fail through the real adapter and trigger both compensations.
@@ -548,7 +563,7 @@ fn runtime_apply_failure_rolls_back_persistence_and_runtime_keeps_draft_and_emit
         .appearance
         .ui_scale_percent = 110;
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
 
     assert!(u.app.settings_draft().is_some());
     assert!(u.visible("恢复默认设置…"));
@@ -598,7 +613,7 @@ fn runtime_apply_failure_rolls_back_persistence_and_runtime_keeps_draft_and_emit
         .appearance
         .ui_scale_percent = 100;
     u.settle();
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let expected = Settings {
         theme: ThemeSetting::Dark,
         terminal_font_size: 17,
@@ -630,16 +645,16 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
     let mut a = Ui::new(run_a.clone());
     let mut b = Ui::new(run_b.clone());
 
-    a.left_exact("设置");
-    b.left_exact("设置");
-    a.left_exact("深色");
-    a.left_exact("终端");
-    b.left_exact("终端");
-    a.left_exact("＋");
-    b.left_exact("＋");
-    b.left_exact("＋");
-    a.left_exact("SSH 与文件");
-    a.left_exact("显示隐藏文件（点文件）");
+    a.open_settings();
+    b.open_settings();
+    a.click_recorded("gate.settings.theme.dark");
+    a.click_recorded("gate.settings.nav.terminal");
+    b.click_recorded("gate.settings.nav.terminal");
+    a.click_recorded("＋");
+    b.click_recorded("＋");
+    b.click_recorded("＋");
+    a.click_recorded("gate.settings.nav.ssh_files");
+    a.click_recorded("显示隐藏文件（点文件）");
     b.app
         .settings_draft_mut()
         .unwrap()
@@ -665,7 +680,7 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
     }
 
     // Dismissing A does not clear or persist B's independent draft.
-    a.left_exact("取消");
+    a.click_recorded("取消");
     assert!(a.app.settings_draft().is_none());
     assert_eq!(stored(&run_a), base);
     assert_eq!(stored(&run_b), base);
@@ -678,7 +693,7 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
 
     // Saving B affects only B. A's next session starts clean from A's
     // unchanged effective configuration.
-    b.left_exact("保存");
+    b.click_recorded("保存");
     let expected_b = Settings {
         theme: ThemeSetting::Light,
         terminal_font_size: 18,
@@ -693,7 +708,7 @@ fn separate_open_sessions_and_apps_keep_independent_drafts() {
     assert_eq!(stored(&run_a), base);
     assert!(a.app.last_settings_saved().is_none());
     assert!(a.app.settings_draft().is_none());
-    a.left_exact("设置");
+    a.open_settings();
     assert_open_draft_is_clean(&mut a.app, &base);
     assert!(b.app.settings_draft().is_none());
 }
@@ -724,7 +739,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     assert_eq!(saved_layouts.len(), 1);
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
+    u.open_settings();
     assert!(u.visible("恢复默认设置…"));
     assert!(!u.visible("恢复默认布局"));
     assert!(!u.app.restore_defaults_confirmation_pending());
@@ -732,9 +747,9 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
 
     // Create a non-default draft, including a valid field outside the four
     // legacy settings controls. Confirming Scope::All must reset all of it.
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
     u.app
         .settings_draft_mut()
         .unwrap()
@@ -751,7 +766,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
 
     // Clicking the entry only requests confirmation: the edited draft, the
     // effective settings and the store are all untouched.
-    u.left_exact("恢复默认设置…");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
     assert!(u.visible("确认恢复默认"));
@@ -770,7 +785,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
 
     // Explicit confirmation delegates to confirm_restore_defaults(All). It only
     // writes the draft, reports that saving is still required, and never saves.
-    u.left_exact("确认恢复默认");
+    u.click_recorded("确认恢复默认");
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(u.app.has_restore_defaults_feedback());
     assert!(!u.visible("确认恢复默认"));
@@ -809,7 +824,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     assert!(!u.has("设置已保存并应用"));
 
     // Only the explicit save button commits the restored draft.
-    u.left_exact("保存");
+    u.click_recorded("保存");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
@@ -825,7 +840,7 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     assert!(!u.has("仍需点击“保存”"));
 
     // Reopening is clean from the now-default effective settings.
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &Settings::default());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
@@ -834,9 +849,9 @@ fn restore_defaults_requires_confirmation_then_confirmed_draft_still_needs_expli
     // “恢复默认布局” stays an independent immediate action: no second
     // confirmation is required, layouts are cleared now, and settings are
     // neither reset nor saved by it.
-    u.left_exact("布局与窗口");
+    u.click_recorded("gate.settings.nav.layout");
     assert!(u.visible("恢复默认布局"));
-    u.left_exact("恢复默认布局");
+    u.click_recorded("恢复默认布局");
     assert!(u.has("已恢复所有主机的默认布局"));
     assert!(
         Store::open(&run.db_path, run.profile)
@@ -861,18 +876,18 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     seed(&run, &base);
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("终端");
-    u.left_exact("＋");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
     let edited_snapshot = u.app.settings_draft().unwrap().draft().clone();
     let edited_revision = u.app.settings_draft().unwrap().edit_revision();
 
     // Cancel the confirmation: only the confirmation token disappears.
-    u.left_exact("恢复默认设置…");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     assert!(u.visible("确认恢复默认"));
-    u.left_exact("取消恢复默认");
+    u.click_recorded("取消恢复默认");
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
     assert!(!u.visible("确认恢复默认"));
@@ -893,7 +908,7 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
 
     // Esc while a confirmation is open still closes the settings modal and
     // clears both the pending token and transient feedback.
-    u.left_exact("恢复默认设置…");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     u.key(Key::Escape, Mods::default());
     assert!(u.app.settings_draft().is_none());
@@ -903,16 +918,16 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     assert!(!u.has("确认恢复默认"));
     assert_eq!(u.app.effective_settings(), &base);
     assert_eq!(stored(&run), base);
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &base);
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
     assert!(!u.visible("确认恢复默认"));
 
     // Header close with a pending confirmation discards the draft and state.
-    u.left_exact("恢复默认设置…");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
-    u.left_exact("关闭");
+    u.click_recorded("关闭");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
@@ -920,11 +935,11 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     assert_eq!(stored(&run), base);
 
     // Footer cancel (distinct from 取消恢复默认) discards the draft and state.
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("恢复默认设置…");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
-    u.left_exact("取消");
+    u.click_recorded("取消");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
@@ -934,9 +949,9 @@ fn restore_defaults_confirmation_cancel_and_window_dismissals_clear_state_withou
     assert!(u.app.last_settings_saved().is_none());
 
     // A confirmed result hint is also transient: Esc clears it with the draft.
-    u.left_exact("设置");
-    u.left_exact("恢复默认设置…");
-    u.left_exact("确认恢复默认");
+    u.open_settings();
+    u.click_recorded("恢复默认设置…");
+    u.click_recorded("确认恢复默认");
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(u.app.has_restore_defaults_feedback());
     assert!(u.has("仍需点击“保存”"));
@@ -959,16 +974,16 @@ fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
     let default_snapshot = snapshot(&Settings::default());
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
-    u.left_exact("深色");
-    u.left_exact("恢复默认设置…");
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     let prompt_revision = u.app.settings_draft().unwrap().edit_revision();
 
     // The user edits the draft before confirming. This bumps the edit revision
     // of the real SettingsDraft, so the outstanding prompt is stale even
     // though returning the theme makes the draft equal to the baseline again.
-    u.left_exact("浅色");
+    u.click_recorded("gate.settings.theme.light");
     assert!(u.app.restore_defaults_confirmation_pending());
     {
         let draft = u.app.settings_draft().unwrap();
@@ -979,7 +994,7 @@ fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
 
     // Confirming the stale prompt must be rejected by SettingsDraft; no
     // default value may be written to the draft, effective state or store.
-    u.left_exact("确认恢复默认");
+    u.click_recorded("确认恢复默认");
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(u.app.has_restore_defaults_feedback());
     assert!(u.has("恢复默认确认已失效"));
@@ -1003,10 +1018,10 @@ fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
 
     // Reissuing takes a fresh prompt at the current revision. Only this fresh
     // confirmation applies Scope::All defaults to the draft.
-    u.left_exact("恢复默认设置…");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
-    u.left_exact("确认恢复默认");
+    u.click_recorded("确认恢复默认");
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(u.app.has_restore_defaults_feedback());
     assert!(u.has("草稿已恢复为默认值"));
@@ -1016,7 +1031,7 @@ fn stale_restore_defaults_confirmation_is_rejected_until_reissued() {
     assert_eq!(stored(&run), base);
     assert!(u.app.last_settings_saved().is_none());
 
-    u.left_exact("保存");
+    u.click_recorded("保存");
     assert!(u.app.settings_draft().is_none());
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());
@@ -1038,16 +1053,16 @@ fn save_success_discards_unconfirmed_restore_defaults_confirmation() {
     seed(&run, &base);
     let mut u = Ui::new(run.clone());
 
-    u.left_exact("设置");
-    u.left_exact("终端");
-    u.left_exact("＋");
-    u.left_exact("恢复默认设置…");
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.terminal");
+    u.click_recorded("＋");
+    u.click_recorded("恢复默认设置…");
     assert!(u.app.restore_defaults_confirmation_pending());
     assert!(u.visible("确认恢复默认"));
 
     // Save acts on the current edited draft, not on the unconfirmed defaults.
     // The successful save must also clear the pending confirmation state.
-    u.left_exact("保存");
+    u.click_recorded("保存");
     let expected = Settings {
         theme: ThemeSetting::Light,
         terminal_font_size: 17,
@@ -1068,7 +1083,7 @@ fn save_success_discards_unconfirmed_restore_defaults_confirmation() {
     assert_eq!(event.revision, 1);
     assert_eq!(event.snapshot, snapshot(&expected));
 
-    u.left_exact("设置");
+    u.open_settings();
     assert_open_draft_is_clean(&mut u.app, &expected);
     assert!(!u.app.restore_defaults_confirmation_pending());
     assert!(!u.app.has_restore_defaults_feedback());

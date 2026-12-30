@@ -2,6 +2,7 @@
 //! All network I/O stays in crate::ssh worker; this module only projects lists
 //! and sends workspace/generation/request-scoped intents.
 
+use super::icons::{paint_icon, UiIcon, ICON_STROKE};
 use super::widgets::*;
 use super::*;
 use crate::m1::errors::sanitize_text;
@@ -401,11 +402,8 @@ impl TermPierApp {
         rect: Rect,
     ) {
         ui.painter().rect_filled(rect, 0.0, p.panel);
-        ui.painter().vline(
-            rect.right() - 0.5,
-            rect.y_range(),
-            Stroke::new(1.0, p.border),
-        );
+        ui.painter()
+            .vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, p.line));
         let Some((generation, status)) = self
             .real_ssh
             .workspaces
@@ -471,410 +469,503 @@ impl TermPierApp {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(rect);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("远程文件")
-                            .font(font_bold(14.0))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new("SFTP · 只读")
-                            .font(font_ui(10.6))
-                            .color(p.text_faint),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
-                        let more = ui.add(
-                            egui::Button::new(RichText::new("更多").font(font_ui(11.2)))
-                                .min_size(Vec2::new(40.0, 24.0)),
+
+                // H5 pane head: 44px, padding 0 12 0 15, bottom line, folder
+                // icon + title on the left and a 32px more ic at the right.
+                let (header_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(rect.width(), 44.0), Sense::hover());
+                record_rect(ui, "sftp.panehead", header_rect);
+                ui.painter().rect_filled(header_rect, 0.0, p.panel);
+                ui.painter().hline(
+                    header_rect.x_range(),
+                    header_rect.bottom() - 0.5,
+                    Stroke::new(1.0, p.line),
+                );
+                let mut more_anchor: Option<[f32; 2]> = None;
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(header_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(header_rect);
+                        ui.add_space(15.0);
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_icon(ui.painter(), icon_rect, UiIcon::Folder, p.muted, ICON_STROKE);
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("远程文件")
+                                .font(font_bold(14.0))
+                                .color(p.text),
                         );
-                        if more.clicked() {
-                            let target = state
-                                .selected
-                                .as_ref()
-                                .and_then(|selected| {
-                                    visible_entries.iter().find(|entry| &entry.name == selected)
-                                })
-                                .map(|entry| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            let more = ic_button(ui, p, UiIcon::More, "更多", false);
+                            if more.clicked() {
+                                more_anchor = Some([more.rect.left(), more.rect.bottom() + 2.0]);
+                            }
+                        });
+                    },
+                );
+                if let Some(anchor) = more_anchor {
+                    let target = state
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| {
+                            visible_entries.iter().find(|entry| &entry.name == selected)
+                        })
+                        .map(|entry| {
+                            let path = state
+                                .current_path
+                                .as_deref()
+                                .and_then(|base| join_remote_dir(base, &entry.name))
+                                .unwrap_or_default();
+                            MenuTarget::RealFileRow {
+                                host_id: host_id.to_string(),
+                                name: entry.name.clone(),
+                                path,
+                                kind: entry.kind,
+                            }
+                        })
+                        .unwrap_or_else(|| MenuTarget::RealFileBlank {
+                            host_id: host_id.to_string(),
+                        });
+                    menu_request = Some((target, anchor));
+                }
+
+                // Crumb row: padding 9/10/4, a small up glyph + real remote
+                // path (mono 12 muted), and a 24px copy ic on the right.
+                let (crumb_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(rect.width(), 32.0), Sense::hover());
+                record_rect(ui, "sftp.crumb", crumb_rect);
+                let copy_side = 24.0_f32;
+                let copy_rect = Rect::from_min_size(
+                    pos2(
+                        crumb_rect.right() - 10.0 - copy_side,
+                        crumb_rect.center().y - copy_side * 0.5,
+                    ),
+                    Vec2::splat(copy_side),
+                );
+                let path_text = match &state.current_path {
+                    Some(path) => path.clone(),
+                    None if state.loading || browsing => "正在读取…".to_string(),
+                    None => "/".to_string(),
+                };
+                let content_rect = Rect::from_min_max(
+                    pos2(crumb_rect.left() + 10.0, crumb_rect.top() + 9.0),
+                    pos2(copy_rect.left() - 6.0, crumb_rect.bottom() - 4.0),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(content_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(content_rect);
+                        let (up_icon, _) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        paint_icon(ui.painter(), up_icon, UiIcon::Up, p.faint, ICON_STROKE);
+                        ui.add_space(4.0);
+                        let shown = truncate_to_width(
+                            ui,
+                            &path_text,
+                            font_mono(12.0),
+                            (ui.available_width()).max(20.0),
+                        );
+                        ui.painter().text(
+                            pos2(ui.cursor().left(), content_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            shown,
+                            font_mono(12.0),
+                            p.text_muted,
+                        );
+                    },
+                );
+                let can_copy = connected && browsing && state.current_path.is_some();
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(copy_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        if ic_button_sized_enabled(
+                            ui,
+                            p,
+                            UiIcon::Copy,
+                            "复制路径",
+                            false,
+                            copy_side,
+                            can_copy,
+                        )
+                        .clicked()
+                        {
+                            copy_clicked = true;
+                        }
+                    },
+                );
+
+                // File tools: only real, icon-only actions (32px, gap 4, pad 10).
+                ui.add_space(2.0);
+                let can_parent = connected
+                    && browsing
+                    && state
+                        .current_path
+                        .as_deref()
+                        .and_then(parent_remote_dir)
+                        .is_some();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                    ui.add_space(10.0);
+                    if ic_button_enabled(ui, p, UiIcon::Up, "上一级", false, can_parent).clicked() {
+                        parent_clicked = true;
+                    }
+                    if ic_button_enabled(
+                        ui,
+                        p,
+                        UiIcon::Refresh,
+                        "刷新",
+                        false,
+                        connected && browsing,
+                    )
+                    .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                    let hidden_label = if show_hidden {
+                        "隐藏点文件"
+                    } else {
+                        "显示隐藏文件"
+                    };
+                    if sftp_hidden_toggle(ui, p, show_hidden, hidden_label).clicked() {
+                        let ctx = ui.ctx().clone();
+                        if self.apply_single_setting_change(&ctx, |snapshot| {
+                            snapshot.ssh.show_hidden_files = !show_hidden;
+                        }) {
+                            hidden_toggled = true;
+                            self.set_notice(
+                                NoticeKind::Info,
+                                if show_hidden {
+                                    "已隐藏点文件。"
+                                } else {
+                                    "已显示隐藏文件（点文件）。"
+                                }
+                                .to_string(),
+                            );
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                self.show_real_transfer_tasks(ui, p, host_id);
+                self.show_real_ops_tasks(ui, p, host_id);
+
+                let empty_state = connected && !browsing && state.error.is_none();
+                if empty_state {
+                    // H5 compact empty state: centred 28px folder, one sentence,
+                    // and the real open button. No teaching card, no fake actions.
+                    let top = ui.cursor().top();
+                    let avail_h = (rect.bottom() - top - 4.0).max(110.0);
+                    let content_h = 98.0;
+                    let top_pad = ((avail_h - content_h) * 0.5).max(0.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rect.width(), avail_h),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.add_space(top_pad);
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                icon_rect,
+                                UiIcon::Folder,
+                                p.faint,
+                                ICON_STROKE,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("尚未打开远程目录")
+                                    .font(font_ui(13.0))
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(12.0);
+                            if box_button(ui, p, "打开 SFTP 浏览").clicked() {
+                                activate_clicked = true;
+                            }
+                        },
+                    );
+                } else {
+                    if state.loading {
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("正在通过 SFTP 读取目录…")
+                                    .font(font_ui(12.0))
+                                    .color(p.accent_text),
+                            );
+                        });
+                    }
+                    if state.truncated {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("仅显示前 4096 项，请进入子目录缩小范围。")
+                                    .font(font_ui(12.0))
+                                    .color(p.warn),
+                            );
+                        });
+                    }
+                    if let Some(error) = &state.error {
+                        ui.add_space(2.0);
+                        egui::Frame::new()
+                            .fill(p.danger_soft)
+                            .stroke(Stroke::new(1.0, p.danger))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 10.0).max(80.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "⚠ {}",
+                                            sanitize_text(&error.reason)
+                                        ))
+                                        .font(font_ui(12.0))
+                                        .color(p.danger),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                if connected && box_button(ui, p, "重试读取当前目录").clicked()
+                                {
+                                    retry_clicked = true;
+                                }
+                            });
+                        ui.add_space(2.0);
+                    }
+                    if !connected && state.error.is_none() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "等待 SSH 连接（{}）：不会另行登录。",
+                                    super::real_ssh::status_text(&status)
+                                ))
+                                .font(font_ui(12.0))
+                                .color(p.text_muted),
+                            );
+                        });
+                    }
+                    if state.current_path.is_some() {
+                        let (head_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(rect.width(), 31.0),
+                            Sense::hover(),
+                        );
+                        record_rect(ui, "sftp.filehead", head_rect);
+                        ui.painter().rect_filled(head_rect, 0.0, p.strip);
+                        ui.painter().hline(
+                            head_rect.x_range(),
+                            head_rect.top() + 0.5,
+                            Stroke::new(1.0, p.soft),
+                        );
+                        ui.painter().hline(
+                            head_rect.x_range(),
+                            head_rect.bottom() - 0.5,
+                            Stroke::new(1.0, p.soft),
+                        );
+                        ui.painter().text(
+                            pos2(head_rect.left() + 14.0, head_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "名称 ↑",
+                            font_ui(12.0),
+                            p.faint,
+                        );
+                        ui.painter().text(
+                            pos2(head_rect.right() - 14.0, head_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            "大小",
+                            font_ui(12.0),
+                            p.faint,
+                        );
+                    }
+                    let list_top = ui.cursor().top();
+                    let list_height = (rect.bottom() - list_top - 4.0).max(60.0);
+                    ScrollArea::vertical()
+                        .id_salt(("tp_real_sftp_files", host_id))
+                        .auto_shrink([false, false])
+                        .max_height(list_height)
+                        .show(ui, |ui| {
+                            ui.set_width((rect.width() - 4.0).max(80.0));
+                            let viewport_start = ui.cursor().top();
+                            if visible_entries.is_empty()
+                                && !state.loading
+                                && state.error.is_none()
+                                && connected
+                                && state.activated
+                            {
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(12.0);
+                                    let text = if state.current_path.is_some() {
+                                        if hidden_count > 0 && !show_hidden {
+                                            format!(
+                                                "此目录只有 {hidden_count} 个隐藏文件（当前不显示隐藏文件）。"
+                                            )
+                                        } else {
+                                            "空目录".to_string()
+                                        }
+                                    } else {
+                                        "等待读取 home 目录…".to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(text)
+                                            .font(font_ui(12.0))
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            }
+                            for entry in &visible_entries {
+                                let width = ui.available_width().max(80.0);
+                                let (row_rect, response) =
+                                    ui.allocate_exact_size(Vec2::new(width, 33.0), Sense::click());
+                                record_rect(ui, format!("sftp.row:{}", entry.name), row_rect);
+                                let selected =
+                                    state.selected.as_deref() == Some(entry.name.as_str());
+                                if selected {
+                                    ui.painter().rect_filled(row_rect, 0.0, p.selected);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            row_rect.min,
+                                            Vec2::new(2.0, row_rect.height()),
+                                        ),
+                                        0.0,
+                                        p.blue,
+                                    );
+                                } else if response.hovered() {
+                                    ui.painter().rect_filled(row_rect, 0.0, p.hover);
+                                }
+                                let left = row_rect.left() + 12.0;
+                                let icon_rect = Rect::from_center_size(
+                                    pos2(left + 8.5, row_rect.center().y),
+                                    Vec2::splat(17.0),
+                                );
+                                let icon_color = match entry.kind {
+                                    SftpEntryKind::Symlink => p.warn,
+                                    SftpEntryKind::Other => p.muted,
+                                    _ if selected => p.blue,
+                                    _ => p.muted,
+                                };
+                                paint_sftp_entry_icon(
+                                    ui.painter(),
+                                    icon_rect,
+                                    entry.kind,
+                                    icon_color,
+                                );
+                                let size_text = format_size(entry.size);
+                                let size_font = font_mono(12.0);
+                                let size_w = text_width(ui, &size_text, size_font.clone());
+                                let name_left = left + 17.0 + 9.0;
+                                let name_width = (row_rect.right()
+                                    - 14.0
+                                    - size_w
+                                    - 12.0
+                                    - name_left)
+                                    .max(24.0);
+                                let name_color = match entry.kind {
+                                    SftpEntryKind::Symlink => p.warn,
+                                    SftpEntryKind::Other => p.muted,
+                                    _ => p.text,
+                                };
+                                let shown = truncate_to_width(
+                                    ui,
+                                    &entry.name,
+                                    font_ui(13.0),
+                                    name_width,
+                                );
+                                ui.painter().text(
+                                    pos2(name_left, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    shown,
+                                    font_ui(13.0),
+                                    name_color,
+                                );
+                                ui.painter().text(
+                                    pos2(row_rect.right() - 14.0, row_rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    size_text,
+                                    size_font,
+                                    if selected { p.muted } else { p.faint },
+                                );
+                                let mode_bits = entry.mode & 0o7777;
+                                let tooltip = format!(
+                                    "{}\n类型: {}\n大小: {} 字节 ({})\n权限: {} ({:04o})\n修改时间: {}{}",
+                                    entry.name,
+                                    kind_label(entry.kind),
+                                    entry.size,
+                                    format_size(entry.size),
+                                    entry.permissions,
+                                    mode_bits,
+                                    format_mtime(entry.modified),
+                                    if entry.kind == SftpEntryKind::Symlink {
+                                        "\n符号链接仅显示，不跟随、不读取目标。"
+                                    } else if entry.kind == SftpEntryKind::Directory {
+                                        "\n单击进入目录（SFTP 只读浏览）。"
+                                    } else {
+                                        "\n只读浏览。"
+                                    }
+                                );
+                                let response = response.on_hover_text(tooltip);
+                                if response.clicked() {
+                                    if entry.kind == SftpEntryKind::Directory {
+                                        enter_entry = Some(entry.clone());
+                                    } else {
+                                        select = Some(entry.name.clone());
+                                    }
+                                }
+                                if response.secondary_clicked() {
                                     let path = state
                                         .current_path
                                         .as_deref()
                                         .and_then(|base| join_remote_dir(base, &entry.name))
                                         .unwrap_or_default();
-                                    MenuTarget::RealFileRow {
-                                        host_id: host_id.to_string(),
-                                        name: entry.name.clone(),
-                                        path,
-                                        kind: entry.kind,
-                                    }
-                                })
-                                .unwrap_or_else(|| MenuTarget::RealFileBlank {
-                                    host_id: host_id.to_string(),
-                                });
-                            menu_request = Some((target, [more.rect.left(), more.rect.bottom() + 2.0]));
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("路径").font(font_ui(10.8)).color(p.text_faint));
-                    match &state.current_path {
-                        Some(path) => {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(path).font(font_mono(11.0)).color(p.text),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                        }
-                        None => {
-                            ui.label(
-                                RichText::new(if state.loading {
-                                "正在读取 home 目录…"
-                            } else if browsing {
-                                "（登录 home 目录）"
-                            } else {
-                                "（尚未打开 SFTP 浏览）"
-                            })
-                                    .font(font_mono(11.0))
-                                    .color(p.text_muted),
-                            );
-                        }
-                    }
-                });
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(10.0);
-                    let can_parent = connected
-                        && browsing
-                        && state
-                            .current_path
-                            .as_deref()
-                            .and_then(parent_remote_dir)
-                            .is_some();
-                    if ui
-                        .add_enabled(can_parent, egui::Button::new("↥ 上级"))
-                        .on_hover_text("返回上一级目录")
-                        .clicked()
-                    {
-                        parent_clicked = true;
-                    }
-                    if ui
-                        .add_enabled(connected && browsing, egui::Button::new("刷新"))
-                        .on_hover_text("重新读取当前目录（不重连，不重认证）")
-                        .clicked()
-                    {
-                        refresh_clicked = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            connected && browsing && state.current_path.is_some(),
-                            egui::Button::new("复制路径"),
-                        )
-                        .on_hover_text("复制当前远程路径")
-                        .clicked()
-                    {
-                        copy_clicked = true;
-                    }
-                    let hidden_label = if show_hidden { "隐藏点文件" } else { "显示隐藏文件" };
-                    let target_hidden = !show_hidden;
-                    if ui
-                        .button(hidden_label)
-                        .on_hover_text("点击后自动以设置草稿保存并应用；也可在设置中修改")
-                        .clicked()
-                    {
-                        let ctx = ui.ctx().clone();
-                        if self.apply_single_setting_change(&ctx, |snapshot| {
-                            snapshot.ssh.show_hidden_files = target_hidden;
-                        }) {
-                            hidden_toggled = true;
-                            self.set_notice(
-                                NoticeKind::Info,
-                                if target_hidden {
-                                    "已显示隐藏文件（点文件）。"
-                                } else {
-                                    "已隐藏点文件。"
-                                },
-                            );
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                self.show_real_transfer_tasks(ui, p, host_id);
-                self.show_real_ops_tasks(ui, p, host_id);
-                if connected && !browsing && state.error.is_none() {
-                    egui::Frame::new()
-                        .fill(p.surface)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 8))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 10.0).max(80.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "按需在同一已认证 SSH 连接上打开 SFTP 子系统，只读浏览远程目录。不会重新登录，也不在终端 Shell 中执行 ls/find。",
-                                    )
-                                    .font(font_ui(11.0))
-                                    .color(p.text_muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                            ui.add_space(4.0);
-                            if ui.button("打开 SFTP 浏览（只读）").clicked() {
-                                activate_clicked = true;
+                                    let pos = ui
+                                        .ctx()
+                                        .input(|i| i.pointer.interact_pos())
+                                        .map(|pos| [pos.x, pos.y])
+                                        .unwrap_or([row_rect.left(), row_rect.bottom()]);
+                                    menu_request = Some((
+                                        MenuTarget::RealFileRow {
+                                            host_id: host_id.to_string(),
+                                            name: entry.name.clone(),
+                                            path,
+                                            kind: entry.kind,
+                                        },
+                                        pos,
+                                    ));
+                                }
+                            }
+                            if connected {
+                                let used = (ui.cursor().top() - viewport_start).max(0.0);
+                                let blank_height = (list_height - used).max(70.0);
+                                let (_, blank) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), blank_height),
+                                    Sense::click(),
+                                );
+                                if blank.clicked() {
+                                    clear_selection = true;
+                                }
+                                if blank.secondary_clicked() {
+                                    let pos = ui
+                                        .ctx()
+                                        .input(|i| i.pointer.interact_pos())
+                                        .map(|pos| [pos.x, pos.y])
+                                        .unwrap_or([rect.left() + 10.0, list_top]);
+                                    menu_request = Some((
+                                        MenuTarget::RealFileBlank {
+                                            host_id: host_id.to_string(),
+                                        },
+                                        pos,
+                                    ));
+                                }
                             }
                         });
                 }
-                if state.loading {
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("正在通过 SFTP 读取目录…")
-                                .font(font_ui(11.2))
-                                .color(p.accent_text),
-                        );
-                    });
-                }
-                if state.truncated {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("目录条目超过 4096 项，仅显示前 4096 项；可按名称搜索或进入子目录缩小范围。")
-                                .font(font_ui(10.8))
-                                .color(p.warn),
-                        );
-                    });
-                }
-                if let Some(error) = &state.error {
-                    ui.add_space(2.0);
-                    egui::Frame::new()
-                        .fill(p.danger_soft)
-                        .stroke(Stroke::new(1.0, p.danger))
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 10.0).max(80.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "⚠ {}",
-                                        sanitize_text(&error.reason)
-                                    ))
-                                        .font(font_ui(11.0))
-                                        .color(p.danger),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                            if connected && ui.button("重试读取当前目录").clicked() {
-                                retry_clicked = true;
-                            }
-                        });
-                    ui.add_space(2.0);
-                }
-                if !connected && state.error.is_none() {
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "等待 SSH 连接（{}）：文件浏览使用同一条连接，不会另行登录。",
-                                super::real_ssh::status_text(&status)
-                            ))
-                            .font(font_ui(11.2))
-                            .color(p.text_muted),
-                        );
-                    });
-                }
-                let list_top = ui.cursor().top();
-                let list_height = (rect.bottom() - list_top - 4.0).max(60.0);
-                ScrollArea::vertical()
-                    .id_salt(("tp_real_sftp_files", host_id))
-                    .auto_shrink([false, false])
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        ui.set_width((rect.width() - 4.0).max(80.0));
-                        let viewport_start = ui.cursor().top();
-                        if visible_entries.is_empty()
-                            && !state.loading
-                            && state.error.is_none()
-                            && connected
-                            && state.activated
-                        {
-                            ui.add_space(12.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(12.0);
-                                let text = if state.current_path.is_some() {
-                                    if hidden_count > 0 && !show_hidden {
-                                        format!("此目录只有 {hidden_count} 个隐藏文件（当前不显示隐藏文件）。")
-                                    } else {
-                                        "空目录".to_string()
-                                    }
-                                } else {
-                                    "等待读取 home 目录…".to_string()
-                                };
-                                ui.label(
-                                    RichText::new(text)
-                                        .font(font_ui(11.4))
-                                        .color(p.text_muted),
-                                );
-                            });
-                        }
-                        for entry in &visible_entries {
-                            let width = ui.available_width().max(80.0);
-                            let (row_rect, response) =
-                                ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
-                            let selected = state.selected.as_deref() == Some(entry.name.as_str());
-                            if selected || response.hovered() {
-                                ui.painter().rect_filled(
-                                    row_rect.shrink2(Vec2::new(2.0, 1.0)),
-                                    egui::CornerRadius::same(4),
-                                    if selected { p.accent_soft } else { p.button_hover },
-                                );
-                            }
-                            let left = row_rect.left() + 8.0;
-                            let name_width = (row_rect.width() - 16.0 - 62.0).max(32.0);
-                            let shown = truncate_to_width(
-                                ui,
-                                &entry.name,
-                                font_ui(12.4),
-                                name_width,
-                            );
-                            let name_color = match entry.kind {
-                                SftpEntryKind::Symlink => p.warn,
-                                SftpEntryKind::Other => p.text_muted,
-                                _ => p.text,
-                            };
-                            ui.painter().text(
-                                pos2(left, row_rect.top() + 5.0),
-                                Align2::LEFT_TOP,
-                                shown,
-                                font_ui(12.4),
-                                name_color,
-                            );
-                            ui.painter().text(
-                                pos2(row_rect.right() - 6.0, row_rect.top() + 6.0),
-                                Align2::RIGHT_TOP,
-                                format_size(entry.size),
-                                font_mono(10.6),
-                                p.text_muted,
-                            );
-                            let mode_bits = entry.mode & 0o7777;
-                            let meta = format!(
-                                "{} · {} {:04o}",
-                                kind_label(entry.kind),
-                                entry.permissions,
-                                mode_bits
-                            );
-                            let shown_meta = truncate_to_width(
-                                ui,
-                                &meta,
-                                font_ui(10.2),
-                                (row_rect.width() - 16.0).max(50.0),
-                            );
-                            ui.painter().text(
-                                pos2(left, row_rect.top() + 22.0),
-                                Align2::LEFT_TOP,
-                                shown_meta,
-                                font_ui(10.2),
-                                if entry.kind == SftpEntryKind::Symlink {
-                                    p.warn
-                                } else {
-                                    p.text_faint
-                                },
-                            );
-                            let mtime_text = format!("修改于 {}", format_mtime(entry.modified));
-                            let shown_mtime = truncate_to_width(
-                                ui,
-                                &mtime_text,
-                                font_ui(10.0),
-                                (row_rect.width() - 16.0).max(50.0),
-                            );
-                            ui.painter().text(
-                                pos2(left, row_rect.top() + 37.0),
-                                Align2::LEFT_TOP,
-                                shown_mtime,
-                                font_ui(10.0),
-                                p.text_faint,
-                            );
-                            let tooltip = format!(
-                                "{}\n类型: {}\n大小: {} 字节 ({})\n权限: {} ({:04o})\n修改时间: {}{}",
-                                entry.name,
-                                kind_label(entry.kind),
-                                entry.size,
-                                format_size(entry.size),
-                                entry.permissions,
-                                mode_bits,
-                                format_mtime(entry.modified),
-                                if entry.kind == SftpEntryKind::Symlink {
-                                    "\n符号链接仅显示，不跟随、不读取目标。"
-                                } else if entry.kind == SftpEntryKind::Directory {
-                                    "\n单击进入目录（SFTP 只读浏览）。"
-                                } else {
-                                    "\n只读浏览；打开/编辑文件不在 04a 范围。"
-                                }
-                            );
-                            let response = response.on_hover_text(tooltip);
-                            if response.clicked() {
-                                if entry.kind == SftpEntryKind::Directory {
-                                    enter_entry = Some(entry.clone());
-                                } else {
-                                    select = Some(entry.name.clone());
-                                }
-                            }
-                            if response.secondary_clicked() {
-                                let path = state
-                                    .current_path
-                                    .as_deref()
-                                    .and_then(|base| join_remote_dir(base, &entry.name))
-                                    .unwrap_or_default();
-                                let pos = ui
-                                    .ctx()
-                                    .input(|i| i.pointer.interact_pos())
-                                    .map(|pos| [pos.x, pos.y])
-                                    .unwrap_or([row_rect.left(), row_rect.bottom()]);
-                                menu_request = Some((
-                                    MenuTarget::RealFileRow {
-                                        host_id: host_id.to_string(),
-                                        name: entry.name.clone(),
-                                        path,
-                                        kind: entry.kind,
-                                    },
-                                    pos,
-                                ));
-                            }
-                        }
-                        if connected {
-                            // Cover the whole remaining visible blank area below
-                            // the rows (including empty directories); keep at
-                            // least a 70px blank tail when the list scrolls.
-                            let used = (ui.cursor().top() - viewport_start).max(0.0);
-                            let blank_height = (list_height - used).max(70.0);
-                            let (_, blank) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), blank_height),
-                                Sense::click(),
-                            );
-                            if blank.clicked() {
-                                clear_selection = true;
-                            }
-                            if blank.secondary_clicked() {
-                                let pos = ui
-                                    .ctx()
-                                    .input(|i| i.pointer.interact_pos())
-                                    .map(|pos| [pos.x, pos.y])
-                                    .unwrap_or([rect.left() + 10.0, list_top]);
-                                menu_request = Some((
-                                    MenuTarget::RealFileBlank {
-                                        host_id: host_id.to_string(),
-                                    },
-                                    pos,
-                                ));
-                            }
-                        }
-                    });
             },
         );
         if hidden_toggled {
@@ -908,5 +999,141 @@ impl TermPierApp {
         if let Some((target, pos)) = menu_request {
             self.open_menu(target, pos);
         }
+    }
+}
+
+/// 32x32 frameless hidden-files toggle with a local vector eye icon (the shared
+/// icon set has no eye glyph). Active uses the standard selected/blue state.
+fn sftp_hidden_toggle(ui: &mut Ui, p: &Palette, active: bool, label: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let fill = if active || pressed {
+        p.selected
+    } else if hovered {
+        p.hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), fill);
+    }
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.5),
+            egui::CornerRadius::same(5),
+            Stroke::new(2.0, p.focus),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if active {
+        p.blue
+    } else if hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    paint_sftp_eye(ui.painter(), rect, color, active);
+    record_rect(ui, label, rect);
+    if active {
+        record_rect(ui, "sftp.hidden.active", rect);
+    } else {
+        record_rect(ui, "sftp.hidden.inactive", rect);
+    }
+    let response = if enabled {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+fn paint_sftp_eye(painter: &egui::Painter, rect: Rect, color: egui::Color32, open: bool) {
+    let c = rect.center();
+    let half_w = 8.0;
+    let h = 4.8;
+    let mut top = Vec::new();
+    let mut bottom = Vec::new();
+    for i in 0..=14 {
+        let t = -1.0 + 2.0 * (i as f32 / 14.0);
+        let x = c.x + half_w * t;
+        let dy = h * (1.0 - t * t);
+        top.push(pos2(x, c.y - dy));
+        bottom.push(pos2(x, c.y + dy));
+    }
+    let stroke = Stroke::new(1.75, color);
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bottom, stroke));
+    painter.circle_stroke(c, 2.3, Stroke::new(1.6, color));
+    if !open {
+        painter.line_segment(
+            [pos2(c.x - 6.5, c.y + 6.5), pos2(c.x + 6.5, c.y - 6.5)],
+            stroke,
+        );
+    }
+}
+
+fn paint_sftp_entry_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    kind: SftpEntryKind,
+    color: egui::Color32,
+) {
+    if kind == SftpEntryKind::Directory {
+        paint_icon(painter, rect, UiIcon::Folder, color, ICON_STROKE);
+        return;
+    }
+    // Generic linear document icon for files, symlinks and other entries.
+    let r = rect.shrink(2.0);
+    let fold = 4.0;
+    let stroke = Stroke::new(1.5, color);
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(r.left(), r.top()),
+            pos2(r.right() - fold, r.top()),
+            pos2(r.right(), r.top() + fold),
+            pos2(r.right(), r.bottom()),
+            pos2(r.left(), r.bottom()),
+            pos2(r.left(), r.top()),
+        ],
+        stroke,
+    ));
+    painter.line_segment(
+        [
+            pos2(r.right() - fold, r.top()),
+            pos2(r.right() - fold, r.top() + fold),
+        ],
+        Stroke::new(1.25, color),
+    );
+    painter.line_segment(
+        [
+            pos2(r.right() - fold, r.top() + fold),
+            pos2(r.right(), r.top() + fold),
+        ],
+        Stroke::new(1.25, color),
+    );
+    painter.line_segment(
+        [
+            pos2(r.left() + 3.0, r.bottom() - 4.0),
+            pos2(r.right() - 3.0, r.bottom() - 4.0),
+        ],
+        Stroke::new(1.25, color),
+    );
+    if kind == SftpEntryKind::Symlink {
+        painter.line_segment(
+            [
+                pos2(r.left() + 3.0, r.top() + 5.0),
+                pos2(r.right() - 5.0, r.top() + 5.0),
+            ],
+            Stroke::new(1.5, color),
+        );
     }
 }

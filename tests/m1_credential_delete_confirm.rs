@@ -3,17 +3,19 @@
 
 mod b02_support;
 
-use b02_support::{ExecResponder, ExecResponseSpec, ServerConfig, TestSshServer, WriteSftpFs};
+use b02_support::{ServerConfig, TestSshServer};
 use eframe::App;
 use egui::{vec2, Context, Event, Modifiers as Mods, PointerButton as Btn, Pos2, Rect};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use termpier::app::widgets::recorded_rect;
 use termpier::app::TermPierApp;
 use termpier::cli::{CliOptions, RunConfig};
+use termpier::config::ConfigState;
 use termpier::credentials::load_secret;
 use termpier::m1::errors::OperationState;
+use termpier::model::{EnvTag, SshHostDraft};
 use termpier::store::{Profile, Store};
 
 struct Ui {
@@ -29,20 +31,36 @@ struct Ui {
 }
 
 impl Ui {
-    fn new() -> Self {
+    fn with_host(server: &TestSshServer, name: &str) -> (Self, String) {
         let dir = tempfile::tempdir().unwrap();
         let run = RunConfig::from_options(&CliOptions {
             demo: false,
             data_dir: Some(dir.path().into()),
             ..Default::default()
         });
+        let host_id = {
+            let mut store = Store::open(&run.db_path, Profile::Normal).unwrap();
+            let mut config = ConfigState::default();
+            let host = config
+                .add_ssh_host(SshHostDraft {
+                    name: name.to_string(),
+                    address: "127.0.0.1".into(),
+                    port: server.port,
+                    username: "dev".into(),
+                    env: EnvTag::Test,
+                    group_id: None,
+                })
+                .unwrap();
+            store.save_config(&config).unwrap();
+            host.id
+        };
         let ctx = Context::default();
         let app = TermPierApp::new(
             &eframe::CreationContext::_new_kittest(ctx.clone()),
             run.clone(),
         )
         .unwrap();
-        let mut s = Self {
+        let mut ui = Self {
             ctx,
             app,
             frame: eframe::Frame::_new_kittest(),
@@ -53,8 +71,8 @@ impl Ui {
             labels: vec![],
             _dir: dir,
         };
-        s.settle();
-        s
+        ui.settle();
+        (ui, host_id)
     }
 
     fn step(&mut self, events: Vec<Event>, modifiers: Mods) {
@@ -178,37 +196,24 @@ impl Ui {
         self.settle();
     }
 
-    /// Click the standard title-bar close (X) control of an egui Window.
-    /// The close icon is painted with strokes, so locate it from the window
-    /// rectangle remembered by egui and the title label's vertical center.
-    fn click_window_close(&mut self, window_id: &str, title: &str) {
-        let title_y = self.find(title).y;
-        let area = self
-            .ctx
-            .memory(|memory| memory.area_rect(egui::Id::new(window_id)))
-            .expect("modal window area should be remembered");
-        // egui's remembered area rectangle includes the window shadow, so the
-        // title-bar button sits about 24-38px inside its right edge.
-        for offset in [31.0, 29.0, 33.0, 27.0, 35.0] {
-            let pos = Pos2::new(area.right() - offset, title_y);
-            self.click(pos, Btn::Primary);
-            if !self.has(title) {
-                return;
-            }
-        }
-        panic!("could not close window {window_id} via its title-bar close control");
+    fn click_recorded(&mut self, key: &str) {
+        let rect = recorded_rect(&self.ctx, key).unwrap_or_else(|| {
+            panic!(
+                "missing recorded rect {key}; visible tail: {:?}",
+                self.labels.iter().rev().take(25).collect::<Vec<_>>()
+            )
+        });
+        self.click(rect.center(), Btn::Primary);
     }
 
-    fn replace_text(&mut self, text: &str) {
-        self.key(
-            egui::Key::A,
-            Mods {
-                ctrl: true,
-                command: true,
-                ..Mods::default()
-            },
-        );
-        self.text(text);
+    fn click_rect(&mut self, key: &str) {
+        self.click_recorded(key);
+    }
+
+    fn click_dialog_close(&mut self) {
+        // New H5 dialog title-bar X: the title bar records this key; only one
+        // modal is open at this point, so 关闭 is unique.
+        self.click_recorded("关闭");
     }
 
     fn pump(&mut self, seconds: u64, mut predicate: impl FnMut(&Ui) -> bool) {
@@ -231,48 +236,13 @@ impl Ui {
 
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
-fn add_local_host(u: &mut Ui, server: &TestSshServer, name: &str) {
-    u.left("＋ 添加 SSH 主机");
-    u.text(name);
-    u.left("例如：192.0.2.10 或 api.internal");
-    u.text("127.0.0.1");
-    let port_pos = u.find("22");
-    u.click(port_pos, Btn::Primary);
-    u.replace_text(&server.port.to_string());
-    u.left("例如：dev");
-    u.text("dev");
-    u.left("保存主机");
-    u.pump(5, |ui| ui.visible("连接…"));
-}
-
-fn left_contains(u: &mut Ui, needle: &str) {
-    let pos = u
-        .labels
-        .iter()
-        .rev()
-        .find(|(text, _)| text.contains(needle))
-        .unwrap_or_else(|| {
-            panic!(
-                "missing label containing {needle}; visible tail: {:?}",
-                u.labels.iter().rev().take(25).collect::<Vec<_>>()
-            )
-        })
-        .1;
-    u.click(pos, Btn::Primary);
-}
-
-fn open_first_connection_prompt(_u: &mut Ui, _server: &TestSshServer) {}
-
-fn login_host_and_accept_host_key(u: &mut Ui, server: &TestSshServer) {
-    open_first_connection_prompt(u, server);
-    u.left("接受并继续");
-    u.pump(8, |_| server.snapshot().shell_requests > 0);
-    u.pump(6, |ui| ui.visible("终端 1"));
-}
-
-fn open_sftp_browser(u: &mut Ui) {
-    u.pump(6, |ui| ui.visible("打开 SFTP 浏览（只读）"));
-    u.left("打开 SFTP 浏览（只读）");
+fn open_forget_dialog(u: &mut Ui, host_id: &str) {
+    // New H5 host row: 忘记已保存凭据 lives in the row's More menu, not as a
+    // directly visible button. Open that real menu before choosing the action.
+    u.click_recorded(&format!("ssh.host.more:{host_id}"));
+    u.pump(4, |ui| ui.visible("忘记已保存凭据"));
+    u.left("忘记已保存凭据");
+    u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
 }
 
 #[test]
@@ -292,9 +262,8 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
         password: secret.clone(),
         ..Default::default()
     });
-    let mut u = Ui::new();
-    add_local_host(&mut u, &server, "p01-saved-delete-confirm");
-    u.left("连接…");
+    let (mut u, host_id) = Ui::with_host(&server, "p01-saved-delete-confirm");
+    u.click_rect(&format!("ssh.host.connect:{host_id}"));
     u.pump(8, |ui| {
         ui.visible("认证成功后保存到系统凭据库（默认仅本次使用）")
     });
@@ -330,20 +299,18 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
         Some(secret.as_str())
     );
 
-    // Close the workspace so the host config card (and its forget button) is
-    // shown again; the saved credential itself must remain untouched.
+    // Close the workspace so the host row (and its More actions menu) is shown
+    // again; the saved credential itself must remain untouched.
     u.app.shutdown_real_background_work();
     u.settle();
-    u.left("p01-saved-delete-confirm");
-    u.settle();
-
-    // Clicking the real "忘记已保存凭据" button now opens a confirmation modal
-    // showing target host and non-secret reference, not the secret value.
-    u.pump(8, |ui| ui.visible("忘记已保存凭据"));
-    u.left("忘记已保存凭据");
-    u.pump(3, |ui| {
-        ui.visible("删除已保存的凭据？") && ui.visible("确认删除已保存凭据")
+    u.pump(8, |ui| {
+        recorded_rect(&ui.ctx, &format!("ssh.host.more:{host_id}")).is_some()
     });
+
+    // Choosing the real host-row More -> 忘记已保存凭据 opens the confirmation
+    // showing the target host and non-secret reference, not the secret value.
+    open_forget_dialog(&mut u, &host_id);
+    assert!(u.visible("删除已保存的凭据？") && u.visible("确认删除已保存凭据"));
     assert!(u.visible("取消"));
     let cancel_pos = u.find("取消");
     let confirm_pos = u.find("确认删除已保存凭据");
@@ -410,8 +377,7 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
     );
 
     // Esc: same no-write guarantee and token revoked.
-    u.left("忘记已保存凭据");
-    u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
+    open_forget_dialog(&mut u, &host_id);
     assert!(u.app.pending_credential_forget_binding().is_some());
     u.key(egui::Key::Escape, Mods::default());
     u.pump(3, |ui| !ui.visible("删除已保存的凭据？"));
@@ -435,10 +401,9 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
     );
 
     // Standard window close (X): same no-write guarantee and token revoked.
-    u.left("忘记已保存凭据");
-    u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
+    open_forget_dialog(&mut u, &host_id);
     assert!(u.app.pending_credential_forget_binding().is_some());
-    u.click_window_close("tp_ssh_credential_forget_modal", "删除已保存的凭据？");
+    u.click_dialog_close();
     u.pump(3, |ui| !ui.visible("删除已保存的凭据？"));
     assert_eq!(u.app.active_confirmation_count(), 0);
     assert_eq!(
@@ -461,8 +426,7 @@ fn forget_saved_credential_requires_confirmation_and_clears_ref_only_after_real_
 
     // Confirm: same-frame double click sends one delete (gate), only real
     // CredentialResult::Deleted success clears the persisted reference.
-    u.left("忘记已保存凭据");
-    u.pump(3, |ui| ui.visible("确认删除已保存凭据"));
+    open_forget_dialog(&mut u, &host_id);
     let binding = u
         .app
         .pending_credential_forget_binding()
