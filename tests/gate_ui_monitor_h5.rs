@@ -69,7 +69,10 @@ fn remote_metrics_missing_zero_and_paused_snapshot() {
     h.processes_ok(processes_sample(2), at);
     h.settle();
     h.set_tab(0);
-    h.fast_ok(build_fast_diff(Some(&prev), &cur, 1000).0, at + 7000);
+    // 120 seconds later the overview still refreshes Fast/System, while the
+    // process snapshot from the Processes tab remains from the original time
+    // and must be visibly marked paused (a stopped channel, not a live value).
+    h.fast_ok(build_fast_diff(Some(&prev), &cur, 1000).0, at + 120_000);
     h.settle();
     for text in [
         "↓ 1.0 KiB/s  ↑ 2.0 KiB/s",
@@ -79,15 +82,23 @@ fn remote_metrics_missing_zero_and_paused_snapshot() {
         assert!(h.has_text(text), "{text}");
     }
     assert!(!h.has_text(&old));
-    let snapshot = format!("进程快照 {}", old.strip_prefix("更新于 ").unwrap());
-    assert!(h.has_text(&snapshot));
-    assert!(!h.has_text(&format!("{snapshot} · 已暂停")));
+    let snapshot = format!("进程快照 {} · 已暂停", old.strip_prefix("更新于 ").unwrap());
+    assert!(
+        h.has_text(&snapshot),
+        "Overview must keep the original process snapshot time but mark it paused"
+    );
+    assert!(h
+        .text_exact(&format!(
+            "进程快照 {}",
+            old.strip_prefix("更新于 ").unwrap()
+        ))
+        .is_none());
     // A failed process sample hides the old snapshot rather than presenting
     // it as live; ordinary overview blocks remain available.
-    h.processes_error("paused/failed process sample", Some(6000), at + 8000);
+    h.processes_error("paused/failed process sample", Some(6000), at + 120_500);
     h.settle();
     assert!(h.recorded("monitor.block.processes").is_empty());
-    assert!(!h.has_text(&format!("{snapshot} · 已暂停")));
+    assert!(!h.has_text(&snapshot));
     assert_eq!(h.recorded("monitor.block.cpu").len(), 1);
     // Pausing hides ordinary metric blocks; only the paused state remains.
     h.set_paused(true);

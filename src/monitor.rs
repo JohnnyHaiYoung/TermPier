@@ -1673,3 +1673,46 @@ impl MonitorRuntime {
         state.retry_after_ms = Some(retry);
     }
 }
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+
+    fn drain_ready(scheduler: &mut MonitorRuntime, now: Instant) -> Vec<MonitorKind> {
+        let mut jobs = Vec::new();
+        while let Some(kind) = scheduler.next_job(now) {
+            jobs.push(kind);
+            scheduler.in_flight = None;
+        }
+        jobs
+    }
+
+    #[test]
+    fn process_sampling_stops_on_overview_and_resumes_only_when_expanded() {
+        let now = Instant::now();
+        let mut scheduler = MonitorRuntime::new();
+        // Processes tab: the process channel is scheduled with Fast/System.
+        scheduler.configure(true, true, false, now);
+        let processes_tab = drain_ready(&mut scheduler, now);
+        assert!(processes_tab.contains(&MonitorKind::Processes));
+
+        // Switching back to Overview stops process scheduling. A manual
+        // overview refresh still schedules only Fast and System.
+        scheduler.configure(true, false, false, now);
+        scheduler.refresh_now(now);
+        let overview = drain_ready(&mut scheduler, now);
+        assert!(!overview.contains(&MonitorKind::Processes));
+        assert!(overview.contains(&MonitorKind::Fast));
+        assert!(overview.contains(&MonitorKind::System));
+
+        // Reopening Processes schedules the process channel again.
+        scheduler.configure(true, true, false, now);
+        let resumed = drain_ready(&mut scheduler, now);
+        assert!(resumed.contains(&MonitorKind::Processes));
+
+        // Pausing the whole panel clears scheduled work; no process backfill.
+        scheduler.configure(false, false, false, now);
+        scheduler.refresh_now(now);
+        assert!(scheduler.next_job(now).is_none());
+    }
+}

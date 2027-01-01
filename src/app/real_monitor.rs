@@ -1775,9 +1775,13 @@ fn render_monitor_overview(ui: &mut Ui, p: &Palette, view: &HostMonitorUi) {
         if let Some(procs) = view.processes.data.as_ref().filter(|_| view.processes.ok) {
             if !procs.processes.is_empty() {
                 let card = monitor_card(ui, p, |ui| {
+                    // Process sampling is only active on the Processes tab; on
+                    // Overview a retained sample is an older, stopped snapshot.
+                    // Keep its original success time and mark it paused so it is
+                    // never mistaken for live values (fast/system keep updating).
                     if let Some(ms) = view.processes.last_success_ms {
                         ui.label(
-                            RichText::new(format!("进程快照 {}", clock_local_hms(ms)))
+                            RichText::new(format!("进程快照 {} · 已暂停", clock_local_hms(ms)))
                                 .font(font_ui(11.5))
                                 .color(p.muted),
                         );
@@ -2505,8 +2509,8 @@ impl TermPierApp {
             };
             let identity_ok = monitor::validate_process_identity(&dialog.identity).is_ok();
             use super::widgets::{
-                danger_button, dialog_footer_divider, dialog_frame, dialog_title_bar,
-                secondary_button,
+                danger_button, dialog_frame, dialog_title_bar, secondary_button, DIALOG_FOOTER_GAP,
+                DIALOG_FOOTER_HEIGHT, DIALOG_FOOTER_PAD_X, DIALOG_FOOTER_PAD_Y,
             };
             let binding = Self::monitor_signal_binding(&dialog);
             let blocked = binding.as_ref().is_some_and(|b| {
@@ -2565,21 +2569,49 @@ impl TermPierApp {
                     }
                     if blocked {ui.colored_label(p.warn,"请求已提交或结果未确认，不可重复发送。");}else if !token_ok && identity_ok {ui.colored_label(p.danger,"确认令牌无效，请重新打开确认。");}
                     });});
-                    dialog_footer_divider(ui,p);
-                    egui::Frame::new().inner_margin(Margin::symmetric(20,12)).show(ui,|ui|{
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.spacing_mut().item_spacing.x=8.0;
-                        let label = match dialog.action {
-                            ProcessSignalAction::Term => "确认发送 TERM",
-                            ProcessSignalAction::Kill => "确认发送 KILL",
-                        };
-                        let submit=ui.add_enabled_ui(enabled,|ui|danger_button(ui,p,label)).inner;
-                        record_rect(ui,"monitor.signal.confirm",submit.rect);
-                        confirm=enabled && submit.clicked();
-                        let back=secondary_button(ui,p,"取消");
-                        record_rect(ui,"monitor.signal.cancel",back.rect);
-                        cancel |= back.clicked();
-                    });
-                    });
+                    // Same fixed 56px footer allocation as dialog_footer. Using a
+                    // bare right-to-left Frame here previously expanded to the
+                    // remaining height, producing ~197-217px blank footers.
+                    let (footer_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::new(ui.available_width(), DIALOG_FOOTER_HEIGHT),
+                        Sense::hover(),
+                    );
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        footer_rect.top() + 0.5,
+                        Stroke::new(1.0, p.line),
+                    );
+                    record_rect(ui, "monitor.signal.footer", footer_rect);
+                    let footer_inner = Rect::from_min_max(
+                        pos2(
+                            footer_rect.left() + DIALOG_FOOTER_PAD_X,
+                            footer_rect.top() + DIALOG_FOOTER_PAD_Y,
+                        ),
+                        pos2(
+                            footer_rect.right() - DIALOG_FOOTER_PAD_X,
+                            footer_rect.bottom() - DIALOG_FOOTER_PAD_Y,
+                        ),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(footer_inner)
+                            .layout(Layout::right_to_left(Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = DIALOG_FOOTER_GAP;
+                            let label = match dialog.action {
+                                ProcessSignalAction::Term => "确认发送 TERM",
+                                ProcessSignalAction::Kill => "确认发送 KILL",
+                            };
+                            let submit = ui
+                                .add_enabled_ui(enabled, |ui| danger_button(ui, p, label))
+                                .inner;
+                            record_rect(ui, "monitor.signal.confirm", submit.rect);
+                            confirm = enabled && submit.clicked();
+                            let back = secondary_button(ui, p, "取消");
+                            record_rect(ui, "monitor.signal.cancel", back.rect);
+                            cancel |= back.clicked();
+                        },
+                    );
                 });
             if cancel {
                 if let Some(token) = &dialog.confirmation {
@@ -2746,6 +2778,12 @@ mod monitor_badge_tests {
             }
             let submit = recorded_rect(&ctx, "monitor.signal.confirm").unwrap();
             let cancel = recorded_rect(&ctx, "monitor.signal.cancel").unwrap();
+            let footer = recorded_rect(&ctx, "monitor.signal.footer").unwrap();
+            assert!(
+                (footer.height() - crate::app::widgets::DIALOG_FOOTER_HEIGHT).abs() <= 0.5,
+                "TERM footer height must match shared 56px footer: {footer:?}"
+            );
+            assert!(footer.contains_rect(submit) && footer.contains_rect(cancel));
             assert!(cancel.right() < submit.left());
             if case != "escape" {
                 let pos = if case == "cancel" { cancel } else { submit }.center();
@@ -3255,5 +3293,92 @@ impl TermPierApp {
     #[doc(hidden)]
     pub fn gate_ui_monitor_h5(dark: bool) -> GateUiMonitorH5 {
         GateUiMonitorH5::new_h5(dark)
+    }
+}
+
+#[cfg(test)]
+mod monitor_signal_modal_tests {
+    use super::*;
+    use egui::Pos2;
+
+    #[test]
+    fn monitor_signal_footer_is_56_and_scrim_is_single_for_term_and_kill() {
+        use crate::app::widgets::recorded_rect;
+        use crate::cli::{CliOptions, RunConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let run = RunConfig::from_options(&CliOptions {
+            demo: false,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let mut app =
+            TermPierApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), run).unwrap();
+        let p = Palette::light();
+        for (action, label) in [
+            (ProcessSignalAction::Term, "TERM"),
+            (ProcessSignalAction::Kill, "KILL"),
+        ] {
+            let mut dialog = ProcessSignalDialogUi {
+                host_id: "fixture".into(),
+                host_label: "fixture".into(),
+                generation: 1,
+                identity: ProcessIdentity {
+                    pid: 12,
+                    uid: 1000,
+                    start_ticks: 12,
+                    boot_id: "boot".into(),
+                },
+                process_name: "worker".into(),
+                args: "worker --serve".into(),
+                action,
+                error: None,
+                confirmation: None,
+                return_focus: None,
+            };
+            let binding = TermPierApp::monitor_signal_binding(&dialog).unwrap();
+            let token = app.confirm_gate.open(
+                binding.action.clone(),
+                binding.target.clone(),
+                binding.generation,
+                binding.version,
+            );
+            dialog.confirmation = Some(token);
+            app.real_ssh.monitor_signal_dialog = Some(dialog);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.show_modal(ctx, &p);
+                    app.show_real_ssh_overlays(ctx, &p);
+                },
+            );
+            let footer = recorded_rect(&ctx, "monitor.signal.footer")
+                .unwrap_or_else(|| panic!("{label} footer missing"));
+            assert!(
+                (footer.height() - crate::app::widgets::DIALOG_FOOTER_HEIGHT).abs() <= 0.5,
+                "{label} footer must be exactly 56px, got {footer:?}"
+            );
+            let submit = recorded_rect(&ctx, "monitor.signal.confirm").unwrap();
+            let cancel = recorded_rect(&ctx, "monitor.signal.cancel").unwrap();
+            assert!(footer.contains_rect(submit) && footer.contains_rect(cancel));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
+            let scrims = out
+                .shapes
+                .iter()
+                .filter(|cs| {
+                    matches!(
+                        &cs.shape,
+                        egui::Shape::Rect(rect)
+                            if rect.fill == p.scrim && rect.rect.width() >= screen.width() - 1.0
+                                && rect.rect.height() >= screen.height() - 1.0
+                    )
+                })
+                .count();
+            assert_eq!(scrims, 1, "{label} must paint exactly one modal scrim");
+            app.real_ssh.monitor_signal_dialog = None;
+        }
     }
 }

@@ -2970,13 +2970,8 @@ impl TermPierApp {
     }
 
     pub(super) fn show_real_ssh_overlays(&mut self, ctx: &egui::Context, p: &Palette) {
-        if self.real_ssh.has_modal() {
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("tp_real_ssh_scrim"),
-            ))
-            .rect_filled(ctx.screen_rect(), 0.0, p.scrim);
-        }
+        // The application-level modal layer owns the single H5 scrim.
+        // Real-SSH/workspace modals must not paint a second p.scrim on top.
         let old_credential_target_stale =
             self.real_ssh
                 .old_credential_delete

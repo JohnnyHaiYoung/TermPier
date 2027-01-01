@@ -1979,12 +1979,16 @@ impl TermPierApp {
         self.report_action_outcome(&outcome);
     }
 
-    fn handle_escape(&mut self) {
+    /// Handles Escape for the highest open UI layer. Returns true only when an
+    /// overlay or focus mode actually consumed it. Callers must remove that
+    /// already-handled key event before terminal input processing; otherwise an
+    /// Escape that closed a modal would also be sent to the remote PTY.
+    fn handle_escape(&mut self) -> bool {
         if self.dismiss_real_ssh_modal() {
-            return;
+            return true;
         }
         if self.dismiss_database_modal() {
-            return;
+            return true;
         }
         // Priority: modal dialog, settings, context menu, host switcher, drawer, focus mode.
         if self.dialog.is_some() {
@@ -1992,31 +1996,32 @@ impl TermPierApp {
             self.schedule_dialog_focus_restore();
             self.dialog = None;
             self.focus_dialog_first = false;
-            return;
+            return true;
         }
         if self.settings_open {
             if self.handle_settings_overlay_escape() {
-                return;
+                return true;
             }
             self.dismiss_settings(SettingsDismissReason::Escape);
-            return;
+            return true;
         }
         if self.open_menu.is_some() {
             self.close_menu();
-            return;
+            return true;
         }
         if self.host_switcher_open {
             self.host_switcher_open = false;
             self.switcher_rect = None;
-            return;
+            return true;
         }
         if self.open_drawer.is_some() {
             self.open_drawer = None;
-            return;
+            return true;
         }
         if let Some(host) = self.active_host.clone() {
-            self.focus_hosts.remove(&host);
+            return self.focus_hosts.remove(&host);
         }
+        false
     }
 
     fn dismiss_on_pointer_press(&mut self, ctx: &Context) {
@@ -2782,7 +2787,24 @@ impl eframe::App for TermPierApp {
         self.poll_database();
         self.dismiss_on_pointer_press(ctx);
         if !self.ime_composing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.handle_escape();
+            if self.handle_escape() {
+                // An Escape that closed a UI layer belongs to that layer only.
+                // Remove the already-handled press before the terminal reads this
+                // frame's events, so focus restoration cannot leak ESC (0x1b) to
+                // the remote PTY. Leave unhandled Esc untouched for the terminal.
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
+            }
         }
 
         if self.screenshot_dir.is_some() {

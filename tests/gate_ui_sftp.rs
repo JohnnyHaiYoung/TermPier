@@ -15,6 +15,7 @@ use termpier::cli::{CliOptions, RunConfig};
 use termpier::config::ConfigState;
 use termpier::model::{EnvTag, SshHostDraft};
 use termpier::store::{Profile, Store};
+use termpier::theme::Palette;
 
 static UI_LOCK: Mutex<()> = Mutex::new(());
 
@@ -27,6 +28,7 @@ struct Ui {
     t: f64,
     labels: Vec<(String, Pos2)>,
     clipboard: Vec<String>,
+    rect_fills: Vec<(Rect, egui::Color32)>,
     _dir: TempDir,
 }
 
@@ -66,6 +68,7 @@ impl Ui {
             t: 1.0,
             labels: vec![],
             clipboard: vec![],
+            rect_fills: vec![],
             _dir: dir,
         };
         ui.settle();
@@ -90,14 +93,21 @@ impl Ui {
             }
         }
         self.labels.clear();
+        self.rect_fills.clear();
         for cs in out.shapes {
-            if let egui::Shape::Text(t) = cs.shape {
-                if t.visual_bounding_rect().intersects(cs.clip_rect) {
-                    self.labels.push((
-                        t.galley.text().to_owned(),
-                        t.visual_bounding_rect().center(),
-                    ));
+            match cs.shape {
+                egui::Shape::Rect(rect) => {
+                    self.rect_fills.push((rect.rect, rect.fill));
                 }
+                egui::Shape::Text(t) => {
+                    if t.visual_bounding_rect().intersects(cs.clip_rect) {
+                        self.labels.push((
+                            t.galley.text().to_owned(),
+                            t.visual_bounding_rect().center(),
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -235,6 +245,19 @@ impl Ui {
         self.pump(10, |_| server.snapshot().shell_requests > shells_before);
         self.pump(8, |ui| ui.visible("终端 1") || ui.visible("终端 2"));
         self.pump(8, |ui| ui.visible("尚未打开远程目录"));
+    }
+
+    fn scrim_layers(&self) -> usize {
+        let light = Palette::light().scrim;
+        let dark = Palette::dark().scrim;
+        self.rect_fills
+            .iter()
+            .filter(|(rect, fill)| {
+                rect.width() >= self.w - 1.0
+                    && rect.height() >= self.h - 1.0
+                    && (*fill == light || *fill == dark)
+            })
+            .count()
     }
 
     fn open_sftp(&mut self) {
@@ -491,6 +514,11 @@ fn sftp_confirmations_restore_terminal_and_cancel_without_submission() {
         u.pump(8, |ui| ui.visible(title));
         u.settle();
         assert_eq!(
+            u.scrim_layers(),
+            1,
+            "{title} must paint exactly one H5 scrim"
+        );
+        assert_eq!(
             u.labels.iter().filter(|(label, _)| label == title).count(),
             1
         );
@@ -518,6 +546,174 @@ fn sftp_confirmations_restore_terminal_and_cancel_without_submission() {
         assert!(!u.visible(title));
         assert!(u.app.terminal_input_has_focus(), "{title}");
     }
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+fn input_deltas(
+    server: &TestSshServer,
+    before: &std::collections::HashMap<usize, Vec<u8>>,
+) -> Vec<(usize, Vec<u8>)> {
+    let after = server.snapshot().raw_inputs;
+    after
+        .into_iter()
+        .map(|(tty, bytes)| {
+            let start = before.get(&tty).map_or(0, Vec::len);
+            assert!(bytes.len() >= start, "tty stream must not shrink");
+            (tty, bytes[start..].to_vec())
+        })
+        .filter(|(_, delta)| !delta.is_empty())
+        .collect()
+}
+
+fn assert_sftp_modal_close_does_not_leak(menu: &str, title: &str, close: &str) {
+    let mut fs = b02_support::WriteSftpFs::default();
+    for path in ["/home/dev/readme.txt", "/home/dev/空格 文件.txt"] {
+        fs.add_file(path, b"file", 0o644);
+    }
+    let fs = std::sync::Arc::new(Mutex::new(fs));
+    let server = TestSshServer::start(ServerConfig {
+        write_fs: Some(fs.clone()),
+        ..Default::default()
+    });
+    let (mut u, host_id) = Ui::with_host(&server, "gate-sftp-escape");
+    u.login(&host_id, &server);
+    u.open_sftp();
+    if menu == "上传文件…" {
+        u.click_rect("更多");
+        u.pump(3, |ui| ui.visible(menu));
+    } else {
+        u.click(u.find("readme.txt"), Btn::Secondary);
+        u.pump(3, |ui| ui.visible(menu));
+    }
+    u.click_text(menu);
+    u.pump(8, |ui| ui.visible(title));
+    u.settle();
+    assert_eq!(u.scrim_layers(), 1, "{title} single scrim");
+    let before = server.snapshot().raw_inputs;
+    match close {
+        "esc" => u.key(Key::Escape, Mods::default()),
+        "x" => u.click_rect("关闭"),
+        "cancel" => u.click_rect("取消"),
+        other => panic!("unknown close mode {other}"),
+    }
+    u.settle();
+    assert!(!u.visible(title), "{title} must close via {close}");
+    assert!(
+        u.app.terminal_input_has_focus(),
+        "{title}/{close} restores terminal focus"
+    );
+    // Let the SSH worker deliver anything emitted by the closing frame. Closing
+    // itself must not send bytes (especially ESC 0x1b) to the remote TTY.
+    for _ in 0..12 {
+        u.tick(vec![]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let close_deltas = input_deltas(&server, &before);
+    println!(
+        "escape-guard title={title} close={close} focus={} after_close_delta={close_deltas:?}",
+        u.app.terminal_input_has_focus()
+    );
+    assert_eq!(
+        close_deltas,
+        Vec::new(),
+        "{title} via {close} leaked bytes while closing"
+    );
+    if title == "删除确认" {
+        assert_eq!(
+            fs.lock()
+                .unwrap()
+                .file_data("/home/dev/readme.txt")
+                .as_deref(),
+            Some(b"file".as_slice()),
+            "closing Delete must not delete the file"
+        );
+        assert!(u.app.pending_sftp_delete_binding().is_none());
+    }
+    // The next ordinary key must arrive exactly once at the original terminal.
+    u.text("Q");
+    u.pump(5, |_| {
+        server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|bytes| bytes.ends_with(b"Q"))
+    });
+    let deltas = input_deltas(&server, &before);
+    println!("escape-guard title={title} close={close} next_key_delta={deltas:?} (expected [81])");
+    assert_eq!(
+        deltas.len(),
+        1,
+        "{title} via {close}: next key targets one TTY"
+    );
+    assert_eq!(
+        deltas[0].1, b"Q",
+        "{title} via {close}: expected only [81], got {:?}",
+        deltas[0].1
+    );
+}
+
+#[test]
+fn sftp_upload_escape_x_and_cancel_never_leak_terminal_bytes() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    for close in ["esc", "x", "cancel"] {
+        assert_sftp_modal_close_does_not_leak("上传文件…", "上传确认", close);
+    }
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn sftp_delete_escape_x_and_cancel_never_leak_bytes_or_submit() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    for close in ["esc", "x", "cancel"] {
+        assert_sftp_modal_close_does_not_leak("删除…", "删除确认", close);
+    }
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}
+
+#[test]
+fn terminal_escape_without_modal_reaches_pty_once_and_preserves_next_key() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let server = TestSshServer::start(ServerConfig::default());
+    let (mut u, host_id) = Ui::with_host(&server, "gate-terminal-escape");
+    u.login(&host_id, &server);
+    assert!(u.app.terminal_input_has_focus());
+    let before = server.snapshot().raw_inputs;
+    u.key(Key::Escape, Mods::default());
+    u.pump(5, |_| !input_deltas(&server, &before).is_empty());
+    let deltas = input_deltas(&server, &before);
+    println!("no-modal Escape raw delta={deltas:?} (expected [27])");
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(
+        deltas[0].1, b"\x1b",
+        "normal terminal Escape must be preserved"
+    );
+    let before = server.snapshot().raw_inputs;
+    u.text("Q");
+    u.pump(5, |_| {
+        server
+            .snapshot()
+            .raw_inputs
+            .values()
+            .any(|bytes| bytes.ends_with(b"Q"))
+    });
+    let deltas = input_deltas(&server, &before);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].1, b"Q");
     match previous {
         Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
