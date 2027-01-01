@@ -460,3 +460,66 @@ fn sftp_browsed_directory_keeps_real_navigation_hidden_copy_refresh_and_more_men
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
     }
 }
+
+#[test]
+fn sftp_confirmations_restore_terminal_and_cancel_without_submission() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var("TERMPIER_DISABLE_KEYRING").ok();
+    std::env::remove_var("TERMPIER_DISABLE_KEYRING");
+    let mut fs = b02_support::WriteSftpFs::default();
+    for path in ["/home/dev/readme.txt", "/home/dev/空格 文件.txt"] {
+        fs.add_file(path, b"file", 0o644);
+    }
+    let server = TestSshServer::start(ServerConfig {
+        write_fs: Some(std::sync::Arc::new(Mutex::new(fs))),
+        ..Default::default()
+    });
+    let (mut u, host_id) = Ui::with_host(&server, "gate-sftp-browse");
+    u.login(&host_id, &server);
+    u.open_sftp();
+    for (menu, title, submit) in [
+        ("上传文件…", "上传确认", "确认上传"),
+        ("下载…", "下载确认", "确认下载"),
+        ("删除…", "删除确认", "确认删除"),
+    ] {
+        if menu == "上传文件…" {
+            u.click_rect("更多");
+        } else {
+            u.click(u.find("readme.txt"), Btn::Secondary);
+        }
+        u.click_text(menu);
+        u.pump(8, |ui| ui.visible(title));
+        u.settle();
+        assert_eq!(
+            u.labels.iter().filter(|(label, _)| label == title).count(),
+            1
+        );
+        let close = u.rect("关闭");
+        assert_square(close, 32.0, title);
+        let cancel = u.rect("取消");
+        let confirm = u.rect(submit);
+        assert!((confirm.right() - close.right()).abs() < 1.0 && cancel.right() < confirm.left());
+        assert!((cancel.center().y - confirm.center().y).abs() < 1.0);
+        match menu {
+            "上传文件…" => {
+                u.click_rect(submit);
+                assert!(u.has("请输入本地文件或目录路径"));
+                u.key(Key::Escape, Mods::default());
+            }
+            "下载…" => u.click_rect("关闭"),
+            _ => {
+                let binding = u.app.pending_sftp_delete_binding().unwrap();
+                u.click_rect("取消");
+                assert!(u.app.pending_sftp_delete_binding().is_none());
+                assert!(u.app.sftp_delete_submission_state(&binding).is_none());
+            }
+        }
+        u.settle();
+        assert!(!u.visible(title));
+        assert!(u.app.terminal_input_has_focus(), "{title}");
+    }
+    match previous {
+        Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
+        None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
+    }
+}

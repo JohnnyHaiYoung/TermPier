@@ -1,6 +1,8 @@
 //! B04b transfer/clipboard UI state, confirmation/conflict modals and
 //! in-panel task progress/controls. All network/file IO stays in the worker.
 
+use super::real_ops::{sftp_actions, sftp_body, sftp_window};
+use super::widgets::{danger_button, dialog_footer, dialog_title_bar, secondary_button};
 use super::*;
 use crate::m1::errors::{
     sanitize_text, ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision,
@@ -13,7 +15,7 @@ use crate::sftp_transfer::{
 };
 use crate::ssh::{SshCommand, SshEvent, SshStatus};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
-use egui::{Align2, RichText, Ui};
+use egui::{RichText, Ui};
 
 #[derive(Clone)]
 pub(super) struct RemoteClipboardUi {
@@ -44,6 +46,7 @@ pub(super) enum TransferDialogAction {
 #[derive(Clone)]
 pub(super) struct TransferDialogUi {
     pub host_id: String,
+    pub generation: u64,
     pub host_label: String,
     pub action: TransferDialogAction,
     pub local_input: String,
@@ -211,7 +214,11 @@ impl TermPierApp {
             return;
         }
         let host_label = self.real_transfer_host_label(host_id);
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
         self.real_ssh.transfer_dialog = Some(TransferDialogUi {
+            generation: ws.generation,
             host_id: host_id.to_string(),
             host_label,
             action: TransferDialogAction::Upload {
@@ -224,7 +231,11 @@ impl TermPierApp {
 
     pub(super) fn real_transfer_open_download(&mut self, host_id: &str, remote_path: &str) {
         let host_label = self.real_transfer_host_label(host_id);
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
         self.real_ssh.transfer_dialog = Some(TransferDialogUi {
+            generation: ws.generation,
             host_id: host_id.to_string(),
             host_label,
             action: TransferDialogAction::Download {
@@ -246,7 +257,11 @@ impl TermPierApp {
             return;
         }
         let host_label = self.real_transfer_host_label(host_id);
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
         self.real_ssh.transfer_dialog = Some(TransferDialogUi {
+            generation: ws.generation,
             host_id: host_id.to_string(),
             host_label,
             action: TransferDialogAction::ConfirmClipboard { paths, cut },
@@ -283,7 +298,11 @@ impl TermPierApp {
             return;
         };
         let host_label = self.real_transfer_host_label(host_id);
+        let Some(ws) = self.real_ssh.workspaces.get(host_id) else {
+            return;
+        };
         self.real_ssh.transfer_dialog = Some(TransferDialogUi {
+            generation: ws.generation,
             host_id: host_id.to_string(),
             host_label,
             action: TransferDialogAction::Paste {
@@ -860,14 +879,20 @@ impl TermPierApp {
             let title = Self::real_transfer_modal_title(&dialog.action);
             let mut cancel = false;
             let mut confirm = false;
-            egui::Window::new(title)
-                .id(egui::Id::new("tp_real_transfer_dialog"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(520.0);
+            if self.active_workspace_host() != Some(dialog.host_id.as_str())
+                || !self
+                    .real_ssh
+                    .workspaces
+                    .get(&dialog.host_id)
+                    .is_some_and(|ws| ws.generation == dialog.generation)
+            {
+                self.set_notice(NoticeKind::Warn, "传输确认已失效，未发送请求。");
+                return;
+            }
+            sftp_window("tp_real_transfer_dialog",title,p).show(ctx,|ui|{
+ui.set_width(520.0);
+cancel=dialog_title_bar(ui,p,title);
+sftp_body(ui,|ui|{
                     ui.label(
                         RichText::new(format!("主机：{}", dialog.host_label))
                             .font(font_ui(12.4))
@@ -922,11 +947,7 @@ impl TermPierApp {
                                 .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
+});
                         let confirm_label = match &dialog.action {
                             TransferDialogAction::Upload { .. } => "确认上传",
                             TransferDialogAction::Download { .. } => "确认下载",
@@ -935,12 +956,10 @@ impl TermPierApp {
                             TransferDialogAction::Paste { cut: false, .. } => "确认粘贴",
                             TransferDialogAction::Paste { cut: true, .. } => "确认粘贴",
                         };
-                        if ui.button(confirm_label).clicked() {
-                            confirm = true;
-                        }
-                    });
+let (dismiss,submit)=dialog_footer(ui,p,confirm_label,matches!(dialog.action,TransferDialogAction::Paste{cut:true,..}));cancel|=dismiss;confirm=submit;
                 });
             if cancel {
+                self.restore_sftp_focus(&dialog.host_id);
                 return;
             }
             if confirm {
@@ -958,6 +977,7 @@ impl TermPierApp {
                                 remote_dir,
                             },
                         ) {
+                            self.restore_sftp_focus(&dialog.host_id);
                             return;
                         } else {
                             dialog.error =
@@ -975,6 +995,7 @@ impl TermPierApp {
                                 local_dir: dir,
                             },
                         ) {
+                            self.restore_sftp_focus(&dialog.host_id);
                             return;
                         } else {
                             dialog.error =
@@ -995,6 +1016,7 @@ impl TermPierApp {
                                 paths.join("、")
                             ),
                         );
+                        self.restore_sftp_focus(&dialog.host_id);
                         return;
                     }
                     TransferDialogAction::Paste {
@@ -1008,6 +1030,7 @@ impl TermPierApp {
                             SftpTransferKind::RemoteCopy { sources, dest_dir }
                         };
                         if self.real_transfer_start(&host_id, kind) {
+                            self.restore_sftp_focus(&dialog.host_id);
                             return;
                         } else {
                             dialog.error =
@@ -1017,18 +1040,15 @@ impl TermPierApp {
                 }
             }
             self.real_ssh.transfer_dialog = Some(dialog);
+            return;
         }
 
         if let Some(mut conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
             let mut decision: Option<SftpConflictResolution> = None;
-            egui::Window::new("同名冲突")
-                .id(egui::Id::new("tp_real_transfer_conflict"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(540.0);
+            sftp_window("tp_real_transfer_conflict","同名冲突",p).show(ctx,|ui|{
+ui.set_width(540.0);
+let close=dialog_title_bar(ui,p,"同名冲突");
+sftp_body(ui,|ui|{
                     ui.label(RichText::new(format!("主机：{}", conflict.host_label)).font(font_ui(12.4)));
                     ui.label(RichText::new(format!("来源：{}", conflict.source_path)).font(font_mono(11.0)).color(p.text_muted));
                     ui.add(
@@ -1046,20 +1066,21 @@ impl TermPierApp {
                         ui.label(RichText::new(format!("目标名称：{} · 现有大小约 {}", conflict.name, fmt_bytes(size))).font(font_ui(11.0)).color(p.text_muted));
                     }
                     ui.label(RichText::new("不会静默覆盖：请选择 覆盖 / 改名保存 / 跳过（跳过会在任务摘要中记录）。").font(font_ui(11.0)).color(p.warn));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("覆盖").clicked() {
+});
+sftp_actions(ui,p,|ui|{
+                        if danger_button(ui,p,"覆盖").clicked() {
                             decision = Some(SftpConflictResolution::Overwrite);
                         }
-                        if ui.button("改名保存").clicked() {
+                        if secondary_button(ui,p,"改名保存").clicked() {
                             decision = Some(SftpConflictResolution::Rename);
                         }
-                        if ui.button("跳过").clicked() {
+                        if close || secondary_button(ui,p,"跳过").clicked() {
                             decision = Some(SftpConflictResolution::Skip);
                         }
                     });
                 });
             if let Some(decision) = decision {
+                let host_id = conflict.host_id.clone();
                 if matches!(decision, SftpConflictResolution::Overwrite) {
                     let binding = Self::transfer_conflict_overwrite_binding(&conflict);
                     let token = conflict.confirmation.clone();
@@ -1151,6 +1172,7 @@ impl TermPierApp {
                     self.real_ssh.transfer_conflicts.remove(0);
                     let _ = self.real_transfer_decide(conflict.transfer_id, decision);
                 }
+                self.restore_sftp_focus(&host_id);
             }
         }
     }

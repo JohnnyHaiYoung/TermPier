@@ -496,17 +496,9 @@ fn encode_terminal_events(events: &[egui::Event]) -> Vec<u8> {
     out
 }
 
-fn ansi_index(idx: u8) -> Color32 {
-    const BASE: [u32; 16] = [
-        0x0B0F14, 0xE05252, 0x58B368, 0xD9A441, 0x5B9DFF, 0xB77CFF, 0x39B8C7, 0xC9D3E0, 0x4B5563,
-        0xFF7B72, 0x7EE787, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xF0F6FC,
-    ];
+fn ansi_index(p: &Palette, idx: u8) -> Color32 {
     if idx < 16 {
-        return Color32::from_rgb(
-            ((BASE[idx as usize] >> 16) & 0xff) as u8,
-            ((BASE[idx as usize] >> 8) & 0xff) as u8,
-            (BASE[idx as usize] & 0xff) as u8,
-        );
+        return p.terminal_ansi()[idx as usize];
     }
     if idx < 232 {
         let i = idx as u32 - 16;
@@ -520,14 +512,14 @@ fn ansi_index(idx: u8) -> Color32 {
     Color32::from_rgb(v, v, v)
 }
 
-fn vt_color(color: vt100::Color, default: Color32, bold: bool) -> Color32 {
+fn vt_color(p: &Palette, color: vt100::Color, default: Color32, bold: bool) -> Color32 {
     match color {
         vt100::Color::Default => default,
         vt100::Color::Idx(idx) => {
             if bold && idx < 8 {
-                ansi_index(idx + 8)
+                ansi_index(p, idx + 8)
             } else {
-                ansi_index(idx)
+                ansi_index(p, idx)
             }
         }
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
@@ -1277,10 +1269,19 @@ impl TermPierApp {
     }
 
     pub fn ssh_host_is_connected(&self, host_id: &str) -> bool {
+        self.connected_workspace_id(host_id).is_some()
+    }
+
+    /// Prefer the original session, then a stable live independent session.
+    pub(super) fn connected_workspace_id(&self, host_id: &str) -> Option<&str> {
         self.real_ssh
             .workspaces
-            .get(host_id)
-            .is_some_and(|ws| matches!(ws.status, SshStatus::Connected))
+            .iter()
+            .filter(|(_, ws)| {
+                ws.config_host_id == host_id && matches!(ws.status, SshStatus::Connected)
+            })
+            .map(|(id, _)| id.as_str())
+            .min_by_key(|&id| (id != host_id, id))
     }
 
     /// Real egui cell rectangles (header + each rendered host row) recorded by
@@ -2838,7 +2839,7 @@ impl TermPierApp {
     /// generic `pending_focus_terminal` flag. After a modal/background click
     /// cleared that focus, explicitly restore the original target workspace's
     /// active terminal input and let input events reach it again.
-    fn restore_real_terminal_focus_for(&mut self, host_id: &str) {
+    pub(super) fn restore_real_terminal_focus_for(&mut self, host_id: &str) {
         let terminal_id = self
             .runtime
             .workspace(host_id)
@@ -2943,7 +2944,8 @@ impl TermPierApp {
         {
             return true;
         }
-        if self.real_ssh.transfer_dialog.take().is_some() {
+        if let Some(dialog) = self.real_ssh.transfer_dialog.take() {
+            self.restore_sftp_focus(&dialog.host_id);
             return true;
         }
         if let Some(conflict) = self.real_ssh.transfer_conflicts.first().cloned() {
@@ -2955,6 +2957,7 @@ impl TermPierApp {
                 conflict.transfer_id,
                 crate::sftp_transfer::SftpConflictResolution::Skip,
             );
+            self.restore_sftp_focus(&conflict.host_id);
             return true;
         }
         if self.real_monitor_dismiss_signal_dialog() {
@@ -4624,8 +4627,8 @@ impl TermPierApp {
                         continue;
                     }
                     let contents = cell.contents();
-                    let mut fg = vt_color(cell.fgcolor(), p.terminal_text, cell.bold());
-                    let mut bg = vt_color(cell.bgcolor(), p.terminal_bg, false);
+                    let mut fg = vt_color(p, cell.fgcolor(), p.terminal_text, cell.bold());
+                    let mut bg = vt_color(p, cell.bgcolor(), p.terminal_bg, false);
                     if cell.inverse() {
                         std::mem::swap(&mut fg, &mut bg);
                     }

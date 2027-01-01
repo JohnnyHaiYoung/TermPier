@@ -27,6 +27,8 @@ struct Ui {
     h: f32,
     t: f64,
     labels: Vec<(String, Pos2)>,
+    glyphs: std::collections::HashMap<String, (egui::Color32, Pos2)>,
+    fills: Vec<(Rect, egui::Color32)>,
     _dir: TempDir,
 }
 
@@ -65,6 +67,8 @@ impl Ui {
             h: 900.0,
             t: 1.0,
             labels: vec![],
+            glyphs: Default::default(),
+            fills: vec![],
             _dir: dir,
         };
         ui.settle();
@@ -84,9 +88,23 @@ impl Ui {
             .ctx
             .run(input, |ctx| self.app.update(ctx, &mut self.frame));
         self.labels.clear();
+        self.glyphs.clear();
+        self.fills.clear();
         for cs in out.shapes {
+            if let egui::Shape::Rect(r) = &cs.shape {
+                self.fills.push((r.rect, r.fill));
+            }
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
+                    if t.galley.text().len() == 1 {
+                        self.glyphs.insert(
+                            t.galley.text().to_owned(),
+                            (
+                                t.override_text_color.unwrap_or(t.fallback_color),
+                                t.visual_bounding_rect().center(),
+                            ),
+                        );
+                    }
                     self.labels.push((
                         t.galley.text().to_owned(),
                         t.visual_bounding_rect().center(),
@@ -448,4 +466,51 @@ fn terminal_tabbar_h5_tabs_size_switch_close_new_and_menu_close_workspace() {
         Some(v) => std::env::set_var("TERMPIER_DISABLE_KEYRING", v),
         None => std::env::remove_var("TERMPIER_DISABLE_KEYRING"),
     }
+}
+
+#[test]
+fn ansi_cells_repaint_on_theme_change_including_bold_and_inverse() {
+    use egui::Color32;
+    use termpier::theme::{contrast_ratio, Palette};
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestSshServer::start(ServerConfig::default());
+    let (mut u, host_id) = Ui::with_host(&server, "ansi");
+    u.login(&host_id, &server);
+    // A single PTY write: toggling theme must repaint the same buffered cells.
+    server.send_output(
+        0,
+        "[2J[H[0mD[97mW[37mN[1mB[0;7;97mI[0;38;2;12;34;56mR[38;5;202mX[0m",
+    );
+    u.pump(8, |ui| ui.visible("X") && ui.visible("I"));
+    let mut colors = Vec::new();
+    for _ in 0..2 {
+        u.settle();
+        let glyph = |s: &str| {
+            *u.glyphs
+                .get(s)
+                .unwrap_or_else(|| panic!("missing glyph {s}"))
+        };
+        let white = glyph("W").0;
+        let p = if glyph("D").0 == Palette::light().terminal_text {
+            Palette::light()
+        } else {
+            Palette::dark()
+        };
+        assert_eq!(glyph("D").0, p.terminal_text);
+        assert!(contrast_ratio(white, p.terminal_bg) >= 4.5, "{white:?}");
+        assert_ne!(glyph("N").0, white);
+        assert_eq!(glyph("B").0, white);
+        let (fg, pos) = glyph("I");
+        assert_eq!(fg, p.terminal_bg);
+        assert!(u
+            .fills
+            .iter()
+            .any(|(rect, color)| rect.contains(pos) && *color == white));
+        assert_eq!(glyph("R").0, Color32::from_rgb(12, 34, 56));
+        assert_eq!(glyph("X").0, Color32::from_rgb(255, 95, 0));
+        colors.push((p.dark, white));
+        u.click_rect("主题切换");
+    }
+    assert_ne!(colors[0].0, colors[1].0);
+    assert_ne!(colors[0].1, colors[1].1);
 }

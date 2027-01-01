@@ -32,6 +32,7 @@ struct Ui {
     labels: Vec<(String, Pos2)>,
     text_rects: Vec<(String, Rect)>,
     text_clips: Vec<Rect>,
+    badges: Vec<Rect>,
     clipboard: Vec<String>,
     _dir: TempDir,
 }
@@ -63,6 +64,7 @@ impl Ui {
             labels: vec![],
             text_rects: vec![],
             text_clips: vec![],
+            badges: vec![],
             clipboard: vec![],
             _dir: dir,
         };
@@ -90,7 +92,13 @@ impl Ui {
         self.labels.clear();
         self.text_rects.clear();
         self.text_clips.clear();
+        self.badges.clear();
         for cs in out.shapes {
+            if let egui::Shape::Rect(ref b) = cs.shape {
+                if b.rect.size() == vec2(28.0, 28.0) && cs.clip_rect.contains_rect(b.rect) {
+                    self.badges.push(b.rect);
+                }
+            }
             if let egui::Shape::Text(t) = cs.shape {
                 if t.visual_bounding_rect().intersects(cs.clip_rect) {
                     let rect = t.visual_bounding_rect();
@@ -959,7 +967,7 @@ fn server_overview_real_os_two_line_rows_stay_fully_visible_selected_and_unselec
             host_id: data_id.clone(),
             generation: 1,
             request_id: None,
-            state: ok,
+            state: ok.clone(),
             data: Some(MonitorSystemData {
                 os: "Alpine 3.20".into(),
                 kernel: "Linux 6.1-test".into(),
@@ -984,8 +992,17 @@ fn server_overview_real_os_two_line_rows_stay_fully_visible_selected_and_unselec
         assert_eq!(u.assert_text_fully_in_cell(&address_line, data, 3), 1);
         // Both real OS lines and both server-info lines must be present in
         // full and fully inside their 42px content rects (not fragments).
-        assert_eq!(u.assert_text_fully_in_cell("Alpine 3.20", data, 0), 1);
-        assert_eq!(u.assert_text_fully_in_cell("Linux 6.1-test", data, 0), 1);
+        assert_eq!(u.assert_text_fully_in_cell("Alpine", data, 0), 1);
+        assert_eq!(u.assert_text_fully_in_cell("3.20", data, 0), 1);
+        assert!(!u.visible("Linux 6.1-test"));
+        assert_eq!(
+            u.badges
+                .iter()
+                .filter(|&&b| data.3[0].contains_rect(b))
+                .count(),
+            1
+        );
+        assert!(!u.badges.iter().any(|&b| plain.3[0].contains_rect(b)));
         assert_eq!(u.assert_text_fully_in_cell("Alpine 3.20", data, 4), 1);
         assert_eq!(
             u.assert_text_fully_in_cell("4 核 · 8 GB 内存 · 100 GB 磁盘", data, 4),
@@ -1043,4 +1060,161 @@ fn server_overview_real_os_two_line_rows_stay_fully_visible_selected_and_unselec
     verify(&u, &data_after, &plain_after);
     assert_eq!(data_after.0, data_id);
     assert_eq!(plain_after.0, plain_id);
+    u.app.apply_ssh_event(
+        &ctx,
+        SshEvent::MonitorSystem {
+            host_id: data_id,
+            generation: 1,
+            request_id: None,
+            state: ok,
+            data: Some(MonitorSystemData {
+                os: "ExtraordinarilyLongDistributionNameWithoutVersion".into(),
+                kernel: "Linux 6.1-test".into(),
+                ..Default::default()
+            }),
+        },
+    );
+    u.settle();
+    assert_eq!(
+        u.assert_text_matching_fully_in_cell(
+            |text| text.starts_with("Ex") && text.ends_with('…'),
+            "truncated distribution",
+            &data_after,
+            0
+        ),
+        1
+    );
+    assert_eq!(
+        u.text_rects
+            .iter()
+            .filter(|(_, rect)| data_after.3[0].contains_rect(*rect))
+            .count(),
+        1,
+        "no invented version or kernel line"
+    );
+}
+
+#[test]
+fn min_width_host_actions_hit_target() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut u, ids) = seeded_ui();
+    u.w = 720.0;
+    u.h = 440.0;
+    u.settle();
+    for action in ["edit", "more"] {
+        let rect = u.rect(&format!("ssh.host.{action}:{}", ids.host_a));
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, vec2(u.w, u.h)).contains_rect(rect),
+            "{action}: {rect:?}"
+        );
+        u.click(rect.center(), Btn::Primary);
+        if action == "more" {
+            u.pump(3, |ui| ui.visible("编辑主机配置…"));
+            u.left_exact("编辑主机配置…");
+        }
+        u.pump(3, |ui| ui.has("编辑 SSH 主机") && ui.visible("192.0.2.5"));
+        u.key(Key::Escape, Mods::default());
+        u.settle();
+    }
+}
+
+#[test]
+fn server_overview_independent_workspace_counts_filters_and_enters() {
+    let _guard = UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestSshServer::start(ServerConfig {
+        max_sessions: 1,
+        ..Default::default()
+    });
+    let mut group_id = String::new();
+    let mut data_id = String::new();
+    let mut plain_id = String::new();
+    let mut u = Ui::with_config(|config| {
+        let group = config.add_group(GroupKind::Ssh, "监控组", None).unwrap();
+        group_id = group.id.clone();
+        let data = config
+            .add_ssh_host(SshHostDraft {
+                name: "monitor-data".into(),
+                address: "127.0.0.1".into(),
+                port: server.port,
+                username: "dev".into(),
+                env: EnvTag::Production,
+                group_id: Some(group.id),
+            })
+            .unwrap();
+        data_id = data.id.clone();
+        let plain = config
+            .add_ssh_host(SshHostDraft {
+                name: "plain-host".into(),
+                address: "127.0.0.1".into(),
+                port: server.port,
+                username: "dev".into(),
+                env: EnvTag::Test,
+                group_id: None,
+            })
+            .unwrap();
+        plain_id = plain.id.clone();
+    });
+
+    // Real login creates the only legal host monitor state owner: an existing
+    // real workspace generation. The public event entry is the same handler
+    // poll_real_ssh uses, so the overview reads genuine monitor data shapes.
+    u.click_key(&format!("ssh.host.connect:{data_id}"));
+    u.pump(8, |ui| ui.has("SSH 登录"));
+    u.pump(8, |ui| ui.visible("输入 SSH 口令"));
+    u.left_exact("输入 SSH 口令");
+    u.text("test-secret");
+    u.left_exact("连接");
+    u.pump(8, |ui| ui.visible("首次连接：确认主机密钥"));
+    u.left_exact("接受并继续");
+    u.pump(8, |ui| {
+        ui.visible("终端 1") && server.snapshot().shell_requests == 1
+    });
+    u.settle();
+
+    u.click_key("terminal.tab.new");
+    u.pump(6, |ui| ui.visible("另开独立连接…"));
+    u.left_exact("另开独立连接…");
+    u.pump(8, |ui| ui.visible("输入 SSH 口令"));
+    u.left_exact("输入 SSH 口令");
+    u.text("test-secret");
+    u.left_exact("连接");
+    u.pump(8, |ui| {
+        ui.visible("终端 1") && server.snapshot().shell_requests == 2
+    });
+    u.settle();
+    // monitor-data's real connected workspace and monitor entry remain alive.
+    u.click_key("hostSwitcher");
+    u.pump(4, |ui| ui.visible("SSH 主机与分组"));
+    u.left_exact("plain-host");
+    u.pump(8, |ui| {
+        ui.visible("SSH 服务器") && ui.visible("显示 2 / 2 台")
+    });
+    u.settle();
+    assert!(u.visible("2 台 · 1 已连接"));
+    assert!(u.app.close_real_workspace_for_generation(&data_id, 1));
+    u.settle();
+    assert!(u.visible("2 台 · 1 已连接"));
+    assert!(u.app.ssh_host_is_connected(&data_id));
+    assert!(!u.app.ssh_host_is_connected(&plain_id));
+    u.click_key(&format!("ssh.group.choice:{group_id}"));
+    u.click_key("搜索 SSH 主机");
+    u.text("monitor");
+    u.click_key("全部状态");
+    u.settle();
+    u.left_exact("已连接");
+    assert_eq!(u.app.ssh_status_filter_key(), "connected");
+    assert_eq!(u.host_names(), vec!["monitor-data"]);
+    u.click_key("清除筛选");
+    assert!(!u.app.ssh_host_filters_active());
+    assert_eq!(u.host_names().len(), 2);
+    u.click_key("全部状态");
+    u.settle();
+    u.left_exact("未连接");
+    assert_eq!(u.host_names(), vec!["plain-host"]);
+    u.click_key("清除筛选");
+    assert!(u.visible("进入"));
+    u.click_key(&format!("ssh.host.connect:{data_id}"));
+    u.pump(4, |ui| ui.visible("终端 1"));
+    assert!(!u.has("SSH 登录"));
+    assert_eq!(server.snapshot().auth_successes, 2);
 }

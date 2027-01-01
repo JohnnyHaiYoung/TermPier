@@ -594,6 +594,9 @@ fn b04c_ui_recursive_delete_can_be_cancelled_from_task_panel() {
     u.pump(3, |ui| ui.visible("递归删除…"));
     u.left("递归删除…");
     u.pump(3, |ui| ui.visible("删除确认"));
+    // The prepared snapshot replaces the pending dialog and recenters its body.
+    u.settle();
+    assert!(u.visible("确认删除"));
     u.left("递归删除目录内容（符号链接不跟随；链接本身仅解除链接）");
     u.pump(2, |ui| ui.visible("确认递归删除"));
     u.left("确认递归删除");

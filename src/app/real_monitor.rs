@@ -102,6 +102,7 @@ pub(super) struct ProcessSignalDialogUi {
     pub error: Option<String>,
     /// One-shot confirmation token for this exact process identity/generation.
     pub confirmation: Option<ConfirmToken>,
+    return_focus: Option<egui::Id>,
 }
 
 #[derive(Clone)]
@@ -144,6 +145,7 @@ struct MonitorRenderActions {
     collapse: bool,
     docker_stats: bool,
     open_signal: Option<(ProcessIdentity, String, String)>,
+    signal_focus: Option<egui::Id>,
     open_kill: bool,
     stop_log: bool,
     start_docker_log: Option<String>,
@@ -942,6 +944,7 @@ impl TermPierApp {
             return;
         };
         let mut dialog = ProcessSignalDialogUi {
+            return_focus: None,
             host_id: host_id.to_string(),
             host_label: self.real_transfer_host_label(host_id),
             generation,
@@ -993,6 +996,7 @@ impl TermPierApp {
             .map(|p| p.args.clone())
             .unwrap_or_default();
         let mut dialog = ProcessSignalDialogUi {
+            return_focus: None,
             host_id: host_id.to_string(),
             host_label: self.real_transfer_host_label(host_id),
             generation,
@@ -1060,6 +1064,7 @@ impl TermPierApp {
 
     pub(super) fn real_monitor_dismiss_signal_dialog(&mut self) -> bool {
         if let Some(dialog) = self.real_ssh.monitor_signal_dialog.take() {
+            self.pending_focus_restore = dialog.return_focus;
             if let Some(token) = &dialog.confirmation {
                 self.confirm_gate.cancel(token);
             }
@@ -1595,6 +1600,21 @@ fn monitor_uptime_text(secs: f64) -> String {
     }
 }
 
+fn network_rates(rx: Option<f64>, tx: Option<f64>) -> String {
+    fn rate(v: f64) -> String {
+        if v < 1024.0 {
+            format!("{v:.0} B/s")
+        } else if v < 1048576.0 {
+            format!("{:.1} KiB/s", v / 1024.0)
+        } else {
+            format!("{:.1} MiB/s", v / 1048576.0)
+        }
+    }
+    match (rx, tx) {
+        (Some(r), Some(t)) => format!("↓ {}  ↑ {}", rate(r), rate(t)),
+        _ => "等待相邻采样".into(),
+    }
+}
 fn render_monitor_overview(ui: &mut Ui, p: &Palette, view: &HostMonitorUi) {
     let fast = view.fast.data.as_ref().filter(|_| view.fast.ok);
     let system = view.system.data.as_ref().filter(|_| view.system.ok);
@@ -1619,7 +1639,16 @@ fn render_monitor_overview(ui: &mut Ui, p: &Palette, view: &HostMonitorUi) {
                     meta.push(system.kernel.clone());
                 }
                 if let Some(fast) = fast {
-                    meta.push(format!("运行 {}", monitor_uptime_text(fast.uptime_secs)));
+                    if view
+                        .fast
+                        .degradations
+                        .iter()
+                        .any(|d| d == monitor::NO_UPTIME)
+                    {
+                        meta.push("运行时间不可用".into());
+                    } else {
+                        meta.push(format!("运行 {}", monitor_uptime_text(fast.uptime_secs)));
+                    }
                 }
                 if !meta.is_empty() {
                     ui.add(
@@ -1656,14 +1685,15 @@ fn render_monitor_overview(ui: &mut Ui, p: &Palette, view: &HostMonitorUi) {
                     record_rect(ui, "monitor.meter.cpu", meter);
                 }
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
+                let load = if view.fast.degradations.iter().any(|d| d == monitor::NO_LOAD) {
+                    format!("负载不可用 · {} 核", fast.cpu_count)
+                } else {
+                    format!(
                         "负载 {:.2} / {:.2} / {:.2} · {} 核",
                         fast.load1, fast.load5, fast.load15, fast.cpu_count
-                    ))
-                    .font(font_ui(12.0))
-                    .color(p.faint),
-                );
+                    )
+                };
+                ui.label(RichText::new(load).font(font_ui(12.0)).color(p.faint));
             });
             record_rect(ui, "monitor.block.cpu", card.response.rect);
 
@@ -1691,10 +1721,67 @@ fn render_monitor_overview(ui: &mut Ui, p: &Palette, view: &HostMonitorUi) {
                 // than inventing one (audit HostMonitor field map B).
             });
             record_rect(ui, "monitor.block.memory", card.response.rect);
+            let card = monitor_card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let total = if fast.net.is_empty() {
+                    "网卡信息不可用".into()
+                } else {
+                    network_rates(fast.net_rx_bps, fast.net_tx_bps)
+                };
+                monitor_card_caption(ui, p, "网络", Some(&total), false, p.muted);
+                for iface in &fast.net {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            iface.name,
+                            network_rates(iface.rx_bps, iface.tx_bps)
+                        ))
+                        .font(font_ui(12.0))
+                        .color(p.muted),
+                    );
+                }
+            });
+            record_rect(ui, "monitor.block.network", card.response.rect);
+        }
+        if let Some(system) = system {
+            let card = monitor_card(ui, p, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 5.0;
+                monitor_card_caption(
+                    ui,
+                    p,
+                    "磁盘",
+                    system.disks.is_empty().then_some("挂载信息不可用"),
+                    false,
+                    p.muted,
+                );
+                for disk in &system.disks {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} / {} ({}%)",
+                            disk.mount,
+                            kb_size(disk.used_kb),
+                            kb_size(disk.total_kb),
+                            disk.use_percent
+                        ))
+                        .font(font_ui(12.0))
+                        .color(p.muted),
+                    );
+                }
+            });
+            record_rect(ui, "monitor.block.disks", card.response.rect);
         }
         if let Some(procs) = view.processes.data.as_ref().filter(|_| view.processes.ok) {
             if !procs.processes.is_empty() {
                 let card = monitor_card(ui, p, |ui| {
+                    if let Some(ms) = view.processes.last_success_ms {
+                        ui.label(
+                            RichText::new(format!("进程快照 {}", clock_local_hms(ms)))
+                                .font(font_ui(11.5))
+                                .color(p.muted),
+                        );
+                    }
                     render_monitor_overview_processes(ui, p, procs);
                 });
                 record_rect(ui, "monitor.block.processes", card.response.rect);
@@ -1878,7 +1965,9 @@ fn render_monitor_processes(
                         if view.awaiting_signal.is_some() {
                             ui.label(RichText::new("正在等待上一次结束请求的结果，请稍候…").font(font_ui(10.2)).color(p.text_muted));
                         } else if verifiable {
-                            if ui.button("结束进程…").clicked() {
+                            let trigger = ui.button("结束进程…");
+                            if trigger.clicked() {
+                                actions.signal_focus = Some(trigger.id);
                                 actions.open_signal = Some((identity.clone(), proc.name.clone(), proc.args.clone()));
                             }
                         } else {
@@ -1902,7 +1991,9 @@ fn render_monitor_processes(
                         .font(font_ui(10.4))
                         .color(p.warn),
                     );
-                    if ui.button("强制结束（KILL）…").clicked() {
+                    let trigger = ui.button("强制结束（KILL）…");
+                    if trigger.clicked() {
+                        actions.signal_focus = Some(trigger.id);
                         actions.open_kill = true;
                     }
                 } else {
@@ -2387,6 +2478,12 @@ impl TermPierApp {
         if actions.open_kill {
             self.real_monitor_open_kill_dialog(host_id);
         }
+        if let (Some(id), Some(dialog)) = (
+            actions.signal_focus,
+            self.real_ssh.monitor_signal_dialog.as_mut(),
+        ) {
+            dialog.return_focus = Some(id);
+        }
         if actions.stop_log {
             self.real_monitor_stop_log(host_id);
         }
@@ -2407,14 +2504,45 @@ impl TermPierApp {
                 ProcessSignalAction::Kill => "强制结束确认（KILL）",
             };
             let identity_ok = monitor::validate_process_identity(&dialog.identity).is_ok();
+            use super::widgets::{
+                danger_button, dialog_footer_divider, dialog_frame, dialog_title_bar,
+                secondary_button,
+            };
+            let binding = Self::monitor_signal_binding(&dialog);
+            let blocked = binding.as_ref().is_some_and(|b| {
+                matches!(
+                    self.submission_gate.state_for(b),
+                    Some(
+                        OperationState::Running { .. }
+                            | OperationState::Unknown
+                            | OperationState::Succeeded
+                    )
+                )
+            }) || self
+                .real_ssh
+                .monitor_hosts
+                .get(&dialog.host_id)
+                .is_some_and(|h| h.awaiting_signal.is_some());
+            let token_ok = binding
+                .as_ref()
+                .zip(dialog.confirmation.as_ref())
+                .is_some_and(|(b, t)| self.confirm_gate.validate(t, b).is_ok());
+            let enabled = identity_ok && token_ok && !blocked;
+            let restore = dialog.return_focus;
             egui::Window::new(title)
+                .title_bar(false).frame(dialog_frame(p)).movable(false)
                 .id(egui::Id::new("tp_monitor_signal_dialog"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_max_width(560.0);
+                    ui.set_width((ctx.screen_rect().width()-40.0).clamp(280.0,560.0));
+                    ui.spacing_mut().item_spacing.y=0.0;
+                    cancel=dialog_title_bar(ui,p,title);
+                    egui::Frame::new().inner_margin(Margin::symmetric(20,12)).show(ui,|ui|{
+                    ui.spacing_mut().item_spacing.y=6.0;
+                    egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-200.0).max(100.0)).show(ui,|ui|{
                     ui.label(RichText::new(format!("主机：{}", dialog.host_label)).font(font_ui(12.0)));
                     ui.label(RichText::new(format!("进程：{}（PID {}）", dialog.process_name, dialog.identity.pid)).font(font_ui(11.6)));
                     ui.label(RichText::new(format!("UID {} · 启动时间戳 {}", dialog.identity.uid, dialog.identity.start_ticks)).font(font_mono(10.4)).color(p.text_muted));
@@ -2435,18 +2563,22 @@ impl TermPierApp {
                             .color(p.danger),
                     );
                     }
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
+                    if blocked {ui.colored_label(p.warn,"请求已提交或结果未确认，不可重复发送。");}else if !token_ok && identity_ok {ui.colored_label(p.danger,"确认令牌无效，请重新打开确认。");}
+                    });});
+                    dialog_footer_divider(ui,p);
+                    egui::Frame::new().inner_margin(Margin::symmetric(20,12)).show(ui,|ui|{
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.spacing_mut().item_spacing.x=8.0;
                         let label = match dialog.action {
                             ProcessSignalAction::Term => "确认发送 TERM",
                             ProcessSignalAction::Kill => "确认发送 KILL",
                         };
-                        if ui.add_enabled(identity_ok, egui::Button::new(label)).clicked() {
-                            confirm = true;
-                        }
+                        let submit=ui.add_enabled_ui(enabled,|ui|danger_button(ui,p,label)).inner;
+                        record_rect(ui,"monitor.signal.confirm",submit.rect);
+                        confirm=enabled && submit.clicked();
+                        let back=secondary_button(ui,p,"取消");
+                        record_rect(ui,"monitor.signal.cancel",back.rect);
+                        cancel |= back.clicked();
+                    });
                     });
                 });
             if cancel {
@@ -2536,6 +2668,9 @@ impl TermPierApp {
             } else {
                 self.real_ssh.monitor_signal_dialog = Some(dialog);
             }
+            if self.real_ssh.monitor_signal_dialog.is_none() {
+                self.pending_focus_restore = restore;
+            }
         }
     }
 }
@@ -2544,6 +2679,114 @@ impl TermPierApp {
 mod monitor_badge_tests {
     use super::*;
 
+    #[test]
+    fn monitor_signal_guard_cancel_escape_and_pending() {
+        use crate::app::widgets::recorded_rect;
+        use crate::cli::{CliOptions, RunConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let run = RunConfig::from_options(&CliOptions {
+            demo: false,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        let mut app =
+            TermPierApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), run).unwrap();
+        let focus = Some(egui::Id::new("trigger"));
+        let mut dialog = ProcessSignalDialogUi {
+            host_id: "fixture".into(),
+            host_label: "fixture".into(),
+            generation: 1,
+            identity: ProcessIdentity {
+                pid: 12,
+                uid: 1000,
+                start_ticks: 12,
+                boot_id: "boot".into(),
+            },
+            process_name: "worker".into(),
+            args: String::new(),
+            action: ProcessSignalAction::Term,
+            error: None,
+            confirmation: None,
+            return_focus: focus,
+        };
+        let frame = |app: &mut TermPierApp, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_real_monitor_modals(ctx, &Palette::light()),
+            );
+        };
+        for case in ["escape", "cancel", "invalid", "revoked", "pending"] {
+            if case == "invalid" {
+                dialog.identity.pid = 0;
+            } else {
+                dialog.identity.pid = 12;
+            }
+            let b = TermPierApp::monitor_signal_binding(&dialog).unwrap();
+            let token =
+                app.confirm_gate
+                    .open(b.action.clone(), b.target.clone(), b.generation, b.version);
+            dialog.confirmation = Some(token.clone());
+            app.real_ssh.monitor_signal_dialog = Some(dialog.clone());
+            if case == "revoked" {
+                app.confirm_gate.cancel(&token);
+            }
+            if case == "pending" {
+                assert!(matches!(
+                    app.submission_gate.begin(&b),
+                    SubmissionDecision::Started(_)
+                ));
+            }
+            for _ in 0..4 {
+                frame(&mut app, vec![]);
+            }
+            let submit = recorded_rect(&ctx, "monitor.signal.confirm").unwrap();
+            let cancel = recorded_rect(&ctx, "monitor.signal.cancel").unwrap();
+            assert!(cancel.right() < submit.left());
+            if case != "escape" {
+                let pos = if case == "cancel" { cancel } else { submit }.center();
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
+            }
+            if case != "cancel" {
+                assert!(app
+                    .real_ssh
+                    .monitor_signal_dialog
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_none());
+                app.handle_escape();
+            }
+            assert!(app.real_ssh.monitor_signal_dialog.is_none(), "{case}");
+            assert_eq!(app.pending_focus_restore.take(), focus);
+            assert!(app.confirm_gate.validate(&token, &b).is_err());
+            if case == "pending" {
+                assert!(matches!(
+                    app.submission_gate.state_for(&b),
+                    Some(OperationState::Running { .. })
+                ));
+            } else {
+                assert!(app.submission_gate.state_for(&b).is_none());
+            }
+        }
+    }
     fn label(view: &HostMonitorUi, config_visible: bool, refreshing: bool) -> String {
         monitor_badge_model(view, config_visible, refreshing).0
     }
@@ -2714,6 +2957,15 @@ impl GateUiMonitorH5 {
         self.view.fast.degradations.clear();
     }
 
+    pub fn fast_with_degradations(
+        &mut self,
+        data: MonitorFastData,
+        at_ms: i64,
+        degradations: Vec<String>,
+    ) {
+        self.fast_ok(data, at_ms);
+        self.view.fast.degradations = degradations;
+    }
     pub fn fast_error(&mut self, error: &str, retry_after_ms: Option<u64>, at_ms: i64) {
         self.view.fast.ok = false;
         self.view.fast.error = Some(error.to_string());

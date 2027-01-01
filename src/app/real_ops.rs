@@ -1,6 +1,9 @@
 //! B04c UI: create/rename/chmod/delete dialogs, recursive delete task panel,
 //! and a UTF-8 text editor with baseline conflict protection and Save As.
 
+use super::widgets::{
+    danger_button, dialog_footer, dialog_frame, dialog_title_bar, primary_button, secondary_button,
+};
 use super::*;
 use crate::m1::errors::{
     sanitize_text, ConfirmBinding, ConfirmToken, OperationState, SubmissionDecision,
@@ -15,6 +18,44 @@ use crate::ssh::SftpEntryKind;
 use crate::ssh::{SshCommand, SshEvent, SshStatus};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{Align2, RichText, Ui};
+pub(super) fn sftp_window(
+    id: &'static str,
+    title: &'static str,
+    p: &Palette,
+) -> egui::Window<'static> {
+    egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .title_bar(false)
+        .frame(dialog_frame(p))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+}
+pub(super) fn sftp_body(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(20, 14))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((ui.ctx().screen_rect().height() - 200.0).max(120.0))
+                .show(ui, body);
+        });
+}
+pub(super) fn sftp_actions(ui: &mut Ui, p: &Palette, actions: impl FnOnce(&mut Ui)) {
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        ui.cursor().top(),
+        egui::Stroke::new(1.0, p.line),
+    );
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(20, 12))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                actions(ui);
+            });
+        });
+}
 
 #[derive(Clone)]
 pub(super) struct EditorUi {
@@ -143,6 +184,11 @@ fn snapshot_sha_short(snapshot: &RemoteTextSnapshot) -> String {
 }
 
 impl TermPierApp {
+    pub(super) fn restore_sftp_focus(&mut self, host_id: &str) {
+        if !self.real_ssh.has_modal() && self.active_workspace_host() == Some(host_id) {
+            self.restore_real_terminal_focus_for(host_id);
+        }
+    }
     pub(super) fn real_ops_dismiss_modal(&mut self) -> bool {
         // Conflict/Save As dialogs cancel back to the editor without dropping
         // the draft. The editor itself is not dismissed by Escape so a draft
@@ -156,7 +202,16 @@ impl TermPierApp {
         if self.real_ssh.edit_save_as.take().is_some() {
             return true;
         }
+        if self
+            .real_ssh
+            .fs_dialog
+            .as_ref()
+            .is_some_and(|d| d.pending_request.is_some())
+        {
+            return true;
+        }
         if let Some(dialog) = self.real_ssh.fs_dialog.take() {
+            self.restore_sftp_focus(&dialog.host_id);
             if let Some(token) = &dialog.confirmation {
                 self.confirm_gate.cancel(token);
             }
@@ -944,14 +999,17 @@ impl TermPierApp {
                 SftpFsOutcome::Mkdir { path } => {
                     self.set_notice(NoticeKind::Success, format!("已新建目录：{path}"));
                     self.real_ops_refresh(host_id);
+                    self.restore_sftp_focus(host_id);
                 }
                 SftpFsOutcome::CreatedFile { path } => {
                     self.set_notice(NoticeKind::Success, format!("已新建文件：{path}"));
                     self.real_ops_refresh(host_id);
+                    self.restore_sftp_focus(host_id);
                 }
                 SftpFsOutcome::Renamed { from, to } => {
                     self.set_notice(NoticeKind::Success, format!("已重命名/移动：{from} → {to}"));
                     self.real_ops_refresh(host_id);
+                    self.restore_sftp_focus(host_id);
                 }
                 SftpFsOutcome::Permissions { path, mode } => {
                     self.set_notice(
@@ -959,6 +1017,7 @@ impl TermPierApp {
                         format!("已修改权限并复核：{path} → {:04o}", mode),
                     );
                     self.real_ops_refresh(host_id);
+                    self.restore_sftp_focus(host_id);
                 }
                 SftpFsOutcome::DeletePrepared { expectation } => {
                     let mut dialog = dialog;
@@ -1239,13 +1298,11 @@ impl TermPierApp {
 
     pub(super) fn show_real_ops_modals(&mut self, ctx: &egui::Context, p: &Palette) {
         if let Some(loading) = self.real_ssh.editor_loading.clone() {
-            egui::Window::new("正在加载文本")
-                .id(egui::Id::new("tp_real_editor_loading"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+            sftp_window("tp_real_editor_loading", "正在加载文本", p).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.disable();
+                let _ = dialog_title_bar(ui, p, "正在加载文本");
+                sftp_body(ui, |ui| {
                     ui.label(
                         RichText::new(format!("主机：{}", loading.host_label)).font(font_ui(12.0)),
                     );
@@ -1258,23 +1315,22 @@ impl TermPierApp {
                             .color(p.text_muted),
                     );
                 });
+            });
+            return;
         }
 
-        if let Some(mut editor) = self.real_ssh.editor.take() {
-            let mut close = false;
-            let mut reload = false;
-            let mut save_as = false;
-            let mut save = false;
-            let dirty = editor.dirty();
-            egui::Window::new("文本编辑（UTF-8）")
-                .id(egui::Id::new("tp_real_text_editor"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(760.0)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(860.0);
+        if self.real_ssh.edit_save_as.is_none() && self.real_ssh.edit_conflict.is_none() {
+            if let Some(mut editor) = self.real_ssh.editor.take() {
+                let mut close = false;
+                let mut reload = false;
+                let mut save_as = false;
+                let mut save = false;
+                let dirty = editor.dirty();
+                sftp_window("tp_real_text_editor","文本编辑（UTF-8）",p).resizable(true).default_width(760.0).show(ctx,|ui|{
+ui.set_max_width(860.0);
+// Saving locks actions, not edits made after the submitted snapshot.
+close = ui.add_enabled_ui(!editor.saving, |ui| dialog_title_bar(ui,p,"文本编辑（UTF-8）")).inner;
+sftp_body(ui,|ui|{
                     ui.label(RichText::new(format!("主机：{}", editor.host_label)).font(font_ui(12.0)));
                     ui.label(RichText::new(format!("远端路径：{}", editor.path)).font(font_mono(11.2)));
                     ui.label(
@@ -1308,7 +1364,7 @@ impl TermPierApp {
                             .font(egui::TextStyle::Monospace)
                             .code_editor()
                             .desired_rows(18)
-                            .desired_width(820.0),
+.desired_width(ui.available_width()),
                     );
                     if let Some(error) = editor.error.clone() {
                         ui.add(egui::Label::new(RichText::new(sanitize_text(&error)).font(font_ui(11.0)).color(p.danger)).wrap_mode(egui::TextWrapMode::Wrap));
@@ -1319,54 +1375,49 @@ impl TermPierApp {
                     if editor.saving {
                         ui.label(RichText::new("正在保存并复核远端…").font(font_ui(11.0)).color(p.warn));
                     }
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!editor.saving, egui::Button::new("保存")).clicked() {
-                            save = true;
-                        }
-                        if ui.add_enabled(!editor.saving, egui::Button::new("另存为…")).clicked() {
-                            save_as = true;
-                        }
-                        if ui.add_enabled(!editor.saving, egui::Button::new("重新加载")).clicked() {
-                            reload = true;
-                        }
-                        if ui.add_enabled(!editor.saving, egui::Button::new("关闭（丢弃草稿）")).clicked() {
-                            close = true;
-                        }
-                    });
+});
+sftp_actions(ui,p,|ui|{
+if editor.saving { ui.disable(); }
+save=primary_button(ui,p,"保存").clicked();
+save_as=secondary_button(ui,p,"另存为…").clicked();
+reload=secondary_button(ui,p,"重新加载").clicked();
+close|=danger_button(ui,p,"关闭（丢弃草稿）").clicked();
+});
                 });
-            if close {
-                // Explicit user action: drop draft and close editor.
-            } else if reload {
-                let host_id = editor.host_id.clone();
-                let path = editor.path.clone();
-                let error = editor.error.take();
-                self.real_ssh.editor = Some(editor);
-                if let Some(editor) = self.real_ssh.editor.as_mut() {
-                    editor.error = error;
-                }
-                self.real_ops_open_editor(&host_id, &path, true);
-            } else if save_as {
-                self.real_ssh.editor = Some(editor);
-                let suggested = self
-                    .real_ssh
-                    .editor
-                    .as_ref()
-                    .map(|e| format!("{}.saved", e.path))
-                    .unwrap_or_default();
-                self.real_ops_open_save_as_dialog(suggested);
-            } else {
-                self.real_ssh.editor = Some(editor);
-                if save {
-                    let target = self
+                if close {
+                    self.restore_sftp_focus(&editor.host_id);
+                } else if reload {
+                    let host_id = editor.host_id.clone();
+                    let path = editor.path.clone();
+                    let error = editor.error.take();
+                    self.real_ssh.editor = Some(editor);
+                    if let Some(editor) = self.real_ssh.editor.as_mut() {
+                        editor.error = error;
+                    }
+                    self.real_ops_open_editor(&host_id, &path, true);
+                } else if save_as {
+                    self.real_ssh.editor = Some(editor);
+                    let suggested = self
                         .real_ssh
                         .editor
                         .as_ref()
-                        .map(|e| e.path.clone())
+                        .map(|e| format!("{}.saved", e.path))
                         .unwrap_or_default();
-                    if self.real_ops_send_save(&target) {
-                        // saving flag set; dialog stays until outcome event
-                    } else if let Some(editor) = self.real_ssh.editor.as_mut() {
-                        editor.error = Some("无法保存：SSH 未连接或正在保存中。".to_string());
+                    self.real_ops_open_save_as_dialog(suggested);
+                } else {
+                    self.real_ssh.editor = Some(editor);
+                    if save {
+                        let target = self
+                            .real_ssh
+                            .editor
+                            .as_ref()
+                            .map(|e| e.path.clone())
+                            .unwrap_or_default();
+                        if self.real_ops_send_save(&target) {
+                            // saving flag set; dialog stays until outcome event
+                        } else if let Some(editor) = self.real_ssh.editor.as_mut() {
+                            editor.error = Some("无法保存：SSH 未连接或正在保存中。".to_string());
+                        }
                     }
                 }
             }
@@ -1375,14 +1426,10 @@ impl TermPierApp {
         if let Some(mut save_as) = self.real_ssh.edit_save_as.take() {
             let mut cancel = false;
             let mut confirm = false;
-            egui::Window::new("另存为（远端）")
-                .id(egui::Id::new("tp_real_editor_save_as"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(560.0);
+            sftp_window("tp_real_editor_save_as", "另存为（远端）", p).show(ctx, |ui| {
+                ui.set_width(560.0);
+                cancel = dialog_title_bar(ui, p, "另存为（远端）");
+                sftp_body(ui, |ui| {
                     ui.label(
                         RichText::new(format!(
                             "主机：{}",
@@ -1409,15 +1456,11 @@ impl TermPierApp {
                             .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            cancel = true;
-                        }
-                        if ui.button("确认另存为").clicked() {
-                            confirm = true;
-                        }
-                    });
                 });
+                let (dismiss, save) = dialog_footer(ui, p, "确认另存为", false);
+                cancel |= dismiss;
+                confirm = save;
+            });
             if cancel {
                 // return to editor, draft kept
             } else if confirm {
@@ -1438,14 +1481,10 @@ impl TermPierApp {
 
         if let Some(mut conflict) = self.real_ssh.edit_conflict.take() {
             let mut action: Option<&'static str> = None;
-            egui::Window::new("保存冲突 / 服务端受限")
-                .id(egui::Id::new("tp_real_editor_conflict"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(600.0);
+            sftp_window("tp_real_editor_conflict", "保存冲突 / 服务端受限", p).show(ctx, |ui| {
+                ui.set_width(600.0);
+                let close = dialog_title_bar(ui, p, "保存冲突 / 服务端受限");
+                sftp_body(ui, |ui| {
                     ui.label(
                         RichText::new(format!("主机：{}", conflict.host_label)).font(font_ui(12.0)),
                     );
@@ -1483,31 +1522,32 @@ impl TermPierApp {
                         .font(font_ui(10.8))
                         .color(p.text_muted),
                     );
-                    ui.horizontal(|ui| {
-                        if matches!(conflict.kind, SftpSaveConflictKind::TargetExists)
-                            && conflict.current.is_some()
-                            && ui.button("覆盖另存目标").clicked()
-                        {
-                            action = Some("overwrite_target");
-                        }
-                        if matches!(
-                            conflict.kind,
-                            SftpSaveConflictKind::SourceChanged
-                                | SftpSaveConflictKind::SourceMissing
-                                | SftpSaveConflictKind::SourceSymlink
-                                | SftpSaveConflictKind::SourceNotRegular
-                        ) && ui.button("重新加载远端（丢弃草稿）").clicked()
-                        {
-                            action = Some("reload");
-                        }
-                        if ui.button("另存为…").clicked() {
-                            action = Some("save_as");
-                        }
-                        if ui.button("取消").clicked() {
-                            action = Some("cancel");
-                        }
-                    });
                 });
+                sftp_actions(ui, p, |ui| {
+                    if matches!(conflict.kind, SftpSaveConflictKind::TargetExists)
+                        && conflict.current.is_some()
+                        && danger_button(ui, p, "覆盖另存目标").clicked()
+                    {
+                        action = Some("overwrite_target");
+                    }
+                    if matches!(
+                        conflict.kind,
+                        SftpSaveConflictKind::SourceChanged
+                            | SftpSaveConflictKind::SourceMissing
+                            | SftpSaveConflictKind::SourceSymlink
+                            | SftpSaveConflictKind::SourceNotRegular
+                    ) && danger_button(ui, p, "重新加载远端（丢弃草稿）").clicked()
+                    {
+                        action = Some("reload");
+                    }
+                    if secondary_button(ui, p, "另存为…").clicked() {
+                        action = Some("save_as");
+                    }
+                    if close || secondary_button(ui, p, "取消").clicked() {
+                        action = Some("cancel");
+                    }
+                });
+            });
             match action {
                 None => {
                     // No button clicked this frame: keep the modal open.
@@ -1652,14 +1692,11 @@ impl TermPierApp {
             let mut confirm = false;
             let title = dialog.title();
             let pending = dialog.pending_request.is_some();
-            egui::Window::new(title)
-                .id(egui::Id::new("tp_real_fs_dialog"))
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(560.0);
+            sftp_window("tp_real_fs_dialog",title,p).show(ctx,|ui|{
+ui.set_width(560.0);
+if pending{ui.disable();}
+cancel=dialog_title_bar(ui,p,title);
+sftp_body(ui,|ui|{
                     ui.label(RichText::new(format!("主机：{}", dialog.host_label)).font(font_ui(12.2)));
                     match &dialog.kind {
                         FsDialogKind::Mkdir { parent } | FsDialogKind::CreateFile { parent } => {
@@ -1726,10 +1763,7 @@ impl TermPierApp {
                     if pending {
                         ui.label(RichText::new("正在等待服务器结果…").font(font_ui(11.0)).color(p.warn));
                     }
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!pending, egui::Button::new("取消")).clicked() {
-                            cancel = true;
-                        }
+});
                         let confirm_label: Option<&str> = match &dialog.kind {
                             FsDialogKind::Mkdir { .. } => Some("确认新建目录"),
                             FsDialogKind::CreateFile { .. } => Some("确认新建文件"),
@@ -1742,12 +1776,10 @@ impl TermPierApp {
                                 "确认删除"
                             }),
                         };
-                        if let Some(confirm_label) = confirm_label {
-                            if ui.add_enabled(!pending, egui::Button::new(confirm_label)).clicked() {
-                                confirm = true;
-                            }
-                        }
-                    });
+if let Some(label)=confirm_label{
+let (dismiss,submit)=dialog_footer(ui,p,label,matches!(dialog.kind,FsDialogKind::Delete{..}));
+cancel|=dismiss;confirm=submit;
+}else{sftp_actions(ui,p,|ui|cancel|=secondary_button(ui,p,"取消").clicked());}
                 });
             if cancel {
                 // modal closed; draft editor if any untouched. Revoke only this
@@ -1758,6 +1790,7 @@ impl TermPierApp {
                 if let Some(operation_id) = &dialog.operation_id {
                     let _ = self.submission_gate.cancel(operation_id);
                 }
+                self.restore_sftp_focus(&dialog.host_id);
                 return;
             } else if confirm {
                 let host_id = dialog.host_id.clone();
@@ -1924,7 +1957,7 @@ impl TermPierApp {
                                                 summary: None,
                                                 submission_operation: Some(operation_id),
                                             });
-                                            // dialog intentionally closes, task panel shows progress.
+                                            self.restore_sftp_focus(&host_id);
                                             return;
                                         } else {
                                             let _ = self.submission_gate.settle_failure(

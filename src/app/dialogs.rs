@@ -636,11 +636,13 @@ impl TermPierApp {
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .movable(false)
                 .show(ctx, |ui| {
-                    dialog_frame(p)
-                        .inner_margin(Margin::same(20))
-                        .show(ui, |ui| {
-                            self.settings_ui(ui, p);
-                        });
+                    let frame = dialog_frame(p);
+                    let width = (ctx.screen_rect().width() * 0.92).clamp(560.0, 920.0);
+                    let response = frame.show(ui, |ui| {
+                        ui.set_width(width - frame.total_margin().sum().x);
+                        self.settings_ui(ui, p);
+                    });
+                    record_rect(ui, "gate.settings.window", response.response.rect);
                 });
         }
     }

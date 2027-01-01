@@ -13,6 +13,88 @@ use termpier::monitor::{
 };
 use termpier::theme::{contrast_ratio, BOLD_FAMILY_NAME};
 
+#[test]
+fn remote_metrics_missing_zero_and_paused_snapshot() {
+    use termpier::monitor::{build_fast_diff, parse_fast, parse_system, ExecOutput};
+    let sample = |body: &str| {
+        ExecOutput{stdout:format!("#TP_STAT\ncpu 100 0 0 120\ncpu0 100 0 0 120\n#TP_MEM\nMemTotal: 50000 kB\nMemAvailable: 20000 kB\n#TP_BOOT\nboot-A\n{body}\n#TP_END\n"),..Default::default()}
+    };
+    let missing = sample("#TP_NET\n!MISS:denied\n#TP_DF\n!MISS:denied");
+    let (empty, issues) = parse_fast(&missing).unwrap();
+    let (fast, _) = build_fast_diff(Some(&empty), &empty, 1000);
+    assert_eq!(fast.net_rx_bps, None);
+    let mut h = TermPierApp::gate_ui_monitor_h5(false);
+    let at = 1700000000000;
+    h.set_size(317.0, 1150.0);
+    h.fast_with_degradations(fast, at, issues);
+    h.system_ok(parse_system(&missing).unwrap().0, at);
+    h.settle();
+    for text in [
+        "网卡信息不可用",
+        "挂载信息不可用",
+        "运行时间不可用",
+        "负载不可用",
+    ] {
+        assert!(h.has_text(text), "{text}");
+    }
+    for fake in ["运行 0 分", "负载 0.00", "0 B/s"] {
+        assert!(!h.has_text(fake));
+    }
+    let output=sample("#TP_UPTIME\n0.0\n#TP_LOAD\n0 0 0\n#TP_NET\nheader\nheader\neth0: 100 0 0 0 0 0 0 0 100\neth1: 200 0 0 0 0 0 0 0 200\n#TP_DF\n/dev/vda 1024 512 512 50% /\n/dev/vdb 2048 512 1536 25% /data");
+    let (prev, issues) = parse_fast(&output).unwrap();
+    h.fast_with_degradations(build_fast_diff(None, &prev, 0).0, at, issues);
+    h.system_ok(parse_system(&output).unwrap().0, at);
+    h.settle();
+    for text in [
+        "运行 0 分",
+        "负载 0.00 / 0.00 / 0.00",
+        "eth0 · 等待相邻采样",
+        "eth1 · 等待相邻采样",
+        "/ · 512 KiB / 1.0 MiB (50%)",
+        "/data · 512 KiB / 2.0 MiB (25%)",
+    ] {
+        assert!(h.has_text(text), "{text}");
+    }
+    let old = h
+        .texts()
+        .iter()
+        .find(|t| t.text.starts_with("更新于 "))
+        .unwrap()
+        .text
+        .clone();
+    let mut cur = prev.clone();
+    cur.net[0].1 += 1024;
+    cur.net[1].2 += 2048;
+    h.set_tab(1);
+    h.processes_ok(processes_sample(2), at);
+    h.settle();
+    h.set_tab(0);
+    h.fast_ok(build_fast_diff(Some(&prev), &cur, 1000).0, at + 7000);
+    h.settle();
+    for text in [
+        "↓ 1.0 KiB/s  ↑ 2.0 KiB/s",
+        "eth0 · ↓ 1.0 KiB/s  ↑ 0 B/s",
+        "eth1 · ↓ 0 B/s  ↑ 2.0 KiB/s",
+    ] {
+        assert!(h.has_text(text), "{text}");
+    }
+    assert!(!h.has_text(&old));
+    let snapshot = format!("进程快照 {}", old.strip_prefix("更新于 ").unwrap());
+    assert!(h.has_text(&snapshot));
+    assert!(!h.has_text(&format!("{snapshot} · 已暂停")));
+    // A failed process sample hides the old snapshot rather than presenting
+    // it as live; ordinary overview blocks remain available.
+    h.processes_error("paused/failed process sample", Some(6000), at + 8000);
+    h.settle();
+    assert!(h.recorded("monitor.block.processes").is_empty());
+    assert!(!h.has_text(&format!("{snapshot} · 已暂停")));
+    assert_eq!(h.recorded("monitor.block.cpu").len(), 1);
+    // Pausing hides ordinary metric blocks; only the paused state remains.
+    h.set_paused(true);
+    h.settle();
+    assert_eq!(h.text_exact("采样已暂停").map(|_| 1).unwrap_or(0), 1);
+    assert!(h.recorded("monitor.block.processes").is_empty());
+}
 fn fast_sample() -> MonitorFastData {
     MonitorFastData {
         cpu_percent: Some(50.0),

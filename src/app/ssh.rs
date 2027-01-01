@@ -1035,6 +1035,9 @@ impl TermPierApp {
         );
         let header_cells = columns.slots(header_rect.top(), SSH_OVERVIEW_HEADER_HEIGHT);
         for (index, label) in SSH_OVERVIEW_HEADERS.iter().enumerate() {
+            if header_cells[index].width() == 0.0 {
+                continue;
+            }
             let content = columns.content_rect(header_cells[index], index, 0.0);
             ui.painter().text(
                 pos2(content.left(), header_cells[index].center().y),
@@ -1124,10 +1127,6 @@ impl TermPierApp {
             .as_ref()
             .map(|system| system.os.trim().to_string())
             .filter(|os| !os.is_empty());
-        let system_kernel = system_data
-            .as_ref()
-            .map(|system| system.kernel.trim().to_string())
-            .filter(|kernel| !kernel.is_empty());
         let server_info: Option<(String, String)> = match (&system_os, &fast_data, &system_data) {
             (Some(os), Some(fast), Some(system))
                 if fast.cpu_count > 0 && fast.memory_total_kb > 0 =>
@@ -1190,60 +1189,81 @@ impl TermPierApp {
         record_rect(ui, format!("ssh.host.row:{}", host.id), row_rect);
         let slots = columns.slots(row_top, SSH_OVERVIEW_ROW_HEIGHT);
 
-        // 1. System (real monitor OS/kernel if present; otherwise honest no-data).
-        let system_slot = slots[0];
-        let system_content = columns.content_rect(system_slot, 0, 12.0);
-        if let Some(os) = &system_os {
-            let mut cell = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("tp_ssh_system_cell", host.id.as_str()))
-                    .max_rect(system_content)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            cell.set_clip_rect(system_content.intersect(ui.clip_rect()));
-            // Two data lines: the default 4px row gap plus another 4px manual
-            // gap overflowed the 42px content. Zero implicit gap + 1px keeps
-            // both lines (13px/12px) fully inside 12px top/bottom padding.
-            cell.spacing_mut().item_spacing.y = 0.0;
-            let os_shown = truncate_to_width(&cell, os, font_ui(13.0), system_content.width());
-            cell.add(
-                egui::Label::new(RichText::new(os_shown).font(font_ui(13.0)).color(p.text))
-                    .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            if let Some(kernel) = &system_kernel {
-                cell.add_space(1.0);
-                let kernel_shown =
-                    truncate_to_width(&cell, kernel, font_ui(12.0), system_content.width());
+        if slots[0].width() > 0.0 {
+            // 1. System: use only sampled distribution text.
+            let system_slot = slots[0];
+            let system_content = columns.content_rect(system_slot, 0, 12.0);
+            if let Some(os) = &system_os {
+                let badge = Rect::from_center_size(
+                    pos2(system_content.left() + 14.0, system_content.center().y),
+                    Vec2::splat(28.0),
+                );
+                ui.painter()
+                    .rect_filled(badge, CornerRadius::same(6), p.selected);
+                paint_icon(
+                    ui.painter(),
+                    badge.shrink(5.0),
+                    UiIcon::Server,
+                    p.blue,
+                    ICON_STROKE,
+                );
+                let system_content = Rect::from_min_max(
+                    pos2(badge.right() + 6.0, system_content.top()),
+                    system_content.max,
+                );
+                let (name, version) = distribution_label(os);
+                let mut cell = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("tp_ssh_system_cell", host.id.as_str()))
+                        .max_rect(system_content)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                cell.set_clip_rect(system_content.intersect(ui.clip_rect()));
+                // Two data lines: the default 4px row gap plus another 4px manual
+                // gap overflowed the 42px content. Zero implicit gap + 1px keeps
+                // both lines (13px/12px) fully inside 12px top/bottom padding.
+                cell.spacing_mut().item_spacing.y = 0.0;
+                let os_shown =
+                    truncate_to_width(&cell, name, font_ui(13.0), system_content.width());
                 cell.add(
-                    egui::Label::new(
-                        RichText::new(kernel_shown)
-                            .font(font_ui(12.0))
-                            .color(p.faint),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                    egui::Label::new(RichText::new(os_shown).font(font_ui(13.0)).color(p.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                if let Some(version) = version {
+                    cell.add_space(1.0);
+                    let version_shown =
+                        truncate_to_width(&cell, version, font_ui(12.0), system_content.width());
+                    cell.add(
+                        egui::Label::new(
+                            RichText::new(version_shown)
+                                .font(font_ui(12.0))
+                                .color(p.faint),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                }
+            } else {
+                ssh_overview_center_text(
+                    ui,
+                    p,
+                    system_content,
+                    "待首次连接",
+                    font_ui(12.0),
+                    p.faint,
+                    ("tp_ssh_system_empty", host.id.as_str()),
                 );
             }
-        } else {
-            ssh_overview_center_text(
-                ui,
-                p,
-                system_content,
-                "待首次连接",
+
+            // 2. Latency: no latency/RTT source exists in the product; always —.
+            let delay_content = columns.content_rect(slots[1], 1, 0.0);
+            ui.painter().text(
+                pos2(delay_content.left(), slots[1].center().y),
+                Align2::LEFT_CENTER,
+                "—",
                 font_ui(12.0),
                 p.faint,
-                ("tp_ssh_system_empty", host.id.as_str()),
             );
         }
-
-        // 2. Latency: no latency/RTT source exists in the product; always —.
-        let delay_content = columns.content_rect(slots[1], 1, 0.0);
-        ui.painter().text(
-            pos2(delay_content.left(), slots[1].center().y),
-            Align2::LEFT_CENTER,
-            "—",
-            font_ui(12.0),
-            p.faint,
-        );
 
         // 3. Name: bold host button + second line status dot / state / group.
         let name_content = columns.content_rect(slots[2], 2, 12.0);
@@ -1282,7 +1302,7 @@ impl TermPierApp {
             self.open_ssh_host_actions_menu(&host.id, pos, opened_pass);
         } else if name_resp.clicked() {
             child_clicked = true;
-            self.open_ssh_host(&host.id);
+            self.open_overview_host(&host.id);
         }
         if name_resp.secondary_clicked() {
             child_clicked = true;
@@ -1366,83 +1386,87 @@ impl TermPierApp {
             .wrap_mode(egui::TextWrapMode::Extend),
         );
 
-        // 5. Server information: real values only, otherwise —.
-        let info_content = columns.content_rect(slots[4], 4, 12.0);
-        if let Some((os, summary)) = &server_info {
-            let mut cell = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("tp_ssh_info_cell", host.id.as_str()))
-                    .max_rect(info_content)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            cell.set_clip_rect(info_content.intersect(ui.clip_rect()));
-            // Same two-line budget as the system cell: 0 implicit + 1px gap.
-            cell.spacing_mut().item_spacing.y = 0.0;
-            let os_shown = truncate_to_width(&cell, os, font_ui(13.0), info_content.width());
-            cell.add(
-                egui::Label::new(RichText::new(os_shown).font(font_ui(13.0)).color(p.text))
+        if slots[0].width() > 0.0 {
+            // 5. Server information: real values only, otherwise —.
+            let info_content = columns.content_rect(slots[4], 4, 12.0);
+            if let Some((os, summary)) = &server_info {
+                let mut cell = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("tp_ssh_info_cell", host.id.as_str()))
+                        .max_rect(info_content)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                cell.set_clip_rect(info_content.intersect(ui.clip_rect()));
+                // Same two-line budget as the system cell: 0 implicit + 1px gap.
+                cell.spacing_mut().item_spacing.y = 0.0;
+                let os_shown = truncate_to_width(&cell, os, font_ui(13.0), info_content.width());
+                cell.add(
+                    egui::Label::new(RichText::new(os_shown).font(font_ui(13.0)).color(p.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                cell.add_space(1.0);
+                let summary_shown =
+                    truncate_to_width(&cell, summary, font_ui(12.0), info_content.width());
+                cell.add(
+                    egui::Label::new(
+                        RichText::new(summary_shown)
+                            .font(font_ui(12.0))
+                            .color(p.muted),
+                    )
                     .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            cell.add_space(1.0);
-            let summary_shown =
-                truncate_to_width(&cell, summary, font_ui(12.0), info_content.width());
-            cell.add(
-                egui::Label::new(
-                    RichText::new(summary_shown)
-                        .font(font_ui(12.0))
-                        .color(p.muted),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-        } else {
-            ssh_overview_center_text(
-                ui,
-                p,
-                info_content,
-                "—",
-                font_ui(12.0),
-                p.faint,
-                ("tp_ssh_info_empty", host.id.as_str()),
-            );
-        }
+                );
+            } else {
+                ssh_overview_center_text(
+                    ui,
+                    p,
+                    info_content,
+                    "—",
+                    font_ui(12.0),
+                    p.faint,
+                    ("tp_ssh_info_empty", host.id.as_str()),
+                );
+            }
 
-        // 6. Tags: 12% semantic colour badges, else 未设置标签.
-        let tags_content = columns.content_rect(slots[5], 5, 12.0);
-        if tags.is_empty() {
-            ssh_overview_center_text(
-                ui,
-                p,
-                tags_content,
-                "未设置标签",
-                font_ui(12.0),
-                p.faint,
-                ("tp_ssh_tags_empty", host.id.as_str()),
-            );
-        } else {
-            let mut cell = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("tp_ssh_tags_cell", host.id.as_str()))
-                    .max_rect(tags_content)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            cell.set_clip_rect(tags_content.intersect(ui.clip_rect()));
-            cell.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (name, tag_id) in &tags {
-                    let (fg, bg) = ssh_tag_colors(tag_id, p);
-                    egui::Frame::new()
-                        .fill(bg)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(name).font(font_ui(12.0)).color(fg))
+            // 6. Tags: 12% semantic colour badges, else 未设置标签.
+            let tags_content = columns.content_rect(slots[5], 5, 12.0);
+            if tags.is_empty() {
+                ssh_overview_center_text(
+                    ui,
+                    p,
+                    tags_content,
+                    "未设置标签",
+                    font_ui(12.0),
+                    p.faint,
+                    ("tp_ssh_tags_empty", host.id.as_str()),
+                );
+            } else {
+                let mut cell = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("tp_ssh_tags_cell", host.id.as_str()))
+                        .max_rect(tags_content)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                cell.set_clip_rect(tags_content.intersect(ui.clip_rect()));
+                cell.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (name, tag_id) in &tags {
+                        let (fg, bg) = ssh_tag_colors(tag_id, p);
+                        egui::Frame::new()
+                            .fill(bg)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).font(font_ui(12.0)).color(fg),
+                                    )
                                     .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
-                }
-            });
+                                );
+                            });
+                    }
+                });
+            }
         }
 
         // 7. Operations: connect/enter + 32px edit + 32px more. No second row.
@@ -1500,7 +1524,7 @@ impl TermPierApp {
         if connect.clicked() {
             child_clicked = true;
             if connected {
-                self.open_ssh_host(&host.id);
+                self.open_overview_host(&host.id);
             } else {
                 self.real_ssh_begin_auth_for_config(host);
             }
@@ -1533,6 +1557,14 @@ impl TermPierApp {
             }
         }
         (slots, row_rect)
+    }
+
+    fn open_overview_host(&mut self, host_id: &str) {
+        let id = self
+            .connected_workspace_id(host_id)
+            .unwrap_or(host_id)
+            .to_owned();
+        self.open_ssh_host(&id);
     }
 
     fn ssh_overview_monitor_data(
@@ -1574,7 +1606,7 @@ impl TermPierApp {
 
     fn perform_ssh_host_menu_action(&mut self, host_id: &str, action: &str) {
         match action {
-            "open" => self.open_ssh_host(host_id),
+            "open" => self.open_overview_host(host_id),
             "edit" => {
                 if let Some(host) = self.config.host(host_id).cloned() {
                     self.open_ssh_host_dialog(Some(host.id), host.group_id);
@@ -1770,6 +1802,20 @@ impl TermPierApp {
     }
 }
 
+// PRETTY_NAME is the only distribution sample. Never substitute uname.
+fn distribution_label(os: &str) -> (&str, Option<&str>) {
+    for (i, _) in os.match_indices(char::is_whitespace) {
+        let suffix = os[i..].trim_start();
+        if suffix
+            .trim_start_matches('v')
+            .starts_with(|ch: char| ch.is_ascii_digit())
+        {
+            return (os[..i].trim_end(), Some(suffix));
+        }
+    }
+    (os, None)
+}
+
 const SSH_OVERVIEW_COLUMN_COUNT: usize = 7;
 const SSH_OVERVIEW_HEADER_HEIGHT: f32 = 36.0;
 const SSH_OVERVIEW_ROW_HEIGHT: f32 = 66.0;
@@ -1808,6 +1854,11 @@ impl SshOverviewColumns {
         widths[6] = action_w;
         let used: f32 = widths.iter().sum();
         widths[5] = (total - used).max(80.0);
+        // Compact table keeps identity, address and the complete action strip.
+        if used + 80.0 > total {
+            let body = total - action_w;
+            widths = [0.0, 0.0, body * 0.46, body * 0.54, 0.0, 0.0, action_w];
+        }
         Self {
             left: area.left(),
             widths,

@@ -364,6 +364,20 @@ fn process_parser_records_identity_fields_and_single_core_cpu_basis() {
 }
 
 #[test]
+fn distribution_version_falls_back_to_version_id_not_kernel() {
+    for (fields, expected) in [
+        ("NAME=Alpine\nVERSION_ID=3.20", "Alpine 3.20"),
+        ("PRETTY_NAME=Alpine\nVERSION_ID=3.20", "Alpine 3.20"),
+        ("PRETTY_NAME=Alpine 3.20\nVERSION_ID=3.20", "Alpine 3.20"),
+        ("NAME=Alpine", "Alpine"),
+    ] {
+        let sample = system_stdout("").replace("PRETTY_NAME=\"Alpine Linux 3.20\"", fields);
+        let (data, _) = parse_system(&out(sample)).unwrap();
+        assert_eq!(data.os, expected);
+    }
+}
+
+#[test]
 fn docker_systemd_normal_empty_missing_permission_remote_and_non_systemd_are_distinct() {
     for (input, expected) in [
         ("normal", "normal"),

@@ -444,6 +444,9 @@ fn sections(stdout: &str) -> HashMap<String, String> {
     out
 }
 
+pub(crate) const NO_UPTIME: &str = "无法读取 uptime";
+pub(crate) const NO_LOAD: &str = "无法读取 /proc/loadavg（负载不可用）";
+
 pub fn parse_fast(output: &ExecOutput) -> Result<(FastCounters, Vec<String>), String> {
     if output.exit_status.unwrap_or(0) != 0 {
         return Err(format!(
@@ -520,11 +523,12 @@ pub fn parse_fast(output: &ExecOutput) -> Result<(FastCounters, Vec<String>), St
     let uptime = sec
         .get("UPTIME")
         .and_then(|s| s.split_whitespace().next())
-        .and_then(|v| v.parse::<f64>().ok());
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
     let uptime_secs = match uptime {
         Some(v) => v,
         None => {
-            degradations.push("无法读取 uptime".to_string());
+            degradations.push(NO_UPTIME.to_string());
             0.0
         }
     };
@@ -532,10 +536,10 @@ pub fn parse_fast(output: &ExecOutput) -> Result<(FastCounters, Vec<String>), St
     let lv: Vec<f32> = load
         .split_whitespace()
         .take(3)
-        .filter_map(|v| v.parse::<f32>().ok())
+        .filter_map(|v| v.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0))
         .collect();
     if lv.len() < 3 {
-        degradations.push("无法读取 /proc/loadavg（负载不可用）".to_string());
+        degradations.push(NO_LOAD.to_string());
     }
     let (load1, load5, load15) = (
         lv.first().copied().unwrap_or(0.0),
@@ -642,7 +646,7 @@ pub fn build_fast_diff(
                 tx_bps,
             });
         }
-        if complete && net.len() == p.net.len() {
+        if complete && !net.is_empty() && net.len() == p.net.len() {
             aggregate_rx = Some(rx_sum);
             aggregate_tx = Some(tx_sum);
         }
@@ -852,6 +856,7 @@ pub fn parse_system(output: &ExecOutput) -> Result<(MonitorSystemData, Vec<Strin
     let os_sec = sec.get("OS").cloned().unwrap_or_default();
     let mut os = String::new();
     let mut os_name = String::new();
+    let mut version_id = "";
     if os_sec.contains("!MISS:") || os_sec.trim().is_empty() {
         degradations.push("/etc/os-release 不可用".to_string());
     } else {
@@ -860,10 +865,22 @@ pub fn parse_system(output: &ExecOutput) -> Result<(MonitorSystemData, Vec<Strin
                 os = v.trim_matches('"').to_string();
             } else if let Some(v) = line.strip_prefix("NAME=") {
                 os_name = v.trim_matches('"').to_string();
+            } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
+                version_id = v.trim_matches(['"', '\'']);
             }
         }
         if os.is_empty() {
             os = os_name;
+        }
+        if !os.is_empty()
+            && !version_id.is_empty()
+            && !os.split_whitespace().any(|word| {
+                word.trim_start_matches('v')
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
+        {
+            os.push(' ');
+            os.push_str(version_id);
         }
     }
     let boot_id = sec

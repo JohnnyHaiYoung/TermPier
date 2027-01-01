@@ -204,6 +204,18 @@ impl Default for SettingsPane {
 struct ShortcutBindingEditor {
     action_id: String,
     binding_index: usize,
+    initial_enabled: bool,
+    keys: String,
+}
+
+impl ShortcutBindingEditor {
+    fn rollback(self, bindings: &mut [ShortcutBinding]) {
+        if let Some(binding) = bindings.get_mut(self.binding_index) {
+            if binding.action_id == self.action_id && binding.keys == self.keys {
+                binding.enabled = self.initial_enabled;
+            }
+        }
+    }
 }
 
 /// 设置窗口的临时 UI 状态（仅 egui Context temp data，不持久化，也不进入
@@ -660,7 +672,10 @@ impl TermPierApp {
             store_settings_window_memory(&self.egui_ctx, &memory);
             return true;
         }
-        if memory.binding_editor.take().is_some() {
+        if let Some(editor) = memory.binding_editor.take() {
+            if let Some(draft) = self.settings_draft.as_mut() {
+                editor.rollback(&mut draft.draft_mut().shortcuts.bindings);
+            }
             store_settings_window_memory(&self.egui_ctx, &memory);
             return true;
         }
@@ -840,11 +855,7 @@ impl TermPierApp {
         let restore_feedback = self.restore_defaults_feedback.clone();
 
         let screen = ctx.screen_rect();
-        // dialogs::show_modal wraps settings_ui in a 20px inner-margin frame.
-        // Subtract that 40px so the rendered H5 dialog width remains
-        // min(920px, 92vw) while all body/footer geometry stays inside.
-        let outer_width = (screen.width() * 0.92).min(920.0);
-        let width = (outer_width - 40.0).max(520.0);
+        let width = ui.available_width();
         let body_height = (screen.height() - 240.0).clamp(430.0, 600.0);
         let nav_width = 184.0_f32;
         let nav_inner_width = nav_width - 24.0;
@@ -853,21 +864,13 @@ impl TermPierApp {
         let main_inner_width = main_width - 64.0;
         let main_inner_height = body_height - 61.0;
         let window_origin = ui.cursor().min;
-        let window_rect = Rect::from_min_size(
-            window_origin - Vec2::splat(20.0),
-            Vec2::new(
-                width + 40.0,
-                DIALOG_TITLE_BAR_HEIGHT + body_height + DIALOG_FOOTER_HEIGHT + 40.0,
-            ),
-        );
         let shell_rect = Rect::from_min_size(
             Pos2::new(window_origin.x, window_origin.y + DIALOG_TITLE_BAR_HEIGHT),
             Vec2::new(width, body_height),
         );
 
         ui.set_width(width);
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-        record_rect(ui, "gate.settings.window", window_rect);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
         record_rect(ui, "gate.settings.shell", shell_rect);
 
         let mut theme = initial_theme;
@@ -887,9 +890,11 @@ impl TermPierApp {
         let mut toggle_editor_binding: Option<bool> = None;
         let mut delete_editor_binding = false;
         let mut close_binding_editor = false;
+        let mut confirm_binding_editor = false;
 
         // ---------------------------------------------------------------- header
-        if dialog_title_bar(ui, p, "设置") {
+        // Keep the close button’s child cursor inside the full title bar.
+        if ui.scope(|ui| dialog_title_bar(ui, p, "设置")).inner {
             close_reason = Some(SettingsDismissReason::CloseWindow);
         }
 
@@ -1577,6 +1582,8 @@ impl TermPierApp {
                                                                     action_id: action_id
                                                                         .clone(),
                                                                     binding_index: *index,
+                                                                    initial_enabled: binding.enabled,
+                                                                    keys: binding.keys.clone(),
                                                                 },
                                                             );
                                                         }
@@ -1765,13 +1772,16 @@ impl TermPierApp {
                             });
                         let (cancelled, confirmed) =
                             dialog_footer_with_status(ui, p, "完成", false, None);
-                        if cancelled || confirmed {
-                            close_binding_editor = true;
-                        }
+                        close_binding_editor |= cancelled;
+                        confirm_binding_editor = confirmed;
                     });
                 });
         }
         if close_binding_editor {
+            if let Some(editor) = window_memory.binding_editor.take() {
+                editor.rollback(&mut shortcut_bindings);
+            }
+        } else if confirm_binding_editor {
             window_memory.binding_editor = None;
         }
         if let Some(enabled) = toggle_editor_binding {

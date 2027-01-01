@@ -154,7 +154,7 @@ pub struct Palette {
     pub demo_soft: Color32,
 }
 
-fn rgb(hex: u32) -> Color32 {
+const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
         ((hex >> 16) & 0xff) as u8,
         ((hex >> 8) & 0xff) as u8,
@@ -190,6 +190,52 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 }
 
 impl Palette {
+    /// Only the named ANSI slots follow the theme. Extended colors and
+    /// explicit RGB values belong to the application running in the PTY.
+    pub(crate) fn terminal_ansi(&self) -> &'static [Color32; 16] {
+        const DARK: [Color32; 16] = [
+            rgb(0x0B0F14),
+            rgb(0xE05252),
+            rgb(0x58B368),
+            rgb(0xD9A441),
+            rgb(0x5B9DFF),
+            rgb(0xB77CFF),
+            rgb(0x39B8C7),
+            rgb(0xC9D3E0),
+            rgb(0x4B5563),
+            rgb(0xFF7B72),
+            rgb(0x7EE787),
+            rgb(0xE3B341),
+            rgb(0x79C0FF),
+            rgb(0xD2A8FF),
+            rgb(0x56D4DD),
+            rgb(0xF0F6FC),
+        ];
+        const LIGHT: [Color32; 16] = [
+            rgb(0x101927),
+            rgb(0x95222B),
+            rgb(0x16602B),
+            rgb(0x734908),
+            rgb(0x124D99),
+            rgb(0x672B99),
+            rgb(0x065963),
+            rgb(0x414F63),
+            rgb(0x566478),
+            rgb(0xBA3039),
+            rgb(0x16743D),
+            rgb(0x895A00),
+            rgb(0x135FD0),
+            rgb(0x8435C2),
+            rgb(0x086B78),
+            rgb(0x526680),
+        ];
+        if self.dark {
+            &DARK
+        } else {
+            &LIGHT
+        }
+    }
+
     pub fn dark() -> Self {
         let bg = rgb(0x0E131B);
         let panel = rgb(0x121922);

@@ -217,15 +217,25 @@ fn gate_ui_settings_shell_nav_cards_and_x_match_h5_geometry() {
         (main.left() - nav.right()).abs() <= 0.5,
         "nav/main boundary"
     );
-    assert!((main.right() - nav.left() - 880.0).abs() <= 0.5);
+    let inner = window.shrink(1.0); // dialog_frame stroke
+    assert!((main.right() - nav.left() - 918.0).abs() <= 0.5);
+    assert!((nav.left() - inner.left()).abs() <= 0.5);
+    assert!(
+        (nav.top() - inner.top() - 59.0).abs() <= 0.5,
+        "window={window:?} nav={nav:?} footer={footer:?}"
+    );
+    assert!((main.right() - inner.right()).abs() <= 0.5);
+    assert!((nav.bottom() - footer.top()).abs() <= 0.5);
     assert!((main.height() - 600.0).abs() <= 0.5, "main={main:?}");
     assert!(
         (footer.top() - shell.bottom()).abs() <= 0.5,
         "footer must be fixed below scrolling body"
     );
     assert!((footer.height() - 56.0).abs() <= 0.5, "footer={footer:?}");
-    assert!((footer.width() - 880.0).abs() <= 0.5);
-    assert!((window.bottom() - 20.0 - footer.bottom()).abs() <= 0.5);
+    assert!((footer.width() - 918.0).abs() <= 0.5);
+    assert!((footer.left() - inner.left()).abs() <= 0.5);
+    assert!((footer.right() - inner.right()).abs() <= 0.5);
+    assert!((inner.bottom() - footer.bottom()).abs() <= 0.5);
 
     // Header has a single 32x32 X icon and the nav eyebrow replaces the old label.
     let close = u.rect("关闭");
@@ -450,6 +460,86 @@ fn gate_ui_settings_ssh_recent_switch_is_real_and_rows_align_right() {
         u.app.last_settings_saved().unwrap().snapshot.to_settings(),
         stored_settings(&run)
     );
+}
+
+fn cancel_popup(u: &mut Ui) {
+    let done = u.rect("完成");
+    let cancel = ui_rects(&u.ctx)
+        .into_iter()
+        .find(|r| r.key == "取消" && (r.rect.center().y - done.center().y).abs() < 1.0)
+        .unwrap();
+    u.click(cancel.rect.center());
+    assert!(!u.visible("编辑快捷键绑定"));
+    assert!(u.app.settings_draft().is_some());
+}
+
+#[test]
+fn popup_cancel_must_restore_initial_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = normal_run(&dir);
+    let mut u = Ui::new(run.clone());
+    let defaults = default_application_shortcuts(Platform::current());
+    let mut disabled = defaults.clone();
+    let binding = disabled
+        .bindings
+        .iter_mut()
+        .find(|b| b.action_id == "terminal.new")
+        .unwrap();
+    assert!(binding.enabled);
+    binding.enabled = false;
+    let pill = format!(
+        "gate.settings.shortcut.pill.同主机新终端（复制终端）.{}",
+        binding.keys
+    );
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
+    u.click_recorded(&pill);
+    u.click_recorded("停用绑定");
+    assert!(u.visible("当前：已停用"));
+    cancel_popup(&mut u);
+    let draft = u.app.settings_draft().unwrap();
+    assert_eq!(draft.draft().shortcuts, defaults);
+    assert!(!draft.dirty());
+    assert_eq!(persisted_shortcuts(&run), None);
+    assert_eq!(u.app.effective_shortcut_settings(), &defaults);
+    u.click_recorded("保存");
+    assert!(u.app.settings_draft().is_none());
+    assert_eq!(persisted_shortcuts(&run), None);
+    assert!(u.app.last_settings_saved().is_none());
+    drop(u);
+    let mut u = Ui::new(run.clone());
+    assert_eq!(u.app.effective_shortcut_settings(), &defaults);
+    u.open_settings();
+    u.click_recorded("gate.settings.theme.dark");
+    u.click_recorded("gate.settings.nav.shortcuts");
+    u.click_recorded(&pill);
+    u.click_recorded("停用绑定");
+    u.click_recorded("完成");
+    u.click_recorded(&pill);
+    u.click_recorded("启用绑定");
+    cancel_popup(&mut u);
+    let draft = u.app.settings_draft().unwrap();
+    assert!(draft.dirty());
+    assert_eq!(draft.draft().appearance.theme, ThemeSetting::Dark);
+    assert_eq!(draft.draft().shortcuts, disabled);
+    u.click_recorded("取消");
+    assert_eq!(persisted_shortcuts(&run), None);
+    assert!(u.app.last_settings_saved().is_none());
+    assert_eq!(stored_settings(&run).theme, ThemeSetting::System);
+    u.open_settings();
+    u.click_recorded("gate.settings.nav.shortcuts");
+    u.click_recorded(&pill);
+    u.click_recorded("停用绑定");
+    u.key(Key::Escape, Mods::default());
+    assert!(!u.app.settings_draft().unwrap().dirty());
+    u.click_recorded(&pill);
+    u.click_recorded("停用绑定");
+    u.click_recorded("完成");
+    assert_eq!(u.app.effective_shortcut_settings(), &defaults);
+    u.click_recorded("保存");
+    assert_eq!(persisted_shortcuts(&run), Some(disabled.clone()));
+    drop(u);
+    assert_eq!(Ui::new(run).app.effective_shortcut_settings(), &disabled);
 }
 
 #[test]
