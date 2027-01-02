@@ -766,7 +766,11 @@ impl Store {
     /// Trusted host-key records for an endpoint (all algorithms). This table is
     /// separate from ConfigState and never touched by save_config snapshots.
     pub fn known_host_keys(&self, host: &str, port: u16) -> StoreResult<Vec<KnownHostKey>> {
-        let mut stmt = self.conn.prepare(
+        Self::read_host_keys(&self.conn, host, port)
+    }
+
+    fn read_host_keys(conn: &Connection, host: &str, port: u16) -> StoreResult<Vec<KnownHostKey>> {
+        let mut stmt = conn.prepare(
             "SELECT host, port, algorithm, fingerprint FROM known_hosts WHERE host = ?1 AND port = ?2 ORDER BY algorithm",
         )?;
         let rows = stmt.query_map(params![host, port as i64], |row| {
@@ -793,11 +797,44 @@ impl Store {
         algorithm: &str,
         fingerprint: &str,
     ) -> StoreResult<()> {
+        Self::write_host_key(&self.conn, host, port, algorithm, fingerprint)
+    }
+
+    /// An old prompt must not overwrite a concurrent trust decision for this endpoint.
+    pub(crate) fn confirm_host_key(
+        &mut self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+        shown: &[KnownHostKey],
+    ) -> StoreResult<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Self::read_host_keys(&tx, host, port)?;
+        if current != shown {
+            return Ok(current
+                .iter()
+                .any(|k| k.algorithm == algorithm && k.fingerprint == fingerprint));
+        }
+        Self::write_host_key(&tx, host, port, algorithm, fingerprint)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn write_host_key(
+        conn: &Connection,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> StoreResult<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO known_hosts (host, port, algorithm, fingerprint, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(host, port, algorithm) DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = excluded.updated_at",

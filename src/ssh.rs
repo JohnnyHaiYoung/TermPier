@@ -36,8 +36,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
+
+mod route;
+mod transport;
+pub use route::ProxyRoute;
 
 pub type RequestId = u64;
 
@@ -112,6 +116,12 @@ pub enum SshStatus {
 /// generation; terminal events additionally carry terminal/request ids.
 #[derive(Clone, Debug)]
 pub enum SshEvent {
+    /// Current server in a routed workspace. Intermediate hops own no terminals.
+    RouteStep {
+        host_id: String,
+        generation: u64,
+        label: String,
+    },
     Status {
         host_id: String,
         generation: u64,
@@ -317,9 +327,10 @@ pub enum SshEvent {
         truncated: bool,
         error: Option<String>,
     },
-    /// Keyboard-interactive round from the server. Responses are requested via
+    /// Server challenge or a local, non-persistent jump credential. Responses use
     /// SshCommand::KeyboardInteractiveRespond and never persisted.
     KeyboardInteractivePrompt {
+        local_jump_credential: bool,
         host_id: String,
         generation: u64,
         prompt_id: u64,
@@ -616,7 +627,7 @@ impl SshCommand {
 
 /// Handle owned by the application/UI. Dropping it stops the worker thread.
 pub struct SshWorker {
-    cmd_tx: Option<mpsc::UnboundedSender<SshCommand>>,
+    cmd_tx: Option<mpsc::UnboundedSender<(SshCommand, Option<Box<ProxyRoute>>)>>,
     events: Option<std::sync::mpsc::Receiver<SshEvent>>,
     join: Option<ThreadJoinHandle<()>>,
 }
@@ -652,9 +663,30 @@ impl SshWorker {
     }
 
     pub fn send(&self, command: SshCommand) -> bool {
+        self.enqueue(command, None)
+    }
+
+    /// Submit the connection and its immutable route in a single queue entry.
+    pub fn connect_via(&self, command: SshCommand, route: ProxyRoute) -> bool {
+        let SshCommand::Connect {
+            host,
+            port,
+            username,
+            ..
+        } = &command
+        else {
+            return false;
+        };
+        if !route.matches_target(host, *port, username) {
+            return false;
+        }
+        self.enqueue(command, Some(route))
+    }
+
+    fn enqueue(&self, command: SshCommand, route: Option<ProxyRoute>) -> bool {
         self.cmd_tx
             .as_ref()
-            .map(|tx| tx.send(command).is_ok())
+            .map(|tx| tx.send((command, route.map(Box::new))).is_ok())
             .unwrap_or(false)
     }
 
@@ -800,21 +832,34 @@ struct TerminalHandle {
     read_task: tokio::task::JoinHandle<()>,
 }
 
+type PendingKey = std::sync::Mutex<Option<(u64, oneshot::Sender<bool>)>>;
+
+struct ConnectionSlot {
+    generation: u64,
+    commands: mpsc::UnboundedSender<ConnCommand>,
+    pending: std::sync::Weak<PendingKey>,
+    cancel_setup: oneshot::Sender<()>,
+}
+
+impl ConnectionSlot {
+    fn stop(self) {
+        let _ = self.cancel_setup.send(());
+        let _ = self.commands.send(ConnCommand::Shutdown);
+    }
+}
+
 async fn worker_main(
-    mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
+    mut cmd_rx: mpsc::UnboundedReceiver<(SshCommand, Option<Box<ProxyRoute>>)>,
     event_tx: std::sync::mpsc::SyncSender<SshEvent>,
     db_path: PathBuf,
     profile: Profile,
 ) {
-    let mut connections: HashMap<String, (u64, mpsc::UnboundedSender<ConnCommand>)> =
-        HashMap::new();
-    let pending_hostkeys: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let mut connections: HashMap<String, ConnectionSlot> = HashMap::new();
     let prompt_counter = Arc::new(AtomicU64::new(1));
     let pending_conflicts: Arc<
         std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<SftpConflictResolution>>>,
     > = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    while let Some(command) = cmd_rx.recv().await {
+    while let Some((command, route)) = cmd_rx.recv().await {
         match command {
             SshCommand::Connect {
                 host_id,
@@ -832,13 +877,22 @@ async fn worker_main(
                 cols,
                 rows,
             } => {
-                if let Some((_, old_tx)) = connections.remove(&host_id) {
-                    let _ = old_tx.send(ConnCommand::Shutdown);
+                if let Some(old) = connections.remove(&host_id) {
+                    old.stop();
                 }
                 let (conn_tx, conn_rx) = mpsc::unbounded_channel();
-                connections.insert(host_id.clone(), (generation, conn_tx));
+                let pending = Arc::new(PendingKey::new(None));
+                let (cancel_setup, cancelled) = oneshot::channel();
+                connections.insert(
+                    host_id.clone(),
+                    ConnectionSlot {
+                        generation,
+                        commands: conn_tx,
+                        pending: Arc::downgrade(&pending),
+                        cancel_setup,
+                    },
+                );
                 let event_tx = event_tx.clone();
-                let pending = pending_hostkeys.clone();
                 let prompt_counter = prompt_counter.clone();
                 let db_path = db_path.clone();
                 let pending_conflicts = Arc::clone(&pending_conflicts);
@@ -858,6 +912,8 @@ async fn worker_main(
                         request_id,
                         cols,
                         rows,
+                        route.map(|boxed| *boxed),
+                        cancelled,
                         conn_rx,
                         event_tx,
                         pending,
@@ -870,13 +926,33 @@ async fn worker_main(
                 });
             }
             SshCommand::HostKeyDecision {
-                host_id: _,
-                generation: _,
+                host_id,
+                generation,
                 prompt_id,
                 accept,
             } => {
-                if let Some(tx) = pending_hostkeys.lock().await.remove(&prompt_id) {
-                    let _ = tx.send(accept);
+                if let Some(pending) = connections
+                    .get(&host_id)
+                    .filter(|slot| slot.generation == generation)
+                    .and_then(|slot| slot.pending.upgrade())
+                {
+                    let mut prompt = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, tx)) = prompt.take_if(|(id, _)| *id == prompt_id) {
+                        let _ = tx.send(accept);
+                    }
+                }
+            }
+            SshCommand::Disconnect {
+                host_id,
+                generation,
+            } => {
+                if connections
+                    .get(&host_id)
+                    .is_some_and(|slot| slot.generation == generation)
+                {
+                    if let Some(slot) = connections.remove(&host_id) {
+                        slot.stop();
+                    }
                 }
             }
             SshCommand::SftpConflictDecision {
@@ -893,8 +969,8 @@ async fn worker_main(
             }
             other => {
                 let (host_id, generation) = other.key();
-                if let Some((current_generation, conn_tx)) = connections.get(host_id) {
-                    if *current_generation == generation {
+                if let Some(slot) = connections.get(host_id) {
+                    if slot.generation == generation {
                         let conn_cmd = match other {
                             SshCommand::OpenTerminal {
                                 terminal_id,
@@ -999,19 +1075,18 @@ async fn worker_main(
                             SshCommand::MonitorLogStop { log_id, .. } => {
                                 Some(ConnCommand::MonitorLogStop { log_id })
                             }
-                            SshCommand::Disconnect { .. } => Some(ConnCommand::Shutdown),
                             _ => None,
                         };
                         if let Some(conn_cmd) = conn_cmd {
-                            let _ = conn_tx.send(conn_cmd);
+                            let _ = slot.commands.send(conn_cmd);
                         }
                     }
                 }
             }
         }
     }
-    for (_, (_, tx)) in connections.drain() {
-        let _ = tx.send(ConnCommand::Shutdown);
+    for (_, slot) in connections.drain() {
+        slot.stop();
     }
 }
 
@@ -1021,7 +1096,7 @@ struct ClientHandler {
     host: String,
     port: u16,
     events: std::sync::mpsc::SyncSender<SshEvent>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>,
+    pending: std::sync::Weak<PendingKey>,
     prompt_counter: Arc<AtomicU64>,
     db_path: PathBuf,
     profile: Profile,
@@ -1035,7 +1110,7 @@ impl client::Handler for ClientHandler {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let known: Vec<KnownHostKey> = Store::open(&self.db_path, self.profile)
             .and_then(|store| store.known_host_keys(&self.host, self.port))
-            .unwrap_or_default();
+            .map_err(|_| russh::Error::UnknownKey)?;
         if let Some(record) = known.iter().find(|k| k.algorithm == algorithm) {
             if record.fingerprint == fingerprint {
                 return Ok(true);
@@ -1048,27 +1123,35 @@ impl client::Handler for ClientHandler {
             .collect::<Vec<_>>();
         let prompt_id = self.prompt_counter.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(prompt_id, tx);
-        let _ = self.events.send(SshEvent::HostKeyPrompt {
-            host_id: self.host_id.clone(),
-            generation: self.generation,
-            prompt_id,
-            host: self.host.clone(),
-            port: self.port,
-            algorithm: algorithm.clone(),
-            fingerprint: fingerprint.clone(),
-            changed,
-            previous,
-        });
+        {
+            let Some(pending) = self.pending.upgrade() else {
+                return Ok(false);
+            };
+            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((prompt_id, tx));
+        }
+        self.events
+            .send(SshEvent::HostKeyPrompt {
+                host_id: self.host_id.clone(),
+                generation: self.generation,
+                prompt_id,
+                host: self.host.clone(),
+                port: self.port,
+                algorithm: algorithm.clone(),
+                fingerprint: fingerprint.clone(),
+                changed,
+                previous,
+            })
+            .map_err(|_| russh::Error::UnknownKey)?;
         let accept = rx.await.unwrap_or(false);
-        if !accept {
+        if !accept || self.pending.upgrade().is_none() {
             return Ok(false);
         }
         // Only after the user explicitly accepted do we update trust storage.
-        if let Ok(mut store) = Store::open(&self.db_path, self.profile) {
-            let _ = store.trust_host_key(&self.host, self.port, &algorithm, &fingerprint);
-        }
-        Ok(true)
+        Store::open(&self.db_path, self.profile)
+            .and_then(|mut store| {
+                store.confirm_host_key(&self.host, self.port, &algorithm, &fingerprint, &known)
+            })
+            .map_err(|_| russh::Error::UnknownKey)
     }
 }
 
@@ -1485,6 +1568,98 @@ async fn authenticate_agent(
     }
 }
 
+fn silent_keyboard_round(name: &str, instructions: &str, prompts: &[client::Prompt]) -> bool {
+    prompts.is_empty() && name.trim().is_empty() && instructions.trim().is_empty()
+}
+
+async fn keyboard_answers(
+    conn_rx: &mut mpsc::UnboundedReceiver<ConnCommand>,
+    prompt_id: u64,
+    expected: usize,
+) -> Result<Vec<Zeroizing<String>>, (SshErrorKind, String)> {
+    // Unrelated commands and stale replies must not restart the input timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let cmd = tokio::time::timeout_at(deadline, conn_rx.recv())
+            .await
+            .map_err(|_| (SshErrorKind::Timeout, "等待键盘交互输入超时。".to_string()))?;
+        match cmd {
+            Some(ConnCommand::KeyboardInteractiveRespond {
+                prompt_id: id,
+                responses,
+            }) if id == prompt_id => {
+                let Some(answers) = responses else { break };
+                if answers.len() != expected {
+                    return Err((
+                        SshErrorKind::KeyboardInteractive,
+                        "键盘交互回复数量与服务器提示不匹配。".to_string(),
+                    ));
+                }
+                return Ok(answers);
+            }
+            None | Some(ConnCommand::Shutdown) => break,
+            _ => continue,
+        }
+    }
+    Err((SshErrorKind::Cancelled, "已取消键盘交互认证。".to_string()))
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn only_blank_zero_question_continuations_are_silent() {
+        assert!(silent_keyboard_round("", " \r\n", &[]));
+        assert!(!silent_keyboard_round("Notice", "", &[]));
+        assert!(!silent_keyboard_round("", "Check your device", &[]));
+        let question = client::Prompt {
+            prompt: String::new(),
+            echo: false,
+        };
+        assert!(!silent_keyboard_round("", "", &[question]));
+    }
+
+    #[tokio::test]
+    async fn stale_response_and_cancel_cannot_answer_next_round() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (prompt_id, answer) in [(1, Some("old")), (1, None), (2, Some("new"))] {
+            tx.send(ConnCommand::KeyboardInteractiveRespond {
+                prompt_id,
+                responses: answer.map(|s| vec![Zeroizing::new(s.to_owned())]),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let answers = keyboard_answers(&mut rx, 2, 1).await.unwrap();
+        assert_eq!(answers[0].as_str(), "new");
+    }
+
+    #[tokio::test]
+    async fn count_mismatch_cancel_shutdown_and_closed_channel_fail_closed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for responses in [Some(vec![]), None] {
+            tx.send(ConnCommand::KeyboardInteractiveRespond {
+                prompt_id: 3,
+                responses,
+            })
+            .unwrap();
+        }
+        tx.send(ConnCommand::Shutdown).unwrap();
+        drop(tx);
+        assert_eq!(
+            keyboard_answers(&mut rx, 3, 1).await.unwrap_err().0,
+            SshErrorKind::KeyboardInteractive
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                keyboard_answers(&mut rx, 3, 1).await.unwrap_err().0,
+                SshErrorKind::Cancelled
+            );
+        }
+    }
+}
+
 async fn authenticate_keyboard_interactive(
     handle: &mut client::Handle<ClientHandler>,
     username: &str,
@@ -1510,6 +1685,7 @@ async fn authenticate_keyboard_interactive(
         }
         Ok(Ok(reply)) => reply,
     };
+    let mut response_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         match reply {
             Ki::Success => return Ok(()),
@@ -1524,66 +1700,41 @@ async fn authenticate_keyboard_interactive(
                 instructions,
                 prompts,
             } => {
-                let prompt_id = prompt_counter.fetch_add(1, Ordering::Relaxed);
-                let prompt_list: Vec<(String, bool)> =
-                    prompts.iter().map(|p| (p.prompt.clone(), p.echo)).collect();
-                if event_tx
-                    .send(SshEvent::KeyboardInteractivePrompt {
-                        host_id: host_id.to_string(),
-                        generation,
-                        prompt_id,
-                        name,
-                        instructions,
-                        prompts: prompt_list,
-                    })
-                    .is_err()
-                {
-                    return Err((
-                        SshErrorKind::Cancelled,
-                        "界面已关闭，键盘交互认证取消。".to_string(),
-                    ));
-                }
-                let answer = loop {
-                    match tokio::time::timeout(Duration::from_secs(120), conn_rx.recv()).await {
-                        Err(_) => {
-                            break Err((
-                                SshErrorKind::Timeout,
-                                "等待键盘交互输入超时。".to_string(),
-                            ))
-                        }
-                        Ok(None) | Ok(Some(ConnCommand::Shutdown)) => {
-                            break Err((
+                let plain = if silent_keyboard_round(&name, &instructions, &prompts) {
+                    // OpenSSH/PAM can finish with a zero-question continuation.
+                    // Acknowledge only an empty message; never swallow a notice.
+                    Vec::new()
+                } else {
+                    let prompt_id = prompt_counter.fetch_add(1, Ordering::Relaxed);
+                    let expected = prompts.len();
+                    event_tx
+                        .send(SshEvent::KeyboardInteractivePrompt {
+                            local_jump_credential: false,
+                            host_id: host_id.to_string(),
+                            generation,
+                            prompt_id,
+                            name,
+                            instructions,
+                            prompts: prompts.into_iter().map(|p| (p.prompt, p.echo)).collect(),
+                        })
+                        .map_err(|_| {
+                            (
                                 SshErrorKind::Cancelled,
-                                "已取消键盘交互认证。".to_string(),
-                            ))
-                        }
-                        Ok(Some(ConnCommand::KeyboardInteractiveRespond {
-                            prompt_id: pid,
-                            responses,
-                        })) if pid == prompt_id => break Ok(responses),
-                        Ok(Some(_)) => continue,
-                    }
+                                "界面已关闭，键盘交互认证取消。".to_string(),
+                            )
+                        })?;
+                    let responses = keyboard_answers(conn_rx, prompt_id, expected).await?;
+                    response_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    // russh takes ownership of Vec<String>. Move the buffers only
+                    // after checking the round, so discarded answers are zeroized.
+                    responses
+                        .into_iter()
+                        .map(|mut s| std::mem::take(&mut *s))
+                        .collect()
                 };
-                let responses = match answer {
-                    Ok(Some(value)) => value,
-                    Ok(None) => {
-                        return Err((SshErrorKind::Cancelled, "已取消键盘交互认证。".to_string()))
-                    }
-                    Err(e) => return Err(e),
-                };
-                if responses.len() != prompts.len() {
-                    return Err((
-                        SshErrorKind::KeyboardInteractive,
-                        "键盘交互回复数量与服务器提示不匹配。".to_string(),
-                    ));
-                }
-                let plain: Vec<String> = responses
-                    .iter()
-                    .map(|value| value.as_str().to_string())
-                    .collect();
-                drop(responses);
-                let next = tokio::time::timeout(
-                    Duration::from_secs(30),
+                // A stream of empty continuations shares one network deadline.
+                let next = tokio::time::timeout_at(
+                    response_deadline,
                     handle.authenticate_keyboard_interactive_respond(plain),
                 )
                 .await;
@@ -2454,9 +2605,11 @@ async fn run_connection(
     initial_request_id: RequestId,
     initial_cols: u32,
     initial_rows: u32,
+    route: Option<ProxyRoute>,
+    mut cancelled: oneshot::Receiver<()>,
     mut conn_rx: mpsc::UnboundedReceiver<ConnCommand>,
     event_tx: std::sync::mpsc::SyncSender<SshEvent>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<bool>>>>,
+    pending: Arc<PendingKey>,
     prompt_counter: Arc<AtomicU64>,
     db_path: PathBuf,
     profile: Profile,
@@ -2472,121 +2625,36 @@ async fn run_connection(
         });
     };
     send_status(SshStatus::Connecting);
-    send_status(SshStatus::VerifyingHostKey);
-    let keyboard_counter = prompt_counter.clone();
-    let handler = ClientHandler {
-        host_id: host_id.clone(),
+    let setup = transport::Setup {
+        workspace: &host_id,
         generation,
-        host: host.clone(),
-        port,
-        events: event_tx.clone(),
+        events: &event_tx,
+        commands: &mut conn_rx,
         pending,
-        prompt_counter,
+        counter: prompt_counter,
         db_path,
         profile,
+        keepalive_secs,
     };
-    let keepalive_interval = if keepalive_secs > 0 {
-        Some(Duration::from_secs(u64::from(keepalive_secs)))
-    } else {
-        None
+    let target = transport::Endpoint {
+        address: &host,
+        port,
+        user: &username,
+        method: auth_method,
+        identity: identity_file.as_deref(),
     };
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval,
-        ..Default::default()
-    });
-    let connect_fut = tokio::time::timeout(
-        Duration::from_secs(120),
-        client::connect(config, (host.as_str(), port), handler),
-    );
-    tokio::pin!(connect_fut);
-    let connected = loop {
-        tokio::select! {
-            result = &mut connect_fut => break result,
-            command = conn_rx.recv() => {
-                match command {
-                    Some(ConnCommand::Shutdown) | None => {
-                        // Reconnect/replacement or worker shutdown cancels an
-                        // in-flight handshake/host-key prompt without authenticating.
-                        send_status(SshStatus::Closed);
-                        return;
-                    }
-                    Some(_) => {
-                        // No terminal exists yet; other commands are not valid here.
-                    }
-                }
-            }
+    let (handle, _chain) = tokio::select! {
+        biased;
+        _ = &mut cancelled => { send_status(SshStatus::Closed); return; }
+        result = setup.establish(route,target,&password) => match result {
+            Ok(pair) => pair,
+            Err((kind,reason)) => {send_status(SshStatus::Failed{reason,kind});return;}
         }
     };
-    let mut handle = match connected {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(err)) => {
-            let (kind, reason) = match err {
-                russh::Error::UnknownKey => (
-                    SshErrorKind::HostKeyRejected,
-                    "主机密钥未被接受，连接已取消（没有信任该密钥）。".to_string(),
-                ),
-                russh::Error::ConnectionTimeout
-                | russh::Error::InactivityTimeout
-                | russh::Error::KeepaliveTimeout => {
-                    (SshErrorKind::Timeout, "SSH 连接超时。".to_string())
-                }
-                other => (SshErrorKind::Network, format!("SSH 连接失败：{other}")),
-            };
-            send_status(SshStatus::Failed { reason, kind });
-            return;
-        }
-        Err(_) => {
-            send_status(SshStatus::Failed {
-                reason: "SSH 连接或主机校验超时。".to_string(),
-                kind: SshErrorKind::Timeout,
-            });
-            return;
-        }
-    };
-    send_status(SshStatus::Authenticating);
-    let mut saved_secret: Option<Zeroizing<String>> = None;
-    let auth_outcome: Result<(), (SshErrorKind, String)> = match auth_method {
-        AuthMethod::Password => {
-            authenticate_password(&mut handle, &username, password.as_str()).await
-        }
-        AuthMethod::PublicKey => {
-            authenticate_public_key_file(
-                &mut handle,
-                &username,
-                identity_file.as_deref(),
-                password.as_str(),
-            )
-            .await
-        }
-        AuthMethod::Agent => authenticate_agent(&mut handle, &username).await,
-        AuthMethod::KeyboardInteractive => {
-            authenticate_keyboard_interactive(
-                &mut handle,
-                &username,
-                &host_id,
-                generation,
-                &event_tx,
-                &mut conn_rx,
-                &keyboard_counter,
-            )
-            .await
-        }
-    };
-    if auth_outcome.is_ok()
-        && save_credential_ref.is_some()
+    let saved_secret = (save_credential_ref.is_some()
         && !password.is_empty()
-        && matches!(auth_method, AuthMethod::Password | AuthMethod::PublicKey)
-    {
-        saved_secret = Some(Zeroizing::new(password.as_str().to_string()));
-    }
-    if let Err((kind, reason)) = auth_outcome {
-        let _ = handle
-            .disconnect(Disconnect::ByApplication, "authentication failed", "")
-            .await;
-        send_status(SshStatus::Failed { reason, kind });
-        return;
-    }
+        && matches!(auth_method, AuthMethod::Password | AuthMethod::PublicKey))
+    .then_some(password);
     // Only after authentication succeeds, and only when the user explicitly
     // opted in, save the accepted password/passphrase to the OS keyring.
     if let (Some(secret), Some(reference)) = (saved_secret.as_ref(), save_credential_ref.as_deref())
@@ -2611,7 +2679,6 @@ async fn run_connection(
         }
     }
     drop(saved_secret);
-    drop(password);
     send_status(SshStatus::Connected);
     // Shared so background SFTP initialization/list tasks can open channels on
     // the SAME authenticated Handle without blocking the terminal event loop.
@@ -2640,16 +2707,13 @@ async fn run_connection(
     let mut active_transfers: HashMap<u64, ActiveTransfer> = HashMap::new();
     let (transfer_event_tx, mut transfer_event_rx) = mpsc::channel::<SshEvent>(64);
 
-    match open_terminal(
-        handle.as_ref(),
-        &initial_terminal_id,
-        initial_request_id,
-        initial_cols,
-        initial_rows,
-        &internal_tx,
-    )
-    .await
-    {
+    let initial = tokio::select! {
+        biased;
+        _ = &mut cancelled => { send_status(SshStatus::Closed); return; }
+        result = open_terminal(handle.as_ref(), &initial_terminal_id, initial_request_id,
+            initial_cols, initial_rows, &internal_tx) => result,
+    };
+    match initial {
         Ok(terminal) => {
             terminals.insert(initial_terminal_id.clone(), terminal);
             let _ = event_tx.send(SshEvent::TerminalOpened {

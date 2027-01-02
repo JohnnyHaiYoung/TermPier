@@ -414,6 +414,74 @@ fn keyboard_interactive_two_rounds_success_cancel_and_failure() {
 }
 
 #[test]
+fn keyboard_second_round_rejects_stale_replies_and_cancels_without_opening() {
+    let server = TestSshServer::start(ServerConfig {
+        keyboard_interactive: true,
+        ki_code1: "first-test-answer".into(),
+        ki_code2: "second-test-answer".into(),
+        ..Default::default()
+    });
+    let h = Harness::new();
+    let host = "ki-cancel-second";
+    connect_with(
+        &h,
+        host,
+        server.port,
+        "dev",
+        AuthMethod::KeyboardInteractive,
+        None,
+        "",
+    );
+    accept_host_key(&h.worker, host);
+    let next_prompt = || match wait_event(&h.worker, 5, |e| {
+        matches!(e, SshEvent::KeyboardInteractivePrompt { .. })
+    }) {
+        SshEvent::KeyboardInteractivePrompt { prompt_id, .. } => prompt_id,
+        _ => unreachable!(),
+    };
+    let reply = |generation, prompt_id, value: Option<&str>| {
+        assert!(h.worker.send(SshCommand::KeyboardInteractiveRespond {
+            host_id: host.into(),
+            generation,
+            prompt_id,
+            responses: value.map(|s| vec![Zeroizing::new(s.to_owned())]),
+        }));
+    };
+    let first = next_prompt();
+    reply(1, first, Some("first-test-answer"));
+    let second = next_prompt();
+    assert_ne!(first, second);
+    // Either stale answer would authenticate if routed to this round.
+    reply(1, first, Some("second-test-answer"));
+    reply(0, second, Some("second-test-answer"));
+    reply(1, second, None);
+    let result = wait_event(&h.worker, 5, |e| {
+        matches!(
+            e,
+            SshEvent::Status {
+                status: SshStatus::Failed { .. } | SshStatus::Connected,
+                ..
+            } | SshEvent::TerminalOpened { .. }
+                | SshEvent::CredentialSaved { .. }
+        )
+    });
+    assert!(matches!(
+        result,
+        SshEvent::Status {
+            status: SshStatus::Failed {
+                kind: SshErrorKind::Cancelled,
+                ..
+            },
+            ..
+        }
+    ));
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.keyboard_rounds_served, 2);
+    assert_eq!(snapshot.keyboard_successes, 0);
+    assert_eq!(snapshot.channel_opens, 0);
+}
+
+#[test]
 fn agent_unavailable_is_explicit_and_does_not_retry() {
     let _guard = AGENT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Use a definitely absent test pipe even if this host later enables ssh-agent.

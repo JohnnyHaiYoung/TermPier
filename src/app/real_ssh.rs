@@ -30,7 +30,7 @@ use crate::m1::ids::{ChannelId, ConnectionGeneration, OperationId, WorkspaceId};
 use crate::m1::task_ownership::{
     BackgroundOperation, BackgroundOperationKind, OperationCancelOutcome, OperationKey,
 };
-use crate::ssh::{RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
+use crate::ssh::{ProxyRoute, RequestId, SshCommand, SshEvent, SshStatus, SshWorker};
 use crate::theme::{font_bold, font_mono, font_ui, Palette};
 use egui::{
     pos2, Align, Align2, Color32, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
@@ -60,6 +60,7 @@ pub(super) struct RealWorkspace {
     pub username: String,
     pub generation: u64,
     pub status: SshStatus,
+    pub route_step: Option<String>,
     pub terminal_requests: HashMap<String, RequestId>,
     pub pending_opens: HashMap<RequestId, PendingOpen>,
     pub read_only: HashSet<String>,
@@ -117,6 +118,7 @@ pub(super) struct OldCredentialDeleteUi {
 }
 
 pub(super) struct AuthPromptUi {
+    route: Option<ProxyRoute>,
     pub workspace_id: String,
     pub config_host_id: String,
     pub display_name: String,
@@ -161,6 +163,7 @@ impl Drop for AuthPromptUi {
 
 #[derive(Clone)]
 pub(super) struct KeyboardPromptUi {
+    local_jump_credential: bool,
     pub host_id: String,
     pub generation: u64,
     pub prompt_id: u64,
@@ -589,6 +592,13 @@ impl TermPierApp {
     }
 
     fn real_ssh_finish_prompt_setup(&mut self, mut prompt: AuthPromptUi) {
+        match ProxyRoute::resolve(&self.config, &prompt.config_host_id) {
+            Ok(route) => prompt.route = Some(route),
+            Err(reason) => {
+                self.set_notice(NoticeKind::Warn, reason.to_owned());
+                return;
+            }
+        }
         // A new prompt supersedes any previous one: abandon its pending
         // credential load before replacing the target.
         if let Some(old_prompt) = self.real_ssh.auth_prompt.take() {
@@ -661,6 +671,7 @@ impl TermPierApp {
 
     pub(super) fn real_ssh_begin_auth_for_config(&mut self, host: &SshHostConfig) {
         let mut prompt = AuthPromptUi {
+            route: None,
             workspace_id: host.id.clone(),
             config_host_id: host.id.clone(),
             display_name: host.name.clone(),
@@ -687,6 +698,7 @@ impl TermPierApp {
             return;
         };
         let mut prompt = AuthPromptUi {
+            route: None,
             workspace_id: workspace_id.to_string(),
             config_host_id: ws.config_host_id.clone(),
             display_name: ws.display_name,
@@ -717,6 +729,7 @@ impl TermPierApp {
         let new_workspace = format!("{}#independent-{}", ws.config_host_id, number);
         let display_name = format!("{} · 独立连接 {number}", ws.display_name);
         let mut prompt = AuthPromptUi {
+            route: None,
             workspace_id: new_workspace,
             config_host_id: ws.config_host_id.clone(),
             display_name,
@@ -1471,6 +1484,28 @@ impl TermPierApp {
         if let Some(request_id) = prompt.credential_request.take() {
             self.abandon_credential_operation(BackgroundOperationKind::CredentialLoad, request_id);
         }
+        let route = match ProxyRoute::resolve(&self.config, &prompt.config_host_id) {
+            Ok(route)
+                if route.matches_target(&prompt.host, prompt.port, &prompt.username)
+                    && prompt
+                        .route
+                        .as_ref()
+                        .is_some_and(|shown| shown.same_path(&route)) =>
+            {
+                route
+            }
+            Ok(_) => {
+                self.set_notice(
+                    NoticeKind::Warn,
+                    "SSH 路径、账号或认证配置已变化，请从服务器列表重新连接。",
+                );
+                return;
+            }
+            Err(reason) => {
+                self.set_notice(NoticeKind::Warn, reason.to_owned());
+                return;
+            }
+        };
         let mut password = match saved_secret {
             Some(secret) => secret,
             None => Zeroizing::new(std::mem::take(&mut prompt.password)),
@@ -1537,6 +1572,7 @@ impl TermPierApp {
         let reconnect = prompt.reconnect;
         if let Some(ws) = self.real_ssh.workspaces.get_mut(&prompt.workspace_id) {
             ws.status = SshStatus::Connecting;
+            ws.route_step = None;
             ws.open_failure = None;
             ws.pending_opens.clear();
             ws.connecting_request = Some(request_id);
@@ -1556,6 +1592,7 @@ impl TermPierApp {
                 username: prompt.username.clone(),
                 generation,
                 status: SshStatus::Connecting,
+                route_step: None,
                 terminal_requests: HashMap::new(),
                 pending_opens: HashMap::new(),
                 read_only: HashSet::new(),
@@ -1597,22 +1634,25 @@ impl TermPierApp {
         self.close_transient_overlays();
         let initial_channel = ChannelId::new(terminal_id.as_str()).ok();
         let sent = self.real_ssh.worker.as_ref().is_some_and(|worker| {
-            worker.send(SshCommand::Connect {
-                host_id: prompt.workspace_id.clone(),
-                generation,
-                host: prompt.host.clone(),
-                port: prompt.port,
-                username: prompt.username.clone(),
-                password,
-                auth_method: prompt.method,
-                identity_file: identity_file.clone(),
-                save_credential_ref,
-                keepalive_secs: self.settings.ssh_keepalive_secs,
-                initial_terminal_id: terminal_id,
-                request_id,
-                cols,
-                rows,
-            })
+            worker.connect_via(
+                SshCommand::Connect {
+                    host_id: prompt.workspace_id.clone(),
+                    generation,
+                    host: prompt.host.clone(),
+                    port: prompt.port,
+                    username: prompt.username.clone(),
+                    password,
+                    auth_method: prompt.method,
+                    identity_file: identity_file.clone(),
+                    save_credential_ref,
+                    keepalive_secs: self.settings.ssh_keepalive_secs,
+                    initial_terminal_id: terminal_id,
+                    request_id,
+                    cols,
+                    rows,
+                },
+                route,
+            )
         });
         if sent {
             if let Some(key) = OperationKey::request(&prompt.workspace_id, generation, request_id) {
@@ -2070,6 +2110,20 @@ impl TermPierApp {
 
     fn handle_real_ssh_event(&mut self, _ctx: &egui::Context, event: SshEvent) {
         match event {
+            SshEvent::RouteStep {
+                host_id,
+                generation,
+                label,
+            } => {
+                if let Some(ws) = self
+                    .real_ssh
+                    .workspaces
+                    .get_mut(&host_id)
+                    .filter(|ws| ws.generation == generation)
+                {
+                    ws.route_step = Some(label);
+                }
+            }
             SshEvent::Status {
                 host_id,
                 generation,
@@ -2080,6 +2134,28 @@ impl TermPierApp {
                 // state rebuild and no last-used config write.
                 if !self.real_workspace_generation_matches(&host_id, generation) {
                     return;
+                }
+                if matches!(
+                    status,
+                    SshStatus::Closed | SshStatus::Failed { .. } | SshStatus::Interrupted { .. }
+                ) {
+                    if self
+                        .real_ssh
+                        .ki_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.host_id == host_id && p.generation == generation)
+                    {
+                        self.real_ssh.ki_prompt = None;
+                    }
+                    if self
+                        .real_ssh
+                        .hostkey_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.workspace_id == host_id && p.generation == generation)
+                    {
+                        self.cancel_pending_hostkey_confirmation();
+                        self.real_ssh.hostkey_prompt = None;
+                    }
                 }
                 let mut notice = None;
                 if let Some(ws) = self.real_ssh.workspaces.get_mut(&host_id) {
@@ -2093,13 +2169,6 @@ impl TermPierApp {
                             notice = Some((NoticeKind::Warn, format!("SSH：{reason}")));
                             ws.connecting_request = None;
                             ws.pending_opens.clear();
-                            // A connect/host-key timeout or rejection must not leave a stale modal.
-                            if self.real_ssh.hostkey_prompt.as_ref().is_some_and(|p| {
-                                p.workspace_id == host_id && p.generation == generation
-                            }) {
-                                self.cancel_pending_hostkey_confirmation();
-                                self.real_ssh.hostkey_prompt = None;
-                            }
                         }
                         SshStatus::Closed => {
                             for tid in ws.terminal_requests.keys() {
@@ -2370,6 +2439,7 @@ impl TermPierApp {
                 self.set_notice(NoticeKind::Warn, format!("SSH 已断开：{reason}"));
             }
             SshEvent::KeyboardInteractivePrompt {
+                local_jump_credential,
                 host_id,
                 generation,
                 prompt_id,
@@ -2384,6 +2454,7 @@ impl TermPierApp {
                     ws.status = SshStatus::Authenticating;
                 }
                 self.real_ssh.ki_prompt = Some(KeyboardPromptUi {
+                    local_jump_credential,
                     host_id,
                     generation,
                     prompt_id,
@@ -3386,6 +3457,11 @@ impl TermPierApp {
                         ui.set_width(532.0);
                         let close_x = dialog_title_bar(ui, p, "SSH 登录");
                         ssh_dialog_body(ui, |ui| {
+                            if let Some(route)=prompt.route.as_ref() {
+                                if !route.jumps().is_empty() {
+                                    ui.label(RichText::new(route.description()).color(p.accent_text));
+                                }
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "{}  ·  {}@{}:{}",
@@ -3590,8 +3666,21 @@ impl TermPierApp {
                 .show(ctx, |ui| {
                     dialog_frame(p).show(ui, |ui| {
                         ui.set_width(542.0);
-                        let close_x = dialog_title_bar(ui, p, "键盘交互认证");
+                        let (title, action) = if prompt.local_jump_credential {
+                            ("跳板机认证", "连接")
+                        } else {
+                            ("键盘交互认证", "发送本轮回复")
+                        };
+                        let close_x = dialog_title_bar(ui, p, title);
                         ssh_dialog_body(ui, |ui| {
+                            if let Some(label) = self
+                                .real_ssh
+                                .workspaces
+                                .get(&prompt.host_id)
+                                .and_then(|ws| ws.route_step.as_deref())
+                            {
+                                ui.label(RichText::new(label).color(p.accent_text));
+                            }
                             if !prompt.name.is_empty() {
                                 ui.label(
                                     RichText::new(&prompt.name)
@@ -3599,7 +3688,7 @@ impl TermPierApp {
                                         .color(p.accent_text),
                                 );
                             }
-                            if !prompt.instructions.is_empty() {
+                            if !prompt.local_jump_credential && !prompt.instructions.is_empty() {
                                 ui.label(
                                     RichText::new(&prompt.instructions)
                                         .font(font_ui(12.2))
@@ -3631,7 +3720,7 @@ impl TermPierApp {
                             ui,
                             p,
                             "取消登录",
-                            Some(("发送本轮回复", false)),
+                            Some((action, false)),
                             None,
                         );
                         if close_x || footer_cancel {
@@ -3671,7 +3760,15 @@ impl TermPierApp {
                         responses: None,
                     });
                 }
-                self.set_notice(NoticeKind::Info, "已取消键盘交互认证。".to_string());
+                self.set_notice(
+                    NoticeKind::Info,
+                    if prompt.local_jump_credential {
+                        "已取消跳板机认证。"
+                    } else {
+                        "已取消键盘交互认证。"
+                    }
+                    .to_string(),
+                );
             } else {
                 self.real_ssh.ki_prompt = Some(prompt);
             }
@@ -3694,6 +3791,9 @@ impl TermPierApp {
                             },
                         );
                         ssh_dialog_body(ui, |ui| {
+                            if let Some(label)=self.real_ssh.workspaces.get(&prompt.workspace_id).and_then(|ws|ws.route_step.as_deref()) {
+                                ui.label(RichText::new(label).color(p.accent_text));
+                            }
                             ui.label(
                                 RichText::new(format!("{}:{}", prompt.host, prompt.port))
                                     .font(font_mono(13.0))

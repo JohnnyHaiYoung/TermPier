@@ -651,10 +651,9 @@ fn v1_to_v4_databases_also_migrate_to_v5_with_default_new_fields() {
 }
 
 #[test]
-fn proxy_jump_is_stored_configuration_only_and_never_claims_a_connection() {
-    // The single public capability flag for M1 is false, and the serialized
-    // model has no connection-status field that could imply a successful jump.
-    assert!(!PROXY_JUMP_ROUTING_SUPPORTED);
+fn proxy_jump_storage_never_claims_a_connection_even_when_routing_is_supported() {
+    // M2 can route via saved hosts. An unresolved string is still only data.
+    assert!(PROXY_JUMP_ROUTING_SUPPORTED);
     let dir = tempdir().unwrap();
     let path = dir.path().join(DB_FILE_NAME);
     let mut store = Store::open(&path, Profile::Normal).unwrap();
@@ -664,7 +663,8 @@ fn proxy_jump_is_stored_configuration_only_and_never_claims_a_connection() {
     config.ssh_hosts[0] = host.clone();
 
     // Setting the string changes exactly one persisted field: there is no
-    // derived connection state, status, or side effect anywhere else in config.
+    // successful route just because the configuration was saved.
+    assert!(termpier::ssh::ProxyRoute::resolve(&config, &host.id).is_err());
     let without = SshHostConfig {
         proxy_jump: None,
         ..host.clone()

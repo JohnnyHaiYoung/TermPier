@@ -573,6 +573,47 @@ fn real_group_delete_ui_keeps_host_tag_and_trust_and_host_menu_exposes_delete_en
 }
 
 #[test]
+fn jump_selector_saves_a_stable_host_id_and_reloads_the_selected_route() {
+    let mut ui = Ui::new();
+    let mut cfg = ConfigState::default();
+    let jump = cfg
+        .add_ssh_host(SshHostDraft {
+            name: "bastion".into(),
+            address: "bastion.example".into(),
+            port: 2222,
+            username: "ops".into(),
+            env: EnvTag::Test,
+            group_id: None,
+        })
+        .unwrap();
+    ui.db().save_config(&cfg).unwrap();
+    ui.restart();
+    ui.left_exact("新建 SSH 连接");
+    ui.text("via-edge");
+    ui.left_exact("例如：192.0.2.10 或 api.internal");
+    ui.text("192.0.2.77");
+    ui.left_exact("例如：dev");
+    ui.text("ui-user");
+    ui.scroll_until_visible("不使用跳板机");
+    ui.left_exact("不使用跳板机");
+    ui.left_exact("bastion · ops@bastion.example:2222");
+    ui.scroll_until_visible("本机 → bastion → 目标服务器");
+    ui.left_exact("保存主机");
+    assert!(ui.has("已保存 SSH 主机"));
+    ui.restart();
+    let saved = ui.db().load_config().unwrap();
+    let target = saved
+        .ssh_hosts
+        .iter()
+        .find(|h| h.name == "via-edge")
+        .unwrap();
+    assert_eq!(target.proxy_jump, Some(format!("id:{}", jump.id)));
+    let route = termpier::ssh::ProxyRoute::resolve(&saved, &target.id).unwrap();
+    assert_eq!(route.description(), "本机 → bastion → via-edge");
+    assert_eq!(route.jumps()[0].id, jump.id);
+}
+
+#[test]
 fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
     let mut ui = Ui::new();
     ui.left_exact("新建 SSH 连接");
@@ -595,10 +636,8 @@ fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
         "normal:ui-full:password",
     );
     ui.fill_visible_hint("本地备注（不要填写密码、私钥等秘密）", "UI 全字段备注");
-    ui.fill_visible_hint(
-        "可选，例如：ops@bastion.example:2222",
-        "ops@bastion.example:2222",
-    );
+    // No other hosts exist. A saved jump and its reload are exercised separately.
+    ui.scroll_until_visible("不使用跳板机");
     ui.fill_visible_hint("可选，例如：/srv/app", "/srv/ui");
     ui.fill_visible_hint("可选，0–3600，例如：45", "45");
     ui.fill_visible_hint("可选，例如：120", "120");
@@ -623,7 +662,7 @@ fn real_host_dialog_saves_all_m1_fields_and_tag_editor_assigns_stable_ids() {
         Some("normal:ui-full:password")
     );
     assert_eq!(host.notes, "UI 全字段备注");
-    assert_eq!(host.proxy_jump.as_deref(), Some("ops@bastion.example:2222"));
+    assert_eq!(host.proxy_jump, None);
     assert_eq!(host.initial_directory.as_deref(), Some("/srv/ui"));
     assert_eq!(host.connection_overrides.keepalive_secs, Some(45));
     assert_eq!(

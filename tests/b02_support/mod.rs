@@ -105,6 +105,11 @@ impl Default for ServerConfig {
 
 #[derive(Default)]
 pub struct ServerState {
+    pub connections_started: usize,
+    pub active_connections: usize,
+    pub session_gate: Option<Arc<tokio::sync::Notify>>,
+    pub session_waiting: bool,
+    pub forwards: Vec<(String, u32)>,
     pub auth_attempts: usize,
     pub auth_successes: usize,
     pub channel_opens: usize,
@@ -174,12 +179,14 @@ pub struct TestSshServer {
 }
 
 struct ServerImpl {
+    forward_port: Option<u16>,
     state: Arc<Mutex<ServerState>>,
     config: ServerConfig,
     next_conn: usize,
 }
 
 struct HandlerImpl {
+    forward_port: Option<u16>,
     state: Arc<Mutex<ServerState>>,
     config: ServerConfig,
     active_sessions: usize,
@@ -189,11 +196,21 @@ struct HandlerImpl {
     all_channels: HashSet<ChannelId>,
 }
 
+impl Drop for HandlerImpl {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().active_connections -= 1;
+    }
+}
+
 impl russh::server::Server for ServerImpl {
     type Handler = HandlerImpl;
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
         self.next_conn += 1;
+        let mut state = self.state.lock().unwrap();
+        state.connections_started += 1;
+        state.active_connections += 1;
         HandlerImpl {
+            forward_port: self.forward_port,
             state: self.state.clone(),
             config: self.config.clone(),
             active_sessions: 0,
@@ -303,11 +320,51 @@ impl russh::server::Handler for HandlerImpl {
         }
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.state
+            .lock()
+            .unwrap()
+            .forwards
+            .push((host.into(), port));
+        let Some(allowed) = self.forward_port else {
+            return Ok(false);
+        };
+        if host != "127.0.0.1" || port != u32::from(allowed) {
+            return Ok(false);
+        }
+        let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", allowed)).await else {
+            return Ok(false);
+        };
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let (mut cr, mut cw) = tokio::io::split(&mut stream);
+            let (mut sr, mut sw) = tcp.split();
+            tokio::select! {
+                _ = tokio::io::copy(&mut cr,&mut sw) => {}
+                _ = tokio::io::copy(&mut sr,&mut cw) => {}
+            }
+        });
+        Ok(true)
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        let gate = self.state.lock().unwrap().session_gate.take();
+        if let Some(gate) = gate {
+            self.state.lock().unwrap().session_waiting = true;
+            gate.notified().await;
+        }
         let mut st = self.state.lock().unwrap();
         if self.config.max_sessions > 0 && self.active_sessions >= self.config.max_sessions {
             st.channel_rejections += 1;
@@ -608,6 +665,9 @@ impl russh::server::Handler for HandlerImpl {
 
 impl TestSshServer {
     pub fn start(config: ServerConfig) -> Self {
+        Self::start_with_forward(config, None)
+    }
+    pub fn start_with_forward(config: ServerConfig, forward_port: Option<u16>) -> Self {
         let state = Arc::new(Mutex::new(ServerState::default()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(u16, tokio::runtime::Handle)>();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -636,6 +696,7 @@ impl TestSshServer {
                         .push(PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap());
                     let server_cfg = Arc::new(server_cfg);
                     let mut server = ServerImpl {
+                        forward_port,
                         state: state_thread,
                         config: config_thread,
                         next_conn: 0,

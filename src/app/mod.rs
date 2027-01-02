@@ -3076,6 +3076,7 @@ mod m1_real_ssh_actions_tests {
                 username: "dev".to_string(),
                 generation,
                 status: SshStatus::Connected,
+                route_step: None,
                 terminal_requests: HashMap::new(),
                 pending_opens: HashMap::new(),
                 read_only: HashSet::new(),

@@ -18,6 +18,7 @@ pub enum ConfigError {
     HostNotFound,
     DbConfigNotFound,
     InvalidHost,
+    InvalidJump(&'static str),
     GroupDeleteNameConflict {
         group: String,
         conflicts: Vec<String>,
@@ -44,6 +45,7 @@ impl fmt::Display for ConfigError {
             ConfigError::GroupCycle => write!(f, "不能把分组移动到它自己或它的子分组下"),
             ConfigError::HostNotFound => write!(f, "主机配置不存在或已被删除"),
             ConfigError::DbConfigNotFound => write!(f, "数据库连接不存在或已被删除"),
+            ConfigError::InvalidJump(reason) => f.write_str(reason),
             ConfigError::InvalidHost => write!(
                 f,
                 "主机地址格式无效：仅填写主机名或 IPv4 / IPv6 地址，不要包含协议、用户名、密码、路径、查询参数或端口"

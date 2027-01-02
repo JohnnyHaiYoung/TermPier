@@ -368,10 +368,8 @@ pub struct SshHostConfig {
     /// passphrases or private-key text here.
     #[serde(default)]
     pub notes: String,
-    /// ProxyJump configuration string (for example `user@bastion:2222`)
-    /// reserved for M2 routing. M1 only persists and round-trips it: no code
-    /// path interprets it to open a route, and a saved value never means the
-    /// jump host is reachable or that a connection succeeded.
+    /// Stable saved jump reference ("id:<id>"), or a legacy alias / endpoint.
+    /// Resolve the complete route on each new connection, never on persistence.
     #[serde(default)]
     pub proxy_jump: Option<String>,
     /// Directory the remote shell/workspace should start in on the next
@@ -384,10 +382,8 @@ pub struct SshHostConfig {
     pub connection_overrides: ConnectionOverrides,
 }
 
-/// M1 persists [`SshHostConfig::proxy_jump`] as configuration only. Real
-/// routing through a jump host belongs to M2; M1 exposes no code path that
-/// uses the stored value and must not present it as a working connection.
-pub const PROXY_JUMP_ROUTING_SUPPORTED: bool = false;
+/// Routing capability, independent from reachability and session state.
+pub const PROXY_JUMP_ROUTING_SUPPORTED: bool = true;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshHostDraft {

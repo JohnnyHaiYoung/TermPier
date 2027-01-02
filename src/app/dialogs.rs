@@ -798,14 +798,32 @@ impl TermPierApp {
                                 .color(p.text_faint),
                         ),
                 );
-                form_label(ui, p, "ProxyJump（仅保存配置；当前不建立跳板路由）");
-                form_input(
-                    ui,
-                    p,
-                    &mut d.proxy_jump,
-                    "可选，例如：ops@bastion.example:2222",
-                    needs_focus,
-                );
+                form_label(ui, p, "跳板机");
+                let label = |h:&SshHostConfig| format!("{} · {}@{}:{}",h.name,h.username,h.address,h.port);
+                let selected = if d.proxy_jump.is_empty() {
+                    "不使用跳板机".to_string()
+                } else if let Some(id)=d.proxy_jump.strip_prefix("id:") {
+                    self.config.host(id).map(label).unwrap_or_else(|| "跳板机不可用，请重新选择".to_string())
+                } else {
+                    "已有跳板配置".to_string()
+                };
+                dropdown(ui,p,"tp_ssh_dialog_jump",RichText::new(selected).font(font_ui(12.6)), 440.0,|ui|{
+                    ui.selectable_value(&mut d.proxy_jump,String::new(),"不使用跳板机");
+                    for host in &self.config.ssh_hosts {
+                        if d.editing.as_ref()==Some(&host.id) {continue;}
+                        let route=crate::ssh::ProxyRoute::resolve(&self.config,&host.id);
+                        let enabled=route.as_ref().is_ok_and(|r|!r.jumps().iter().any(|j|Some(&j.id)==d.editing.as_ref()));
+                        ui.add_enabled_ui(enabled,|ui|{
+                            ui.selectable_value(&mut d.proxy_jump,format!("id:{}",host.id),label(host));
+                        });
+                    }
+                });
+                if !d.proxy_jump.is_empty(){
+                    match crate::ssh::ProxyRoute::preview(&self.config, &d.proxy_jump) {
+                        Ok(path)=>ui.label(RichText::new(format!("{path} → 目标服务器")).font(font_ui(12.0)).color(p.text_muted)),
+                        Err(reason)=>ui.label(RichText::new(reason).font(font_ui(12.0)).color(p.danger)),
+                    };
+                }
                 form_label(ui, p, "初始目录（仅保存配置，连接时使用）");
                 form_input(
                     ui,
@@ -929,12 +947,15 @@ impl TermPierApp {
                     let editing = d.editing.clone();
                     let original = d.original.clone();
                     let result = self.apply_config_checked(original.as_ref(), |cfg| {
-                        if let Some(id) = editing.clone() {
+                        let id = if let Some(id) = editing.clone() {
                             cfg.update_ssh_host_details(&id, details.clone())?;
-                            Ok(id)
+                            id
                         } else {
-                            Ok(cfg.add_ssh_host_with_details(details.clone())?.id)
-                        }
+                            cfg.add_ssh_host_with_details(details.clone())?.id
+                        };
+                        crate::ssh::ProxyRoute::resolve(cfg, &id)
+                            .map_err(crate::config::ConfigError::InvalidJump)?;
+                        Ok(id)
                     });
                     match result {
                         Ok(id) => {

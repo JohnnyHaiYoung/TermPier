@@ -36,6 +36,15 @@ struct Ui {
 
 impl Ui {
     fn with_host(server: &TestSshServer, name: &str, credential: Option<&str>) -> (Self, String) {
+        Self::with_route(server, name, credential, None)
+    }
+
+    fn with_route(
+        server: &TestSshServer,
+        name: &str,
+        credential: Option<&str>,
+        jump: Option<&TestSshServer>,
+    ) -> (Self, String) {
         let dir = tempfile::tempdir().unwrap();
         let run = RunConfig::from_options(&CliOptions {
             demo: false,
@@ -56,6 +65,24 @@ impl Ui {
                 })
                 .unwrap();
             let id = host.id.clone();
+            if let Some(jump) = jump {
+                let gateway = config
+                    .add_ssh_host(SshHostDraft {
+                        name: "edge".into(),
+                        address: "127.0.0.1".into(),
+                        port: jump.port,
+                        username: "dev".into(),
+                        env: EnvTag::Test,
+                        group_id: None,
+                    })
+                    .unwrap();
+                config
+                    .ssh_hosts
+                    .iter_mut()
+                    .find(|h| h.id == id)
+                    .unwrap()
+                    .proxy_jump = Some(format!("id:{}", gateway.id));
+            }
             if let Some(credential) = credential {
                 if let Some(saved) = config.ssh_hosts.iter_mut().find(|host| host.id == id) {
                     saved.credential_ref = Some(credential.to_string());
@@ -325,6 +352,46 @@ fn reach_hostkey(u: &mut Ui, host_id: &str) {
     u.begin_auth(host_id);
     u.submit_password();
     u.pump(8, |ui| ui.visible("首次连接：确认主机密钥"));
+}
+
+#[test]
+fn proxy_jump_dialogs_present_the_correct_endpoint_before_each_authentication() {
+    let target = TestSshServer::start(ServerConfig::default());
+    let jump = TestSshServer::start_with_forward(
+        ServerConfig {
+            password: "jump-only".into(),
+            ..Default::default()
+        },
+        Some(target.port),
+    );
+    let (mut u, id) = Ui::with_route(&target, "app", None, Some(&jump));
+    u.begin_auth(&id);
+    assert!(u.has("本机 → edge → app"));
+    u.submit_password();
+    u.pump(8, |ui| {
+        ui.visible("首次连接：确认主机密钥") && ui.has("第 1/2 跳 · 跳板机 edge")
+    });
+    assert!(u.visible(&format!("127.0.0.1:{}", jump.port)));
+    assert_eq!(jump.snapshot().auth_attempts, 0);
+    let first = u.app.pending_host_key_binding().unwrap();
+    u.click_text("接受并继续");
+    u.pump(8, |ui| ui.visible("跳板机认证"));
+    assert!(u.has("第 1/2 跳 · 跳板机 edge"));
+    assert_eq!(target.state.lock().unwrap().connections_started, 0);
+    u.text("jump-only");
+    u.click_text("连接");
+    u.pump(8, |ui| {
+        ui.visible("首次连接：确认主机密钥") && ui.has("第 2/2 跳 · 目标服务器 app")
+    });
+    assert!(u.visible(&format!("127.0.0.1:{}", target.port)));
+    assert_ne!(u.app.pending_host_key_binding().unwrap(), first);
+    assert_eq!(target.snapshot().auth_attempts, 0);
+    u.click_text("接受并继续");
+    u.pump(10, |ui| {
+        ui.visible("终端 1") && target.snapshot().shell_requests == 1
+    });
+    assert_eq!(jump.snapshot().shell_requests, 0);
+    assert_eq!(u.app.active_confirmation_count(), 0);
 }
 
 #[test]
